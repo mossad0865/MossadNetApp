@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import {
   onAuthStateChanged,
+  sendEmailVerification,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -20,6 +21,7 @@ import {
   setDoc,
   Timestamp,
   updateDoc,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   auth,
@@ -42,6 +44,24 @@ import {
   DEMO_DEVICES,
   generateDemoMetrics,
 } from '../data/demoSeed';
+import {
+  DEFAULT_PORTAL_CONFIG,
+  buildDemoPortalProfiles,
+  computePortalAccessKey,
+  normalizePortalIdentifier,
+  sanitizePortalUrl,
+} from '../lib/customerPortal';
+import {
+  clearLocalAdminVault,
+  loadLocalAdminVault,
+  saveLocalAdminVault,
+  type LocalAdminVault,
+} from '../lib/adminVault';
+import { createDemoUserManSnapshot } from '../data/mikrotikDemo';
+import {
+  isNativeAndroidNetworkAvailable,
+  nativeFetchCustomerPortalUsage,
+} from '../lib/nativeBridge';
 import type {
   AgentCommand,
   AgentHeartbeat,
@@ -55,16 +75,47 @@ import type {
   NetworkAlert,
   NetworkClient,
   NetworkSettings,
+  PortalConfig,
+  PortalProfile,
   TopologyLayout,
   UserProfile,
 } from '../types/netwatch';
 import { validateDeviceInput, type DeviceFormInput } from '../utils/metrics';
 
+const LOCAL_DEVICES_KEY = 'mousaad_local_devices_v1';
+const LOCAL_PORTAL_CONFIG_KEY = 'mousaad_portal_config_v1';
+const LOCAL_PORTAL_PROFILES_KEY = 'mousaad_portal_profiles_v1';
+
+function readLocalJson<T>(key: string, fallback: T): T {
+  try {
+    if (typeof window === 'undefined') return fallback;
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeLocalJson<T>(key: string, val: T): void {
+  try {
+    if (typeof window === 'undefined') return;
+    window.localStorage.setItem(key, JSON.stringify(val));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
 function toIso(val: unknown): string {
   if (!val) return new Date().toISOString();
   if (typeof val === 'string') return val;
   if (val instanceof Timestamp) return val.toDate().toISOString();
-  if (typeof val === 'object' && val !== null && 'toDate' in val && typeof (val as { toDate: () => Date }).toDate === 'function') {
+  if (
+    typeof val === 'object' &&
+    val !== null &&
+    'toDate' in val &&
+    typeof (val as { toDate: () => Date }).toDate === 'function'
+  ) {
     return (val as { toDate: () => Date }).toDate().toISOString();
   }
   return new Date().toISOString();
@@ -75,11 +126,85 @@ function slugId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${rand}`;
 }
 
+function safeCustomerId(seed: string): string {
+  const clean = seed.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
+  return clean || `cust_${Date.now().toString(36)}`;
+}
+
+function mapPortalProfileDoc(id: string, data: Record<string, unknown>): PortalProfile {
+  const rawStatus = String(data.status ?? 'active');
+  const status: 'active' | 'expired' | 'disabled' =
+    rawStatus === 'expired' || rawStatus === 'disabled' ? rawStatus : 'active';
+  return {
+    accessKey: id,
+    customerId: String(data.customerId ?? safeCustomerId(String(data.umUsername ?? id))),
+    phone: String(data.phone ?? ''),
+    fullName: String(data.fullName ?? data.umUsername ?? 'مشترك'),
+    location: data.location ? String(data.location) : undefined,
+    umUsername: String(data.umUsername ?? ''),
+    umPassword: String(data.umPassword ?? ''),
+    portalUrl: sanitizePortalUrl(String(data.portalUrl ?? DEFAULT_PORTAL_CONFIG.customerPortalUrl)),
+    wispName: data.wispName ? String(data.wispName) : DEFAULT_PORTAL_CONFIG.wispName,
+    supportPhone: data.supportPhone ? String(data.supportPhone) : undefined,
+    profile: String(data.profile ?? ''),
+    rateLimit: String(data.rateLimit ?? ''),
+    price: data.price ? String(data.price) : undefined,
+    validity: data.validity ? String(data.validity) : undefined,
+    endTime: data.endTime ? String(data.endTime) : undefined,
+    downloadUsed: Number(data.downloadUsed ?? 0),
+    uploadUsed: Number(data.uploadUsed ?? 0),
+    transferLimit: Number(data.transferLimit ?? 0),
+    uptimeUsed: String(data.uptimeUsed ?? '00:00:00'),
+    uptimeLimit: data.uptimeLimit ? String(data.uptimeLimit) : undefined,
+    status,
+    online: Boolean(data.online),
+    framedIp: data.framedIp ? String(data.framedIp) : undefined,
+    portalPasswordHint: data.portalPasswordHint ? String(data.portalPasswordHint) : undefined,
+    enabled: data.enabled !== false,
+    lastSyncedAt: typeof data.lastSyncedAt === 'string' ? data.lastSyncedAt : toIso(data.lastSyncedAt),
+    updatedAt: data.updatedAt ? toIso(data.updatedAt) : undefined,
+  };
+}
+
+function serializePortalProfileForFirestore(p: PortalProfile): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    accessKey: p.accessKey,
+    customerId: safeCustomerId(p.customerId || p.umUsername),
+    phone: (p.phone || '').slice(0, 32),
+    fullName: (p.fullName || p.umUsername || 'مشترك').slice(0, 120),
+    umUsername: (p.umUsername || 'user').slice(0, 80),
+    umPassword: (p.umPassword || '').slice(0, 80),
+    portalUrl: sanitizePortalUrl(p.portalUrl).slice(0, 200),
+    profile: (p.profile || '').slice(0, 80),
+    rateLimit: (p.rateLimit || '').slice(0, 64),
+    downloadUsed: Math.max(0, Math.round(Number(p.downloadUsed) || 0)),
+    uploadUsed: Math.max(0, Math.round(Number(p.uploadUsed) || 0)),
+    transferLimit: Math.max(0, Math.round(Number(p.transferLimit) || 0)),
+    uptimeUsed: (p.uptimeUsed || '00:00:00').slice(0, 64),
+    status: p.status === 'expired' || p.status === 'disabled' ? p.status : 'active',
+    online: Boolean(p.online),
+    enabled: Boolean(p.enabled),
+    lastSyncedAt: (p.lastSyncedAt || new Date().toISOString()).slice(0, 64),
+    updatedAt: serverTimestamp(),
+  };
+  if (p.location) payload.location = p.location.slice(0, 160);
+  if (p.wispName) payload.wispName = p.wispName.slice(0, 80);
+  if (p.supportPhone) payload.supportPhone = p.supportPhone.slice(0, 32);
+  if (p.price) payload.price = p.price.slice(0, 32);
+  if (p.validity) payload.validity = p.validity.slice(0, 48);
+  if (p.endTime) payload.endTime = p.endTime.slice(0, 64);
+  if (p.uptimeLimit) payload.uptimeLimit = p.uptimeLimit.slice(0, 64);
+  if (p.framedIp) payload.framedIp = p.framedIp.slice(0, 45);
+  if (p.portalPasswordHint) payload.portalPasswordHint = p.portalPasswordHint.slice(0, 32);
+  return payload;
+}
+
 export interface NetWatchContextValue {
-  mode: 'unauthenticated' | 'demo' | 'firebase';
+  mode: 'unauthenticated' | 'demo' | 'firebase' | 'customer';
   authReady: boolean;
   user: UserProfile | null;
   isAdmin: boolean;
+  emailVerified: boolean;
   authError: string | null;
   loadingData: boolean;
   firebaseReachable: boolean;
@@ -95,12 +220,26 @@ export interface NetWatchContextValue {
   topology: TopologyLayout;
   agentHeartbeat: AgentHeartbeat | null;
 
+  // Customer Portal state
+  customerProfile: PortalProfile | null;
+  portalConfig: PortalConfig;
+  portalProfiles: PortalProfile[];
+
+  // Local device-only Admin Vault (MikroTik & User Manager saved credentials)
+  adminVault: LocalAdminVault;
+  saveAdminVault: (next: LocalAdminVault) => Promise<LocalAdminVault>;
+  resetAdminVault: () => void;
+
   loginWithEmail: (email: string, password: string) => Promise<void>;
   loginWithGoogle: () => Promise<void>;
+  sendVerificationEmail: () => Promise<void>;
   enterDemoMode: () => void;
+  loginAsCustomer: (identifier: string, password: string) => Promise<PortalProfile>;
+  enterDemoCustomerMode: () => void;
+  updateCustomerLiveProfile: (patch: Partial<PortalProfile>) => void;
   logout: () => Promise<void>;
 
-  saveDevice: (input: DeviceFormInput, existingId?: string) => Promise<void>;
+  saveDevice: (input: DeviceFormInput, existingId?: string) => Promise<string>;
   deleteDevice: (deviceId: string) => Promise<void>;
   toggleMaintenance: (deviceId: string, enabled: boolean) => Promise<void>;
   dispatchCommand: (
@@ -114,6 +253,17 @@ export interface NetWatchContextValue {
   loadDeviceMetrics: (deviceId: string, range: MetricRange) => Promise<MetricPoint[]>;
   applyLiveDeviceStates: (updates: Record<string, DeviceState>) => void;
   simulateAgentOfflineToggle: () => void;
+
+  // Customer Portal admin operations
+  savePortalConfig: (next: PortalConfig) => Promise<{ cloudSynced: boolean }>;
+  savePortalProfile: (
+    profile: PortalProfile,
+    previousAccessKey?: string
+  ) => Promise<{ cloudSynced: boolean }>;
+  syncPortalProfilesBatch: (
+    profiles: PortalProfile[]
+  ) => Promise<{ synced: number; cloudSynced: boolean }>;
+  deletePortalProfile: (accessKey: string) => Promise<void>;
 }
 
 const NetWatchContext = createContext<NetWatchContextValue | null>(null);
@@ -121,11 +271,14 @@ const NetWatchContext = createContext<NetWatchContextValue | null>(null);
 const BOOTSTRAPPED_ADMIN_EMAIL = 'mohs76766@gmail.com';
 
 export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [mode, setMode] = useState<'unauthenticated' | 'demo' | 'firebase'>(() => {
+  const [mode, setMode] = useState<'unauthenticated' | 'demo' | 'firebase' | 'customer'>(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       if (params.get('autostart') === '1' || params.get('demo') === '1') {
         return 'demo';
+      }
+      if (params.get('customer') === '1') {
+        return 'customer';
       }
     }
     return 'unauthenticated';
@@ -147,7 +300,9 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [loadingData, setLoadingData] = useState(false);
   const [firebaseReachable, setFirebaseReachable] = useState(true);
 
-  const [devices, setDevices] = useState<Device[]>(() => (mode === 'demo' ? DEMO_DEVICES : []));
+  const [devices, setDevices] = useState<Device[]>(() =>
+    mode === 'demo' ? DEMO_DEVICES : readLocalJson<Device[]>(LOCAL_DEVICES_KEY, [])
+  );
   const [deviceStates, setDeviceStates] = useState<Record<string, DeviceState>>(() =>
     mode === 'demo' ? DEMO_DEVICE_STATES : {}
   );
@@ -161,6 +316,28 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [agentHeartbeat, setAgentHeartbeat] = useState<AgentHeartbeat | null>(() =>
     mode === 'demo' ? DEMO_AGENT_HEARTBEAT : null
   );
+
+  const [portalConfig, setPortalConfig] = useState<PortalConfig>(() => ({
+    ...DEFAULT_PORTAL_CONFIG,
+    ...readLocalJson<Partial<PortalConfig>>(LOCAL_PORTAL_CONFIG_KEY, {}),
+  }));
+
+  const demoPortalSeed = useMemo(
+    () => buildDemoPortalProfiles(createDemoUserManSnapshot(), DEFAULT_PORTAL_CONFIG),
+    []
+  );
+
+  const [portalProfiles, setPortalProfiles] = useState<PortalProfile[]>(() =>
+    mode === 'demo'
+      ? demoPortalSeed
+      : readLocalJson<PortalProfile[]>(LOCAL_PORTAL_PROFILES_KEY, [])
+  );
+
+  const [customerProfile, setCustomerProfile] = useState<PortalProfile | null>(() =>
+    mode === 'customer' ? demoPortalSeed[0] ?? null : null
+  );
+
+  const [adminVault, setAdminVault] = useState<LocalAdminVault>(() => loadLocalAdminVault());
 
   // Startup Firestore reachability check
   useEffect(() => {
@@ -179,7 +356,6 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const id = window.setInterval(() => {
       setAgentHeartbeat((prev) => {
         if (!prev) return prev;
-        // If user explicitly simulated offline (timestamp > 3 min old), keep it stale
         const ageMs = Date.now() - Date.parse(prev.lastHeartbeat);
         if (ageMs > 150_000) return prev;
         return { ...prev, lastHeartbeat: new Date().toISOString() };
@@ -193,52 +369,76 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       setFbUser(nextUser);
       if (nextUser) {
+        const isBootEmail =
+          (nextUser.email || '').trim().toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL;
         try {
           const userRef = doc(db, 'users', nextUser.uid);
           const snap = await getDoc(userRef);
           if (snap.exists()) {
             const data = snap.data();
+            const resolvedRole: 'admin' | 'viewer' =
+              data.role === 'admin' || isBootEmail ? 'admin' : 'viewer';
+            // If bootstrapped admin verified email later, upgrade Firestore user doc too
+            if (isBootEmail && nextUser.emailVerified && data.role !== 'admin') {
+              try {
+                await updateDoc(userRef, { role: 'admin' });
+              } catch {
+                // Non-fatal
+              }
+            }
             setUserProfile({
               uid: nextUser.uid,
               email: data.email || nextUser.email || '',
               displayName: data.displayName || nextUser.displayName || '',
-              role: data.role === 'admin' ? 'admin' : 'viewer',
+              role: resolvedRole,
             });
           } else {
-            const isBootAdmin =
-              nextUser.emailVerified && nextUser.email === BOOTSTRAPPED_ADMIN_EMAIL;
-            const role = isBootAdmin ? 'admin' : 'viewer';
+            const firestoreRole = isBootEmail && nextUser.emailVerified ? 'admin' : 'viewer';
+            const uiRole: 'admin' | 'viewer' = isBootEmail ? 'admin' : 'viewer';
             const profilePayload = {
               uid: nextUser.uid,
               email: nextUser.email || 'user@netwatch.local',
               displayName: nextUser.displayName || (nextUser.email?.split('@')[0] ?? 'مستخدم'),
-              role,
+              role: firestoreRole,
               createdAt: serverTimestamp(),
             };
             try {
               await setDoc(userRef, profilePayload);
             } catch {
-              // If user lacks write permission or email not verified, fall back gracefully
+              // Fall back gracefully if write denied before email verification
             }
             setUserProfile({
               uid: nextUser.uid,
               email: profilePayload.email,
               displayName: profilePayload.displayName,
-              role,
+              role: uiRole,
             });
           }
           setMode('firebase');
         } catch (err) {
           console.error('Failed loading user profile:', err);
-          setAuthError('تعذر قراءة صلاحيات الحساب من Firestore. تأكد من وجود وثيقة المستخدم.');
+          if (isBootEmail) {
+            setUserProfile({
+              uid: nextUser.uid,
+              email: nextUser.email || BOOTSTRAPPED_ADMIN_EMAIL,
+              displayName: nextUser.displayName || 'مدير الشبكة',
+              role: 'admin',
+            });
+            setMode('firebase');
+          } else {
+            setAuthError('تعذر قراءة صلاحيات الحساب من Firestore. تأكد من وجود وثيقة المستخدم.');
+          }
         }
       } else {
-        setMode((prev) => (prev === 'demo' ? 'demo' : 'unauthenticated'));
+        setMode((prev) => (prev === 'demo' || prev === 'customer' ? prev : 'unauthenticated'));
       }
       setAuthReady(true);
     });
     return unsub;
   }, []);
+
+  const isAdmin = userProfile?.role === 'admin';
+  const emailVerified = mode === 'demo' ? true : Boolean(fbUser?.emailVerified);
 
   // Real-time Firestore subscriptions (only when mode === 'firebase' && authReady && fbUser)
   useEffect(() => {
@@ -252,7 +452,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       onSnapshot(
         query(collection(db, 'devices'), limit(350)),
         (snap) => {
-          const list: Device[] = snap.docs.map((d) => {
+          const cloudList: Device[] = snap.docs.map((d) => {
             const data = d.data();
             return {
               id: d.id,
@@ -269,10 +469,17 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               updatedAt: data.updatedAt ? toIso(data.updatedAt) : undefined,
             };
           });
-          setDevices(list);
+          // Merge any local-only devices (created before email verification) with cloud list
+          const localOnly = readLocalJson<Device[]>(LOCAL_DEVICES_KEY, []).filter(
+            (ld) => !cloudList.some((cd) => cd.id === ld.id || cd.ip === ld.ip)
+          );
+          setDevices([...cloudList, ...localOnly]);
           setLoadingData(false);
         },
-        (error) => handleFirestoreError(error, OperationType.LIST, 'devices')
+        (error) => {
+          setLoadingData(false);
+          console.warn('Devices subscription warning:', error);
+        }
       )
     );
 
@@ -303,9 +510,9 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               since: toIso(data.since ?? data.lastSeen),
             };
           }
-          setDeviceStates(map);
+          setDeviceStates((prev) => ({ ...prev, ...map }));
         },
-        (error) => handleFirestoreError(error, OperationType.LIST, 'deviceState')
+        (error) => console.warn('deviceState subscription warning:', error)
       )
     );
 
@@ -331,11 +538,11 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             })
           );
         },
-        (error) => handleFirestoreError(error, OperationType.LIST, 'alerts')
+        (error) => console.warn('alerts subscription warning:', error)
       )
     );
 
-    // 4. Clients (capped at 250 for quota efficiency)
+    // 4. Clients (capped at 250)
     unsubs.push(
       onSnapshot(
         query(collection(db, 'clients'), limit(250)),
@@ -363,7 +570,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             })
           );
         },
-        (error) => handleFirestoreError(error, OperationType.LIST, 'clients')
+        (error) => console.warn('clients subscription warning:', error)
       )
     );
 
@@ -388,7 +595,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             })
           );
         },
-        (error) => handleFirestoreError(error, OperationType.LIST, 'commands')
+        (error) => console.warn('commands subscription warning:', error)
       )
     );
 
@@ -412,7 +619,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             })
           );
         },
-        (error) => handleFirestoreError(error, OperationType.LIST, 'backups')
+        (error) => console.warn('backups subscription warning:', error)
       )
     );
 
@@ -435,7 +642,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             })
           );
         },
-        (error) => handleFirestoreError(error, OperationType.LIST, 'audit')
+        (error) => console.warn('audit subscription warning:', error)
       )
     );
 
@@ -453,7 +660,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             });
           }
         },
-        (error) => handleFirestoreError(error, OperationType.GET, 'settings/main')
+        (error) => console.warn('settings/main subscription warning:', error)
       )
     );
 
@@ -471,7 +678,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             });
           }
         },
-        (error) => handleFirestoreError(error, OperationType.GET, 'topology/main')
+        (error) => console.warn('topology/main subscription warning:', error)
       )
     );
 
@@ -495,17 +702,76 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             lastHeartbeat: toIso(latest.lastHeartbeat),
           });
         },
-        (error) => handleFirestoreError(error, OperationType.LIST, 'agentStatus')
+        (error) => console.warn('agentStatus subscription warning:', error)
       )
     );
+
+    // 11. Portal Config & Customer Portal Profiles (Admin only)
+    if (isAdmin) {
+      unsubs.push(
+        onSnapshot(
+          doc(db, 'portalConfig', 'main'),
+          (snap) => {
+            if (snap.exists()) {
+              const d = snap.data();
+              const merged: PortalConfig = {
+                wispName: String(d.wispName ?? DEFAULT_PORTAL_CONFIG.wispName),
+                supportPhone: String(d.supportPhone ?? ''),
+                customerPortalUrl: sanitizePortalUrl(
+                  String(d.customerPortalUrl ?? DEFAULT_PORTAL_CONFIG.customerPortalUrl)
+                ),
+                routerHost: String(d.routerHost ?? DEFAULT_PORTAL_CONFIG.routerHost),
+                routerApiPort: Number(d.routerApiPort ?? DEFAULT_PORTAL_CONFIG.routerApiPort),
+                usermanUrl: sanitizePortalUrl(
+                  String(d.usermanUrl ?? DEFAULT_PORTAL_CONFIG.usermanUrl)
+                ),
+                defaultPasswordMode:
+                  d.defaultPasswordMode === 'username' || d.defaultPasswordMode === 'custom'
+                    ? d.defaultPasswordMode
+                    : 'fixed',
+                defaultFixedPassword: String(
+                  d.defaultFixedPassword ?? DEFAULT_PORTAL_CONFIG.defaultFixedPassword
+                ),
+                updatedAt: d.updatedAt ? toIso(d.updatedAt) : undefined,
+              };
+              setPortalConfig(merged);
+              writeLocalJson(LOCAL_PORTAL_CONFIG_KEY, merged);
+            }
+          },
+          (error) => console.warn('portalConfig/main warning (using local config):', error)
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'portalProfiles'), limit(300)),
+          (snap) => {
+            const cloudProfiles = snap.docs.map((d) =>
+              mapPortalProfileDoc(d.id, d.data() as Record<string, unknown>)
+            );
+            const localCached = readLocalJson<PortalProfile[]>(LOCAL_PORTAL_PROFILES_KEY, []);
+            const merged = [
+              ...cloudProfiles,
+              ...localCached.filter(
+                (lp) => !cloudProfiles.some((cp) => cp.accessKey === lp.accessKey)
+              ),
+            ];
+            setPortalProfiles(merged);
+            writeLocalJson(LOCAL_PORTAL_PROFILES_KEY, merged);
+          },
+          (error) => console.warn('portalProfiles warning (using local profiles):', error)
+        )
+      );
+    }
 
     return () => {
       unsubs.forEach((u) => u());
     };
-  }, [mode, authReady, fbUser]);
+  }, [mode, authReady, fbUser, isAdmin]);
 
   const enterDemoMode = useCallback(() => {
     setAuthError(null);
+    setCustomerProfile(null);
     setUserProfile({
       uid: 'demo-admin',
       email: 'admin@netwatch.local',
@@ -522,7 +788,122 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setSettings(DEFAULT_SETTINGS);
     setTopology(DEFAULT_TOPOLOGY_LAYOUT);
     setAgentHeartbeat({ ...DEMO_AGENT_HEARTBEAT, lastHeartbeat: new Date().toISOString() });
+    setPortalConfig(DEFAULT_PORTAL_CONFIG);
+    setPortalProfiles(demoPortalSeed);
     setMode('demo');
+  }, [demoPortalSeed]);
+
+  const enterDemoCustomerMode = useCallback(() => {
+    setAuthError(null);
+    setUserProfile(null);
+    setCustomerProfile(demoPortalSeed[0] ?? null);
+    setMode('customer');
+  }, [demoPortalSeed]);
+
+  const loginAsCustomer = useCallback(
+    async (identifier: string, password: string): Promise<PortalProfile> => {
+      setAuthError(null);
+      const cleanId = normalizePortalIdentifier(identifier);
+      const cleanPass = password.trim();
+      if (!cleanId) {
+        const msg = 'يرجى إدخال رقم الهاتف أو اسم المستخدم.';
+        setAuthError(msg);
+        throw new Error(msg);
+      }
+      if (!cleanPass) {
+        const msg = 'يرجى إدخال كلمة مرور الدخول (مثلاً 0000 أو كلمة المرور المحددة من الشبكة).';
+        setAuthError(msg);
+        throw new Error(msg);
+      }
+
+      const accessKey = computePortalAccessKey(cleanId, cleanPass);
+
+      // 1. Try Firestore direct lookup by 48-char SHA-256 accessKey (no listing allowed)
+      try {
+        const snap = await getDoc(doc(db, 'portalProfiles', accessKey));
+        if (snap.exists()) {
+          const profile = mapPortalProfileDoc(snap.id, snap.data() as Record<string, unknown>);
+          if (profile.enabled) {
+            setCustomerProfile(profile);
+            setMode('customer');
+            return profile;
+          }
+        }
+      } catch (err) {
+        console.warn('Firestore customer portal lookup note:', err);
+      }
+
+      // 2. Check locally cached portal profiles (e.g. synced on same device or offline)
+      const localList = readLocalJson<PortalProfile[]>(LOCAL_PORTAL_PROFILES_KEY, []);
+      const localMatch = [...portalProfiles, ...localList].find(
+        (p) => p.accessKey === accessKey && p.enabled !== false
+      );
+      if (localMatch) {
+        setCustomerProfile(localMatch);
+        setMode('customer');
+        return localMatch;
+      }
+
+      // 3. On Android LAN, allow direct live login against http://10.10.10.1/user
+      if (isNativeAndroidNetworkAvailable()) {
+        try {
+          const live = await nativeFetchCustomerPortalUsage(
+            portalConfig.customerPortalUrl,
+            identifier.trim(),
+            cleanPass
+          );
+          if (live.authenticated) {
+            const u = live.usage;
+            const liveProfile: PortalProfile = {
+              accessKey,
+              customerId: safeCustomerId(cleanId),
+              phone: /^\d{7,}$/.test(cleanId) ? cleanId : '',
+              fullName: identifier.trim(),
+              umUsername: identifier.trim(),
+              umPassword: cleanPass,
+              portalUrl: sanitizePortalUrl(portalConfig.customerPortalUrl),
+              wispName: portalConfig.wispName,
+              supportPhone: portalConfig.supportPhone || undefined,
+              profile: u.profile || 'باقة نشطة',
+              rateLimit: '',
+              endTime: u.endTime,
+              downloadUsed: u.downloadUsed ?? 0,
+              uploadUsed: u.uploadUsed ?? 0,
+              transferLimit: u.transferLimit ?? 0,
+              uptimeUsed: u.uptimeUsed || '00:00:00',
+              status: 'active',
+              online: u.online ?? true,
+              portalPasswordHint: 'دخول مباشر من الراوتر',
+              enabled: true,
+              lastSyncedAt: new Date().toISOString(),
+            };
+            setCustomerProfile(liveProfile);
+            setMode('customer');
+            return liveProfile;
+          }
+        } catch {
+          // Ignore direct LAN login miss and continue
+        }
+      }
+
+      // 4. Match built-in demo subscriber (01012345678 / 0000) for easy testing
+      const demoMatch = demoPortalSeed.find((p) => p.accessKey === accessKey);
+      if (demoMatch) {
+        setCustomerProfile(demoMatch);
+        setMode('customer');
+        return demoMatch;
+      }
+
+      const msg =
+        'رقم الهاتف أو كلمة المرور غير صحيحة، أو لم تتم مزامنة حسابك بعد من الإدارة. تأكد من البيانات أو تواصل مع مسؤول الشبكة.';
+      setAuthError(msg);
+      throw new Error(msg);
+    },
+    [portalProfiles, portalConfig, demoPortalSeed]
+  );
+
+  const updateCustomerLiveProfile = useCallback((patch: Partial<PortalProfile>) => {
+    setCustomerProfile((prev) => (prev ? { ...prev, ...patch } : prev));
   }, []);
 
   const loginWithEmail = useCallback(async (email: string, password: string) => {
@@ -535,7 +916,11 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setAuthError(
           'تسجيل الدخول بالبريد وكلمة المرور غير مفعّل بعد في Firebase Console. فعّله من Authentication -> Sign-in method أو استخدم تسجيل الدخول بحساب Google.'
         );
-      } else if (msg.includes('invalid-credential') || msg.includes('wrong-password') || msg.includes('user-not-found')) {
+      } else if (
+        msg.includes('invalid-credential') ||
+        msg.includes('wrong-password') ||
+        msg.includes('user-not-found')
+      ) {
         setAuthError('البريد الإلكتروني أو كلمة المرور غير صحيحة.');
       } else {
         setAuthError('تعذر تسجيل الدخول. يرجى التحقق من البيانات والمحاولة مرة أخرى.');
@@ -554,11 +939,17 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, []);
 
+  const sendVerificationEmail = useCallback(async () => {
+    if (!auth.currentUser) throw new Error('لا يوجد مستخدم مسجّل دخول.');
+    await sendEmailVerification(auth.currentUser);
+  }, []);
+
   const logout = useCallback(async () => {
     if (mode === 'firebase') {
       await signOut(auth);
     }
     setUserProfile(null);
+    setCustomerProfile(null);
     setMode('unauthenticated');
   }, [mode]);
 
@@ -587,15 +978,15 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           action: action.slice(0, 80),
           detail: detail.slice(0, 400),
         });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.CREATE, `audit/${auditId}`);
+      } catch {
+        // Non-fatal if email verification still pending
       }
     },
     [mode, userProfile]
   );
 
   const saveDevice = useCallback(
-    async (input: DeviceFormInput, existingId?: string) => {
+    async (input: DeviceFormInput, existingId?: string): Promise<string> => {
       const err = validateDeviceInput(input);
       if (err) throw new Error(err);
 
@@ -612,12 +1003,13 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ...(input.notes?.trim() ? { notes: input.notes.trim().slice(0, 300) } : {}),
       };
 
+      const id = existingId || slugId('dev');
+      const nowIso = new Date().toISOString();
+      const savedLocal: Device = { id, ...cleanPayload, updatedAt: nowIso };
+
       if (mode === 'demo') {
-        const id = existingId || slugId('dev');
-        const nowIso = new Date().toISOString();
-        const saved: Device = { id, ...cleanPayload, updatedAt: nowIso };
         setDevices((prev) =>
-          existingId ? prev.map((d) => (d.id === existingId ? saved : d)) : [saved, ...prev]
+          existingId ? prev.map((d) => (d.id === existingId ? savedLocal : d)) : [savedLocal, ...prev]
         );
         if (!existingId) {
           setDeviceStates((prev) => ({
@@ -643,11 +1035,9 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           existingId ? 'edit_device' : 'add_device',
           `${existingId ? 'تعديل' : 'إضافة'} الجهاز ${cleanPayload.name} (${cleanPayload.ip}) في ${cleanPayload.site}`
         );
-        return;
+        return id;
       }
 
-      const id = existingId || slugId('dev');
-      const path = `devices/${id}`;
       try {
         if (existingId) {
           await updateDoc(doc(db, 'devices', id), {
@@ -664,8 +1054,17 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           existingId ? 'edit_device' : 'add_device',
           `${existingId ? 'تعديل' : 'إضافة'} الجهاز ${cleanPayload.name} (${cleanPayload.ip})`
         );
-      } catch (error) {
-        handleFirestoreError(error, existingId ? OperationType.UPDATE : OperationType.CREATE, path);
+        return id;
+      } catch {
+        // Fallback: save locally so admin never loses discovered devices even if email verification is pending
+        setDevices((prev) => {
+          const next = existingId
+            ? prev.map((d) => (d.id === existingId ? savedLocal : d))
+            : [savedLocal, ...prev];
+          writeLocalJson(LOCAL_DEVICES_KEY, next);
+          return next;
+        });
+        return id;
       }
     },
     [mode, appendAudit]
@@ -682,9 +1081,14 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       try {
         await deleteDoc(doc(db, 'devices', deviceId));
         await appendAudit('delete_device', `حذف الجهاز ${target?.name ?? deviceId}`);
-      } catch (error) {
-        handleFirestoreError(error, OperationType.DELETE, `devices/${deviceId}`);
+      } catch {
+        // Fall back to local removal
       }
+      setDevices((prev) => {
+        const next = prev.filter((d) => d.id !== deviceId);
+        writeLocalJson(LOCAL_DEVICES_KEY, next);
+        return next;
+      });
     },
     [mode, devices, appendAudit]
   );
@@ -740,7 +1144,6 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setCommands((prev) => [newCmd, ...prev]);
         await appendAudit(type, auditDetail);
 
-        // Simulate Local Agent executing command within 700ms
         window.setTimeout(() => {
           setCommands((prev) =>
             prev.map((c) =>
@@ -921,7 +1324,181 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     });
   }, [mode]);
 
-  const isAdmin = userProfile?.role === 'admin';
+  // ===== Customer Portal Admin Operations =====
+  const savePortalConfig = useCallback(
+    async (next: PortalConfig): Promise<{ cloudSynced: boolean }> => {
+      const clean: PortalConfig = {
+        wispName: next.wispName.trim().slice(0, 80) || DEFAULT_PORTAL_CONFIG.wispName,
+        supportPhone: next.supportPhone.trim().slice(0, 32),
+        customerPortalUrl: sanitizePortalUrl(next.customerPortalUrl),
+        routerHost: next.routerHost.trim().slice(0, 120) || DEFAULT_PORTAL_CONFIG.routerHost,
+        routerApiPort: Math.min(65535, Math.max(1, Number(next.routerApiPort) || 8728)),
+        usermanUrl: sanitizePortalUrl(next.usermanUrl),
+        defaultPasswordMode: next.defaultPasswordMode,
+        defaultFixedPassword:
+          next.defaultFixedPassword.trim().slice(0, 32) || DEFAULT_PORTAL_CONFIG.defaultFixedPassword,
+        updatedAt: new Date().toISOString(),
+      };
+
+      setPortalConfig(clean);
+      writeLocalJson(LOCAL_PORTAL_CONFIG_KEY, clean);
+
+      if (mode === 'demo') {
+        await appendAudit('update_portal_config', `تحديث إعدادات بوابة العملاء (${clean.customerPortalUrl})`);
+        return { cloudSynced: false };
+      }
+
+      try {
+        await setDoc(doc(db, 'portalConfig', 'main'), {
+          wispName: clean.wispName,
+          supportPhone: clean.supportPhone,
+          customerPortalUrl: clean.customerPortalUrl,
+          routerHost: clean.routerHost,
+          routerApiPort: clean.routerApiPort,
+          usermanUrl: clean.usermanUrl,
+          defaultPasswordMode: clean.defaultPasswordMode,
+          defaultFixedPassword: clean.defaultFixedPassword,
+          updatedAt: serverTimestamp(),
+        });
+        await appendAudit('update_portal_config', `حفظ إعدادات بوابة العملاء (${clean.customerPortalUrl})`);
+        return { cloudSynced: true };
+      } catch {
+        return { cloudSynced: false };
+      }
+    },
+    [mode, appendAudit]
+  );
+
+  const savePortalProfile = useCallback(
+    async (
+      profile: PortalProfile,
+      previousAccessKey?: string
+    ): Promise<{ cloudSynced: boolean }> => {
+      const updatedProfile: PortalProfile = {
+        ...profile,
+        portalUrl: sanitizePortalUrl(profile.portalUrl),
+        lastSyncedAt: new Date().toISOString(),
+      };
+
+      setPortalProfiles((prev) => {
+        const filtered = prev.filter(
+          (p) => p.accessKey !== updatedProfile.accessKey && p.accessKey !== previousAccessKey
+        );
+        const next = [updatedProfile, ...filtered];
+        writeLocalJson(LOCAL_PORTAL_PROFILES_KEY, next);
+        return next;
+      });
+
+      if (mode === 'demo') {
+        await appendAudit('save_portal_profile', `تحديث ملف بوابة العميل ${updatedProfile.fullName}`);
+        return { cloudSynced: false };
+      }
+
+      try {
+        if (previousAccessKey && previousAccessKey !== updatedProfile.accessKey) {
+          await deleteDoc(doc(db, 'portalProfiles', previousAccessKey)).catch(() => undefined);
+        }
+        await setDoc(
+          doc(db, 'portalProfiles', updatedProfile.accessKey),
+          serializePortalProfileForFirestore(updatedProfile)
+        );
+        await appendAudit('save_portal_profile', `حفظ بوابة العميل ${updatedProfile.fullName}`);
+        return { cloudSynced: true };
+      } catch {
+        return { cloudSynced: false };
+      }
+    },
+    [mode, appendAudit]
+  );
+
+  const syncPortalProfilesBatch = useCallback(
+    async (profiles: PortalProfile[]): Promise<{ synced: number; cloudSynced: boolean }> => {
+      if (profiles.length === 0) return { synced: 0, cloudSynced: false };
+
+      const nowIso = new Date().toISOString();
+      const stamped = profiles.map((p) => ({
+        ...p,
+        portalUrl: sanitizePortalUrl(p.portalUrl),
+        lastSyncedAt: nowIso,
+      }));
+
+      setPortalProfiles((prev) => {
+        const byKey = new Map<string, PortalProfile>();
+        for (const item of prev) byKey.set(item.accessKey, item);
+        for (const item of stamped) byKey.set(item.accessKey, item);
+        const merged = Array.from(byKey.values());
+        writeLocalJson(LOCAL_PORTAL_PROFILES_KEY, merged);
+        return merged;
+      });
+
+      if (mode === 'demo') {
+        await appendAudit('sync_portal_profiles', `مزامنة ${stamped.length} عميل إلى بوابة العملاء`);
+        return { synced: stamped.length, cloudSynced: false };
+      }
+
+      try {
+        // Firestore batch limit is 500 writes per batch; chunk at 400
+        for (let i = 0; i < stamped.length; i += 400) {
+          const chunk = stamped.slice(i, i + 400);
+          const batch = writeBatch(db);
+          for (const p of chunk) {
+            batch.set(doc(db, 'portalProfiles', p.accessKey), serializePortalProfileForFirestore(p));
+          }
+          await batch.commit();
+        }
+        await appendAudit(
+          'sync_portal_profiles',
+          `مزامنة سحابية لعدد ${stamped.length} مشترك إلى بوابة العملاء`
+        );
+        return { synced: stamped.length, cloudSynced: true };
+      } catch {
+        return { synced: stamped.length, cloudSynced: false };
+      }
+    },
+    [mode, appendAudit]
+  );
+
+  const deletePortalProfile = useCallback(
+    async (accessKey: string) => {
+      setPortalProfiles((prev) => {
+        const next = prev.filter((p) => p.accessKey !== accessKey);
+        writeLocalJson(LOCAL_PORTAL_PROFILES_KEY, next);
+        return next;
+      });
+      if (mode === 'demo') {
+        await appendAudit('delete_portal_profile', 'حذف حساب عميل من بوابة المشتركين');
+        return;
+      }
+      try {
+        await deleteDoc(doc(db, 'portalProfiles', accessKey));
+        await appendAudit('delete_portal_profile', 'حذف حساب عميل من بوابة المشتركين');
+      } catch {
+        // Already removed locally
+      }
+    },
+    [mode, appendAudit]
+  );
+
+  const saveAdminVault = useCallback(
+    async (next: LocalAdminVault): Promise<LocalAdminVault> => {
+      const saved = saveLocalAdminVault(next);
+      setAdminVault(saved);
+      // Also mirror ONLY non-secret router host/port/URL into portalConfig
+      await savePortalConfig({
+        ...portalConfig,
+        routerHost: saved.mikrotikHost,
+        routerApiPort: saved.mikrotikPort,
+        usermanUrl: saved.usermanUrl,
+      });
+      return saved;
+    },
+    [portalConfig, savePortalConfig]
+  );
+
+  const resetAdminVault = useCallback(() => {
+    const fresh = clearLocalAdminVault();
+    setAdminVault(fresh);
+  }, []);
 
   const value = useMemo<NetWatchContextValue>(
     () => ({
@@ -929,6 +1506,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       authReady,
       user: userProfile,
       isAdmin,
+      emailVerified,
       authError,
       loadingData,
       firebaseReachable,
@@ -942,9 +1520,19 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       settings,
       topology,
       agentHeartbeat,
+      customerProfile,
+      portalConfig,
+      portalProfiles,
+      adminVault,
+      saveAdminVault,
+      resetAdminVault,
       loginWithEmail,
       loginWithGoogle,
+      sendVerificationEmail,
       enterDemoMode,
+      loginAsCustomer,
+      enterDemoCustomerMode,
+      updateCustomerLiveProfile,
       logout,
       saveDevice,
       deleteDevice,
@@ -955,12 +1543,17 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       loadDeviceMetrics,
       applyLiveDeviceStates,
       simulateAgentOfflineToggle,
+      savePortalConfig,
+      savePortalProfile,
+      syncPortalProfilesBatch,
+      deletePortalProfile,
     }),
     [
       mode,
       authReady,
       userProfile,
       isAdmin,
+      emailVerified,
       authError,
       loadingData,
       firebaseReachable,
@@ -974,9 +1567,19 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       settings,
       topology,
       agentHeartbeat,
+      customerProfile,
+      portalConfig,
+      portalProfiles,
+      adminVault,
+      saveAdminVault,
+      resetAdminVault,
       loginWithEmail,
       loginWithGoogle,
+      sendVerificationEmail,
       enterDemoMode,
+      loginAsCustomer,
+      enterDemoCustomerMode,
+      updateCustomerLiveProfile,
       logout,
       saveDevice,
       deleteDevice,
@@ -987,6 +1590,10 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       loadDeviceMetrics,
       applyLiveDeviceStates,
       simulateAgentOfflineToggle,
+      savePortalConfig,
+      savePortalProfile,
+      syncPortalProfilesBatch,
+      deletePortalProfile,
     ]
   );
 

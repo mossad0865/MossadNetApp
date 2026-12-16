@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Cpu,
@@ -43,6 +43,7 @@ import {
   nativeFetchMikrotikSnapshot,
   type NativeMikrotikConfig,
 } from '../lib/nativeBridge';
+import { isAdminVaultConfigured } from '../lib/adminVault';
 import { formatBps, formatBytes } from '../utils/metrics';
 import { CpeAccessModal } from './CpeAccessModal';
 
@@ -63,17 +64,25 @@ const PROTOCOL_DEFAULT_PORT: Record<MikrotikProtocolMode, number> = {
 };
 
 export const MikrotikExplorerPage: React.FC = () => {
-  const { saveDevice, isAdmin } = useNetWatch();
+  const { saveDevice, isAdmin, portalConfig, adminVault, saveAdminVault } = useNetWatch();
 
-  // Connection form state (credentials kept in React memory ONLY)
-  const [host, setHost] = useState('');
-  const [protocol, setProtocol] = useState<MikrotikProtocolMode>('api');
-  const [port, setPort] = useState('8728');
-  const [username, setUsername] = useState('admin');
-  const [password, setPassword] = useState('');
+  // Connection form state (pre-filled automatically from local encrypted device vault)
+  const [host, setHost] = useState(
+    () => adminVault.mikrotikHost || portalConfig.routerHost || '10.10.10.1'
+  );
+  const [protocol, setProtocol] = useState<MikrotikProtocolMode>(
+    () => adminVault.mikrotikProtocol || 'api'
+  );
+  const [port, setPort] = useState(
+    () => String(adminVault.mikrotikPort || portalConfig.routerApiPort || 8728)
+  );
+  const [username, setUsername] = useState(() => adminVault.mikrotikUsername || 'admin');
+  const [password, setPassword] = useState(() => adminVault.mikrotikPassword || '');
   const [showPassword, setShowPassword] = useState(false);
   const [useLocalBridge, setUseLocalBridge] = useState(false);
   const [localBridgeUrl, setLocalBridgeUrl] = useState('http://127.0.0.1:8787');
+  const autoConnectTriedRef = useRef(false);
+  const vaultConfigured = isAdminVaultConfigured(adminVault);
 
   // Session & data state
   const [sessionToken, setSessionToken] = useState<string | null>(null);
@@ -122,8 +131,16 @@ export const MikrotikExplorerPage: React.FC = () => {
     setPort(String(PROTOCOL_DEFAULT_PORT[next]));
   };
 
-  const handleConnect = async (e: React.FormEvent) => {
-    e.preventDefault();
+  useEffect(() => {
+    if (snapshot) return;
+    if (adminVault.mikrotikHost) setHost(adminVault.mikrotikHost);
+    if (adminVault.mikrotikProtocol) setProtocol(adminVault.mikrotikProtocol);
+    if (adminVault.mikrotikPort) setPort(String(adminVault.mikrotikPort));
+    if (adminVault.mikrotikUsername) setUsername(adminVault.mikrotikUsername);
+    if (adminVault.mikrotikPassword) setPassword(adminVault.mikrotikPassword);
+  }, [adminVault.savedAt]);
+
+  const executeConnect = async () => {
     setErrorMsg(null);
     setIsPrivateLanError(false);
 
@@ -154,6 +171,15 @@ export const MikrotikExplorerPage: React.FC = () => {
         setSnapshot(snap);
         if (snap.pppProfiles?.[0]) setNewPppProfile(snap.pppProfiles[0]);
         if (snap.hotspotProfiles?.[0]) setNewHsProfile(snap.hotspotProfiles[0]);
+        void saveAdminVault({
+          ...adminVault,
+          mikrotikHost: host.trim(),
+          mikrotikProtocol: protocol,
+          mikrotikPort: targetPort,
+          mikrotikUsername: username.trim(),
+          mikrotikPassword: password,
+          setupCompleted: true,
+        });
         showToast(`تم الاتصال المباشر من الهاتف بجهاز ${snap.identity}`);
         return;
       }
@@ -184,6 +210,15 @@ export const MikrotikExplorerPage: React.FC = () => {
       setSnapshot(data.snapshot);
       if (data.snapshot?.pppProfiles?.[0]) setNewPppProfile(data.snapshot.pppProfiles[0]);
       if (data.snapshot?.hotspotProfiles?.[0]) setNewHsProfile(data.snapshot.hotspotProfiles[0]);
+      void saveAdminVault({
+        ...adminVault,
+        mikrotikHost: host.trim(),
+        mikrotikProtocol: protocol,
+        mikrotikPort: targetPort,
+        mikrotikUsername: username.trim(),
+        mikrotikPassword: password,
+        setupCompleted: true,
+      });
       showToast(`تم الاتصال بنجاح بجهاز ${data.snapshot.identity}`);
     } catch (err) {
       setErrorMsg(formatConnectionError(err, { useLocalBridge, localBridgeUrl }));
@@ -191,6 +226,26 @@ export const MikrotikExplorerPage: React.FC = () => {
       setLoading(false);
     }
   };
+
+  const handleConnect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeConnect();
+  };
+
+  useEffect(() => {
+    if (
+      autoConnectTriedRef.current ||
+      !adminVault.autoConnectOnOpen ||
+      !vaultConfigured ||
+      !usingNativeDirect ||
+      snapshot ||
+      loading
+    ) {
+      return;
+    }
+    autoConnectTriedRef.current = true;
+    void executeConnect();
+  }, [adminVault.autoConnectOnOpen, vaultConfigured, usingNativeDirect]);
 
   const handleStartDemo = () => {
     setErrorMsg(null);
@@ -274,7 +329,7 @@ export const MikrotikExplorerPage: React.FC = () => {
     setSessionToken(null);
     setIsDemoSession(false);
     setSnapshot(null);
-    setPassword('');
+    setPassword(adminVault.mikrotikPassword || '');
     setErrorMsg(null);
   };
 
@@ -718,10 +773,19 @@ export const MikrotikExplorerPage: React.FC = () => {
               )}
             </div>
 
+            {vaultConfigured && (
+              <div className="rounded-lg border border-sky-200 dark:border-sky-800/70 bg-sky-50/70 dark:bg-sky-950/30 px-3.5 py-2 text-xs text-sky-800 dark:text-sky-200 flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                <span>
+                  تمت تعبئة بيانات الميكروتيك المحفوظة تلقائياً من تبويب <strong>«الإعداد والربط»</strong> — اضغط اتصال مباشرة.
+                </span>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
               <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                 <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                <span>كلمة المرور تبقى في جلسة ذاكرة مؤقتة فقط ولا تُحفظ في Firestore أو القرص.</span>
+                <span>بيانات الدخول محفوظة محلياً على جهازك فقط ولا تُرفع أبداً إلى Firestore.</span>
               </div>
               <button
                 type="submit"

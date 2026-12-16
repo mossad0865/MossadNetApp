@@ -11,6 +11,7 @@ import { DEVICE_TYPE_LABELS, type Device, type DeviceState, type DeviceType } fr
 
 interface Props {
   open: boolean;
+  autoStart?: boolean;
   onClose: () => void;
   existingDevices: Device[];
   onImportDevices: (
@@ -28,6 +29,7 @@ interface Props {
 
 export const NetworkScannerModal: React.FC<Props> = ({
   open,
+  autoStart = false,
   onClose,
   existingDevices,
   onImportDevices,
@@ -47,25 +49,8 @@ export const NetworkScannerModal: React.FC<Props> = ({
 
   const existingIpSet = new Set(existingDevices.map((d) => d.ip.trim()));
 
-  useEffect(() => {
-    if (!open) return;
-    setErrorMsg(null);
-    setDoneMsg(null);
-    if (nativeReady) {
-      nativeGetLocalSubnet()
-        .then((info) => {
-          if (info.ip) setDetectedPhoneIp(info.ip);
-          if (info.subnetPrefix) setSubnetPrefix(info.subnetPrefix);
-        })
-        .catch(() => undefined);
-    }
-  }, [open, nativeReady]);
-
-  if (!open) return null;
-
-  const handleScan = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const clean = subnetPrefix.trim().replace(/\.$/, '');
+  const runScan = async (targetPrefix: string) => {
+    const clean = targetPrefix.trim().replace(/\.$/, '');
     if (!/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean)) {
       setErrorMsg('أدخل أول 3 أجزاء من الشبكة فقط، مثال: 192.168.88 أو 192.168.1 أو 10.10.0');
       return;
@@ -113,6 +98,34 @@ export const NetworkScannerModal: React.FC<Props> = ({
     } finally {
       setScanning(false);
     }
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    setErrorMsg(null);
+    setDoneMsg(null);
+    if (nativeReady) {
+      nativeGetLocalSubnet()
+        .then((info) => {
+          if (info.ip) setDetectedPhoneIp(info.ip);
+          const detectedPrefix = info.subnetPrefix || subnetPrefix;
+          if (info.subnetPrefix) setSubnetPrefix(info.subnetPrefix);
+          if (autoStart && detectedPrefix) {
+            void runScan(detectedPrefix);
+          }
+        })
+        .catch(() => {
+          if (autoStart) void runScan(subnetPrefix);
+        });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, nativeReady, autoStart]);
+
+  if (!open) return null;
+
+  const handleScan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runScan(subnetPrefix);
   };
 
   const toggleSelect = (ip: string) => {

@@ -16,7 +16,7 @@ interface Props {
   devices: Device[];
   sites: string[];
   onClose: () => void;
-  onSave: (input: DeviceFormInput, existingId?: string) => Promise<void>;
+  onSave: (input: DeviceFormInput, existingId?: string) => Promise<void | string>;
 }
 
 export const DeviceFormModal: React.FC<Props> = ({

@@ -160,10 +160,56 @@ export interface TopologyLayout {
   updatedAt?: string;
 }
 
+export type PortalPasswordMode = 'fixed' | 'username' | 'custom';
+
+export interface PortalConfig {
+  wispName: string;
+  supportPhone: string;
+  routerHost: string;
+  routerApiPort: number;
+  usermanUrl: string;
+  customerPortalUrl: string;
+  defaultPasswordMode: PortalPasswordMode;
+  defaultFixedPassword: string;
+  updatedAt?: string;
+}
+
+export interface PortalProfile {
+  accessKey: string;
+  customerId: string;
+  phone: string;
+  fullName: string;
+  location?: string;
+  umUsername: string;
+  umPassword: string;
+  portalUrl: string;
+  wispName?: string;
+  supportPhone?: string;
+  profile: string;
+  rateLimit: string;
+  price?: string;
+  validity?: string;
+  endTime?: string;
+  downloadUsed: number;
+  uploadUsed: number;
+  transferLimit: number;
+  uptimeUsed: string;
+  uptimeLimit?: string;
+  status: 'active' | 'expired' | 'disabled';
+  online: boolean;
+  framedIp?: string;
+  portalPasswordHint?: string;
+  enabled: boolean;
+  lastSyncedAt: string;
+  updatedAt?: string;
+}
+
 export type ActiveTab =
+  | 'setup'
   | 'overview'
   | 'mikrotik'
   | 'userman'
+  | 'portal'
   | 'alerts'
   | 'clients'
   | 'topology'

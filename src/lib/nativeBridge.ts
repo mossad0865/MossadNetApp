@@ -78,6 +78,8 @@ interface MousaadNetworkPluginInterface {
     endHost?: number;
     timeoutMs?: number;
   }): Promise<{ ok: boolean; subnetPrefix: string; devices: NativeDeviceProbe[] }>;
+
+  exitApp(): Promise<void>;
 }
 
 const MousaadNetwork = registerPlugin<MousaadNetworkPluginInterface>('MousaadNetwork');
@@ -87,6 +89,15 @@ export function isNativeAndroidNetworkAvailable(): boolean {
     return Capacitor.isNativePlatform() && Capacitor.isPluginAvailable('MousaadNetwork');
   } catch {
     return false;
+  }
+}
+
+export async function nativeExitApp(): Promise<void> {
+  if (!isNativeAndroidNetworkAvailable()) return;
+  try {
+    await MousaadNetwork.exitApp();
+  } catch {
+    // Ignore on web
   }
 }
 
@@ -1478,3 +1489,136 @@ export async function nativeUpdateCpeWifi(params: {
 
   throw new Error('هذا الموديل لا يدعم التعديل البرمجي المباشر؛ افتح صفحة الراوتر المباشرة لتعديل الواي فاي.');
 }
+
+// =========================================================================
+// Native Customer Self-Service Auto-Login to MikroTik User Manager /user
+// =========================================================================
+
+export interface NativeCustomerLiveResult {
+  reachable: boolean;
+  authenticated: boolean;
+  usage: {
+    profile?: string;
+    downloadUsed?: number;
+    uploadUsed?: number;
+    totalUsed?: number;
+    transferLimit?: number;
+    uptimeUsed?: string;
+    uptimeLeft?: string;
+    endTime?: string;
+    online?: boolean;
+  };
+  error?: string;
+}
+
+export async function nativeFetchCustomerPortalUsage(
+  portalUrl: string,
+  umUsername: string,
+  umPassword: string
+): Promise<NativeCustomerLiveResult> {
+  const { parseMikrotikUserPortalResponse, sanitizePortalUrl } = await import('./customerPortal');
+  const baseUrl = sanitizePortalUrl(portalUrl);
+
+  try {
+    // 1. Auto-submit login form to MikroTik User Manager /user (v6) or /um (v7)
+    const formBody = `name=${encodeURIComponent(umUsername)}&password=${encodeURIComponent(umPassword)}&login=${encodeURIComponent(umUsername)}`;
+    const loginRes = await MousaadNetwork.httpRequest({
+      url: baseUrl,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Referer: baseUrl,
+      },
+      body: formBody,
+      followRedirects: true,
+      timeoutMs: 6000,
+    });
+
+    if (!loginRes || loginRes.status === 0) {
+      return {
+        reachable: false,
+        authenticated: false,
+        usage: {},
+        error: 'تعذر الوصول إلى صفحة الراوتر المحلية — تأكد من اتصالك بشبكة الواي فاي.',
+      };
+    }
+
+    const cookieHeader = Array.isArray(loginRes.cookies)
+      ? loginRes.cookies.map((c) => c.split(';')[0]).join('; ')
+      : String(loginRes.cookies || '').trim();
+
+    let parsed = parseMikrotikUserPortalResponse(loginRes.body || '');
+
+    // 2. If redirected or requires follow-up GET with session cookie, fetch status page
+    if ((!parsed.authenticated || (!parsed.usage.downloadUsed && !parsed.usage.profile)) && cookieHeader) {
+      const followUps = [baseUrl, `${baseUrl}?page=status`, `${baseUrl}/status`];
+      for (const nextUrl of followUps) {
+        const statusRes = await MousaadNetwork.httpRequest({
+          url: nextUrl,
+          method: 'GET',
+          headers: { Cookie: cookieHeader, Referer: baseUrl },
+          followRedirects: true,
+          timeoutMs: 5000,
+        }).catch(() => null);
+        if (statusRes?.body) {
+          const nextParsed = parseMikrotikUserPortalResponse(statusRes.body);
+          if (nextParsed.authenticated) {
+            parsed = {
+              authenticated: true,
+              usage: { ...parsed.usage, ...nextParsed.usage },
+            };
+            if (parsed.usage.downloadUsed !== undefined || parsed.usage.profile) {
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Fallback for RouterOS v7 JSON login (/um/api/login) if HTML form didn't match
+    if (!parsed.authenticated) {
+      const origin = new URL(baseUrl).origin;
+      const v7Res = await MousaadNetwork.httpRequest({
+        url: `${origin}/um/api/login`,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: umUsername, password: umPassword }),
+        timeoutMs: 5000,
+      }).catch(() => null);
+      if (v7Res && v7Res.status >= 200 && v7Res.status < 300) {
+        const v7Cookie = Array.isArray(v7Res.cookies)
+          ? v7Res.cookies.map((c) => c.split(';')[0]).join('; ')
+          : String(v7Res.cookies || '').trim();
+        const meRes = await MousaadNetwork.httpRequest({
+          url: `${origin}/um/api/user`,
+          method: 'GET',
+          headers: v7Cookie ? { Cookie: v7Cookie } : undefined,
+          timeoutMs: 5000,
+        }).catch(() => null);
+        if (meRes?.body) {
+          const v7Parsed = parseMikrotikUserPortalResponse(meRes.body);
+          if (v7Parsed.authenticated) {
+            parsed = v7Parsed;
+          }
+        }
+      }
+    }
+
+    return {
+      reachable: true,
+      authenticated: parsed.authenticated,
+      usage: parsed.usage,
+      error: parsed.authenticated
+        ? undefined
+        : 'تم الوصول لصفحة الميكروتيك لكن بيانات اليوزر مانجر لم تُقبل تلقائياً.',
+    };
+  } catch (err) {
+    return {
+      reachable: false,
+      authenticated: false,
+      usage: {},
+      error: err instanceof Error ? err.message : 'تعذر الاتصال المباشر بصفحة الميكروتيك.',
+    };
+  }
+}
+

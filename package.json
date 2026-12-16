@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test server/mikrotikProtocol.test.ts server/mikrotikIntegration.test.ts src/utils/metrics.test.ts",
+    "test": "tsx --test server/mikrotikProtocol.test.ts server/mikrotikIntegration.test.ts src/utils/metrics.test.ts src/lib/customerPortal.test.ts src/lib/adminVault.test.ts",
     "android:sync": "npm run build && (test -d android || npx cap add android) && node scripts/configure-android.mjs && npx cap sync android",
     "android:apk": "npm run android:sync && cd android && chmod +x gradlew && ./gradlew assembleDebug"
   },

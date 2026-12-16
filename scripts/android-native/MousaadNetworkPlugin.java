@@ -916,6 +916,19 @@ public class MousaadNetworkPlugin extends Plugin {
         });
     }
 
+    @PluginMethod
+    public void exitApp(PluginCall call) {
+        call.resolve();
+        if (getActivity() != null) {
+            getActivity().runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    getActivity().finishAffinity();
+                }
+            });
+        }
+    }
+
     private static int extractLastOctet(String ip) {
         if (ip == null) return 0;
         int idx = ip.lastIndexOf('.');

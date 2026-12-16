@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CreditCard,
   Download,
@@ -21,6 +21,7 @@ import {
   Trash2,
   Unplug,
   User,
+  UserCheck,
   Users,
   Wifi,
   X,
@@ -43,6 +44,9 @@ import {
   type NativeUserManConfig,
 } from '../lib/nativeBridge';
 import { formatBytes } from '../utils/metrics';
+import { useNetWatch } from '../context/NetWatchContext';
+import { isAdminVaultConfigured } from '../lib/adminVault';
+import { buildPortalProfileFromUserMan } from '../lib/customerPortal';
 import { UserManSubscriberModal } from './UserManSubscriberModal';
 import { CpeAccessModal } from './CpeAccessModal';
 
@@ -73,16 +77,37 @@ function generateLocalDemoVouchers(
 }
 
 export const UserManagerPage: React.FC = () => {
-  // Connection form state (in-memory only)
-  const [url, setUrl] = useState('');
-  const [version, setVersion] = useState<'auto' | 'v7' | 'v6'>('auto');
+  const { portalConfig, syncPortalProfilesBatch, adminVault, saveAdminVault } = useNetWatch();
+
+  // Connection form state (pre-filled automatically from local device vault)
+  const [url, setUrl] = useState(
+    () => adminVault.usermanUrl || portalConfig.usermanUrl || 'http://10.10.10.1/userman'
+  );
+  const [version, setVersion] = useState<'auto' | 'v7' | 'v6'>(
+    () => adminVault.usermanVersion || 'auto'
+  );
   const [transport, setTransport] = useState<'api' | 'rest'>('api');
-  const [apiPort, setApiPort] = useState('8728');
-  const [username, setUsername] = useState('admin');
-  const [password, setPassword] = useState('');
+  const [apiPort, setApiPort] = useState(
+    () => String(adminVault.mikrotikPort || portalConfig.routerApiPort || 8728)
+  );
+  const [username, setUsername] = useState(
+    () =>
+      (adminVault.usermanUseSameCreds
+        ? adminVault.mikrotikUsername
+        : adminVault.usermanUsername) || 'admin'
+  );
+  const [password, setPassword] = useState(
+    () =>
+      (adminVault.usermanUseSameCreds
+        ? adminVault.mikrotikPassword
+        : adminVault.usermanPassword) || ''
+  );
   const [showPassword, setShowPassword] = useState(false);
   const [useLocalBridge, setUseLocalBridge] = useState(false);
   const [localBridgeUrl, setLocalBridgeUrl] = useState('http://127.0.0.1:8787');
+  const [syncingPortal, setSyncingPortal] = useState(false);
+  const autoConnectTriedRef = useRef(false);
+  const vaultConfigured = isAdminVaultConfigured(adminVault);
 
   // Session state
   const [sessionToken, setSessionToken] = useState<string | null>(null);
@@ -143,8 +168,44 @@ export const UserManagerPage: React.FC = () => {
     window.setTimeout(() => setToast(null), 4500);
   };
 
-  const handleConnect = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSyncToCustomerPortal = async () => {
+    if (!snapshot || snapshot.users.length === 0) return;
+    setSyncingPortal(true);
+    try {
+      const profiles = snapshot.users.map((u) =>
+        buildPortalProfileFromUserMan(u, snapshot, portalConfig)
+      );
+      const res = await syncPortalProfilesBatch(profiles);
+      const modeDesc =
+        portalConfig.defaultPasswordMode === 'fixed'
+          ? `بكلمة المرور الموحّدة (${portalConfig.defaultFixedPassword})`
+          : 'بنفس اسم المستخدم';
+      showToast(
+        `تمت مزامنة ${res.synced} مشترك إلى بوابة العملاء ${modeDesc} ${res.cloudSynced ? '(مزامنة سحابية)' : '(محفوظ محلياً)'}!`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'تعذر مزامنة المشتركين لبوابة العملاء.');
+    } finally {
+      setSyncingPortal(false);
+    }
+  };
+
+  useEffect(() => {
+    if (snapshot) return;
+    if (adminVault.usermanUrl) setUrl(adminVault.usermanUrl);
+    if (adminVault.usermanVersion) setVersion(adminVault.usermanVersion);
+    if (adminVault.mikrotikPort) setApiPort(String(adminVault.mikrotikPort));
+    const savedUser = adminVault.usermanUseSameCreds
+      ? adminVault.mikrotikUsername
+      : adminVault.usermanUsername;
+    const savedPass = adminVault.usermanUseSameCreds
+      ? adminVault.mikrotikPassword
+      : adminVault.usermanPassword;
+    if (savedUser) setUsername(savedUser);
+    if (savedPass) setPassword(savedPass);
+  }, [adminVault.savedAt]);
+
+  const executeConnect = async () => {
     setErrorMsg(null);
     setIsPrivateLanError(false);
 
@@ -159,13 +220,14 @@ export const UserManagerPage: React.FC = () => {
 
     setLoading(true);
     try {
+      const parsedPort = Number(apiPort) || 8728;
       if (usingNativeDirect) {
         const parsed = parseUserManUrlClient(url.trim());
         const cfg: NativeUserManConfig = {
           url: parsed.normalizedUrl,
           host: parsed.host,
           webPort: parsed.webPort,
-          apiPort: Number(apiPort) || 8728,
+          apiPort: parsedPort,
           basePath: parsed.basePath,
           useHttps: parsed.useHttps,
           useApiTls: false,
@@ -182,6 +244,16 @@ export const UserManagerPage: React.FC = () => {
         const firstProfile = res.snapshot.profiles?.[0]?.name ?? '';
         setUProfile(firstProfile);
         setVProfile(firstProfile);
+        void saveAdminVault({
+          ...adminVault,
+          usermanUrl: url.trim(),
+          usermanVersion: version,
+          mikrotikPort: parsedPort,
+          ...(adminVault.usermanUseSameCreds
+            ? { mikrotikUsername: username.trim(), mikrotikPassword: password }
+            : { usermanUsername: username.trim(), usermanPassword: password }),
+          setupCompleted: true,
+        });
         showToast(`تم الاتصال المباشر من الهاتف باليوزر مانجر (RouterOS ${res.version}) بنجاح.`);
         return;
       }
@@ -196,7 +268,7 @@ export const UserManagerPage: React.FC = () => {
           url: url.trim(),
           version,
           transport,
-          apiPort: Number(apiPort) || 8728,
+          apiPort: parsedPort,
           username: username.trim(),
           password,
           insecureTls: true,
@@ -214,6 +286,16 @@ export const UserManagerPage: React.FC = () => {
       const firstProfile = data.snapshot?.profiles?.[0]?.name ?? '';
       setUProfile(firstProfile);
       setVProfile(firstProfile);
+      void saveAdminVault({
+        ...adminVault,
+        usermanUrl: url.trim(),
+        usermanVersion: version,
+        mikrotikPort: parsedPort,
+        ...(adminVault.usermanUseSameCreds
+          ? { mikrotikUsername: username.trim(), mikrotikPassword: password }
+          : { usermanUsername: username.trim(), usermanPassword: password }),
+        setupCompleted: true,
+      });
       showToast(`تم الاتصال باليوزر مانجر (RouterOS ${data.version}) بنجاح.`);
     } catch (err) {
       setErrorMsg(formatConnectionError(err, { useLocalBridge, localBridgeUrl }));
@@ -221,6 +303,26 @@ export const UserManagerPage: React.FC = () => {
       setLoading(false);
     }
   };
+
+  const handleConnect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeConnect();
+  };
+
+  useEffect(() => {
+    if (
+      autoConnectTriedRef.current ||
+      !adminVault.autoConnectOnOpen ||
+      !vaultConfigured ||
+      !usingNativeDirect ||
+      snapshot ||
+      loading
+    ) {
+      return;
+    }
+    autoConnectTriedRef.current = true;
+    void executeConnect();
+  }, [adminVault.autoConnectOnOpen, vaultConfigured, usingNativeDirect]);
 
   const handleStartDemo = () => {
     setErrorMsg(null);
@@ -284,7 +386,11 @@ export const UserManagerPage: React.FC = () => {
     setSessionToken(null);
     setIsDemoSession(false);
     setSnapshot(null);
-    setPassword('');
+    setPassword(
+      (adminVault.usermanUseSameCreds
+        ? adminVault.mikrotikPassword
+        : adminVault.usermanPassword) || ''
+    );
     setGeneratedBatch([]);
   };
 
@@ -764,10 +870,19 @@ export const UserManagerPage: React.FC = () => {
               )}
             </div>
 
+            {vaultConfigured && (
+              <div className="rounded-lg border border-sky-200 dark:border-sky-800/70 bg-sky-50/70 dark:bg-sky-950/30 px-3.5 py-2 text-xs text-sky-800 dark:text-sky-200 flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                <span>
+                  تمت تعبئة رابط وبيانات اليوزر مانجر تلقائياً من تبويب <strong>«الإعداد والربط»</strong> — اضغط اتصال مباشرة.
+                </span>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
               <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                 <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                <span>اتصال مشفّر عبر جلسة مؤقتة بالذاكرة فقط — لا تُخزّن كلمة المرور في قاعدة البيانات.</span>
+                <span>البيانات محفوظة محلياً على جهازك فقط ولا تُرفع أبداً إلى قاعدة البيانات السحابية.</span>
               </div>
               <button
                 type="submit"
@@ -814,6 +929,15 @@ export const UserManagerPage: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleSyncToCustomerPortal}
+                disabled={syncingPortal || snapshot.users.length === 0}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+              >
+                <UserCheck className="w-3.5 h-3.5" />
+                {syncingPortal ? 'جاري المزامنة...' : 'مزامنة لبوابة العملاء'}
+              </button>
               <button
                 type="button"
                 onClick={openAddUserModal}

@@ -28,6 +28,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidPortalKey(key) {
+      return key is string && key.size() == 48 && key.matches('^[a-f0-9]{48}$');
+    }
+
     function isBootstrappedAdmin() {
       return isVerified() && request.auth.token.email == 'mohs76766@gmail.com';
     }
@@ -121,6 +125,52 @@ service cloud.firestore {
         && data.positions is map && data.positions.size() <= 500
         && data.updatedBy is string && data.updatedBy == request.auth.uid
         && data.updatedAt == request.time;
+    }
+
+    function isValidPortalConfig(data) {
+      return data.keys().hasAll(['wispName', 'customerPortalUrl', 'defaultPasswordMode'])
+        && data.keys().hasOnly(['wispName', 'supportPhone', 'routerHost', 'routerApiPort', 'usermanUrl', 'customerPortalUrl', 'defaultPasswordMode', 'defaultFixedPassword', 'updatedAt'])
+        && data.wispName is string && data.wispName.size() >= 1 && data.wispName.size() <= 80
+        && (!('supportPhone' in data) || (data.supportPhone is string && data.supportPhone.size() <= 32))
+        && (!('routerHost' in data) || (data.routerHost is string && data.routerHost.size() <= 120))
+        && (!('routerApiPort' in data) || (data.routerApiPort is number && data.routerApiPort >= 1 && data.routerApiPort <= 65535))
+        && (!('usermanUrl' in data) || (data.usermanUrl is string && data.usermanUrl.size() <= 200))
+        && data.customerPortalUrl is string && data.customerPortalUrl.size() >= 1 && data.customerPortalUrl.size() <= 200
+        && data.defaultPasswordMode is string && data.defaultPasswordMode in ['fixed', 'username', 'custom']
+        && (!('defaultFixedPassword' in data) || (data.defaultFixedPassword is string && data.defaultFixedPassword.size() <= 32))
+        && (!('updatedAt' in data) || data.updatedAt == request.time);
+    }
+
+    function isValidPortalProfile(data, accessKey) {
+      return data.keys().hasAll(['accessKey', 'customerId', 'fullName', 'umUsername', 'portalUrl', 'status', 'online', 'enabled', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'lastSyncedAt'])
+        && data.keys().hasOnly(['accessKey', 'customerId', 'phone', 'fullName', 'location', 'umUsername', 'umPassword', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'lastSyncedAt', 'updatedAt'])
+        && data.accessKey is string && data.accessKey == accessKey && isValidPortalKey(data.accessKey)
+        && data.customerId is string && isValidId(data.customerId)
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && (!('location' in data) || (data.location is string && data.location.size() <= 160))
+        && data.umUsername is string && data.umUsername.size() >= 1 && data.umUsername.size() <= 80
+        && (!('umPassword' in data) || (data.umPassword is string && data.umPassword.size() <= 80))
+        && data.portalUrl is string && data.portalUrl.size() >= 1 && data.portalUrl.size() <= 200
+        && (!('wispName' in data) || (data.wispName is string && data.wispName.size() <= 80))
+        && (!('supportPhone' in data) || (data.supportPhone is string && data.supportPhone.size() <= 32))
+        && (!('profile' in data) || (data.profile is string && data.profile.size() <= 80))
+        && (!('rateLimit' in data) || (data.rateLimit is string && data.rateLimit.size() <= 64))
+        && (!('price' in data) || (data.price is string && data.price.size() <= 32))
+        && (!('validity' in data) || (data.validity is string && data.validity.size() <= 48))
+        && (!('endTime' in data) || (data.endTime is string && data.endTime.size() <= 64))
+        && data.downloadUsed is number && data.downloadUsed >= 0
+        && data.uploadUsed is number && data.uploadUsed >= 0
+        && data.transferLimit is number && data.transferLimit >= 0
+        && data.uptimeUsed is string && data.uptimeUsed.size() <= 64
+        && (!('uptimeLimit' in data) || (data.uptimeLimit is string && data.uptimeLimit.size() <= 64))
+        && data.status is string && data.status in ['active', 'expired', 'disabled']
+        && data.online is bool
+        && (!('framedIp' in data) || (data.framedIp is string && data.framedIp.size() <= 45))
+        && (!('portalPasswordHint' in data) || (data.portalPasswordHint is string && data.portalPasswordHint.size() <= 32))
+        && data.enabled is bool
+        && data.lastSyncedAt is string && data.lastSyncedAt.size() >= 1 && data.lastSyncedAt.size() <= 64
+        && (!('updatedAt' in data) || data.updatedAt == request.time);
     }
 
     // --- Collection Rules ---
@@ -238,6 +288,27 @@ service cloud.firestore {
       allow get: if isValidId(agentId) && isAuthorizedReader();
       allow list: if isAuthorizedReader();
       allow write: if false;
+    }
+
+    // Customer Portal Settings (Admin-only read & write; docId == 'main')
+    match /portalConfig/{docId} {
+      allow get: if docId == 'main' && isAdmin();
+      allow list: if false;
+      allow create: if isSignedIn() && docId == 'main' && isValidPortalConfig(incoming()) && isAdmin();
+      allow update: if isSignedIn() && docId == 'main' && isValidPortalConfig(incoming()) && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['wispName', 'supportPhone', 'routerHost', 'routerApiPort', 'usermanUrl', 'customerPortalUrl', 'defaultPasswordMode', 'defaultFixedPassword', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Customer Portal Profiles (Admin manages & lists; customer reads ONLY own doc via 48-char SHA-256 accessKey derived from phone + password)
+    match /portalProfiles/{accessKey} {
+      allow get: if isValidPortalKey(accessKey) && (isAdmin() || existing().enabled == true);
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && isValidPortalKey(accessKey) && isValidPortalProfile(incoming(), accessKey) && isAdmin();
+      allow update: if isSignedIn() && isValidPortalKey(accessKey) && isValidPortalProfile(incoming(), accessKey) && isAdmin()
+        && incoming().accessKey == existing().accessKey
+        && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'phone', 'fullName', 'location', 'umUsername', 'umPassword', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'lastSyncedAt', 'updatedAt']);
+      allow delete: if isValidPortalKey(accessKey) && isAdmin();
     }
   }
 }

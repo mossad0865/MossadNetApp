@@ -54,6 +54,7 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
 
   const [modalOpen, setModalOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [scannerAutoStart, setScannerAutoStart] = useState(false);
   const [cpeDevice, setCpeDevice] = useState<Device | null>(null);
   const [editingDevice, setEditingDevice] = useState<Device | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<Device | null>(null);
@@ -91,6 +92,11 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
   const handleOpenEdit = (dev: Device) => {
     setEditingDevice(dev);
     setModalOpen(true);
+  };
+
+  const handleOpenScanner = (autoStart = false) => {
+    setScannerAutoStart(autoStart);
+    setScannerOpen(true);
   };
 
   const handlePollAllDevices = async () => {
@@ -186,8 +192,10 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
       title: string;
     }>
   ) => {
+    const now = new Date().toISOString();
+    const liveUpdates: Record<string, DeviceState> = {};
     for (const item of items) {
-      await saveDevice({
+      const savedId = await saveDevice({
         name: item.name,
         ip: item.ip,
         type: item.type,
@@ -198,6 +206,26 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
         enabled: true,
         notes: item.title ? `${item.title} · Ports: ${item.openPorts.join(', ')}` : `Ports: ${item.openPorts.join(', ')}`,
       });
+      if (savedId) {
+        liveUpdates[savedId] = {
+          deviceId: savedId,
+          status: 'up',
+          latencyMs: Math.max(1, Number(item.latencyMs) || 1),
+          packetLoss: 0,
+          cpu: null,
+          memPct: null,
+          temp: null,
+          uptimeSec: null,
+          rxBps: 0,
+          txBps: 0,
+          clientsOnline: 0,
+          lastSeen: now,
+          since: now,
+        };
+      }
+    }
+    if (Object.keys(liveUpdates).length > 0) {
+      applyLiveDeviceStates(liveUpdates);
     }
   };
 
@@ -362,26 +390,22 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
               {pollingAll ? 'جاري الفحص...' : 'فحص الأجهزة الآن'}
             </button>
 
-            {isAdmin && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setScannerOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Radar className="w-4 h-4" />
-                  اكتشاف الشبكة
-                </button>
-                <button
-                  type="button"
-                  onClick={handleOpenAdd}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" />
-                  إضافة جهاز
-                </button>
-              </>
-            )}
+            <button
+              type="button"
+              onClick={() => handleOpenScanner(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Radar className="w-4 h-4" />
+              اكتشاف الشبكة
+            </button>
+            <button
+              type="button"
+              onClick={handleOpenAdd}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              إضافة جهاز
+            </button>
           </div>
         </div>
 
@@ -409,8 +433,34 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-sm">
               {pageItems.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-10 text-center text-slate-500 dark:text-slate-400">
-                    لا توجد أجهزة مطابقة لمعايير البحث الحالية.
+                  <td colSpan={8} className="py-10 text-center">
+                    <div className="max-w-md mx-auto space-y-3">
+                      <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
+                        {devices.length === 0
+                          ? 'لم تُضف أي أجهزة للشبكة بعد. اضغط على الاكتشاف التلقائي لمسح شبكتك فوراً.'
+                          : 'لا توجد أجهزة مطابقة لمعايير البحث الحالية.'}
+                      </p>
+                      {devices.length === 0 && (
+                        <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenScanner(true)}
+                            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold cursor-pointer"
+                          >
+                            <Radar className="w-4 h-4" />
+                            اكتشاف أجهزة الشبكة تلقائياً
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleOpenAdd}
+                            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold cursor-pointer"
+                          >
+                            <Plus className="w-4 h-4" />
+                            إضافة جهاز يدوياً
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ) : (
@@ -609,7 +659,11 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
 
       <NetworkScannerModal
         open={scannerOpen}
-        onClose={() => setScannerOpen(false)}
+        autoStart={scannerAutoStart}
+        onClose={() => {
+          setScannerOpen(false);
+          setScannerAutoStart(false);
+        }}
         existingDevices={devices}
         onImportDevices={handleImportScannedDevices}
       />

@@ -20,7 +20,7 @@
       "properties": {
         "name": { "type": "string", "minLength": 1, "maxLength": 100 },
         "ip": { "type": "string", "minLength": 7, "maxLength": 45, "pattern": "^[0-9a-fA-F.:]+$" },
-        "type": { "type": "string", "enum": ["mikrotik", "ubnt", "cambium", "tplink", "openwrt", "netis", "other"] },
+        "type": { "type": "string", "enum": ["mikrotik", "ubnt", "cambium", "tplink", "openwrt", "ddwrt", "netis", "other"] },
         "role": { "type": "string", "enum": ["core", "tower", "ap", "cpe", "switch", "other"] },
         "site": { "type": "string", "minLength": 1, "maxLength": 80 },
         "parentId": { "type": "string", "maxLength": 128 },
@@ -197,6 +197,58 @@
         "lastHeartbeat": { "type": "string", "format": "date-time" }
       },
       "required": ["agentId", "lastHeartbeat"]
+    },
+    "PortalConfig": {
+      "title": "PortalConfig",
+      "description": "Admin-only WISP Customer Portal settings (non-secret router host, User Manager customer URL, default portal PIN mode).",
+      "type": "object",
+      "properties": {
+        "wispName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "supportPhone": { "type": "string", "maxLength": 32 },
+        "routerHost": { "type": "string", "maxLength": 120 },
+        "routerApiPort": { "type": "number" },
+        "usermanUrl": { "type": "string", "maxLength": 200 },
+        "customerPortalUrl": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "defaultPasswordMode": { "type": "string", "enum": ["fixed", "username", "custom"] },
+        "defaultFixedPassword": { "type": "string", "maxLength": 32 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["wispName", "customerPortalUrl", "defaultPasswordMode"]
+    },
+    "PortalProfile": {
+      "title": "PortalProfile",
+      "description": "Subscriber self-service profile keyed by a 48-char SHA-256 hex digest of phone/identifier + portal password. Never contains admin router credentials.",
+      "type": "object",
+      "properties": {
+        "accessKey": { "type": "string", "minLength": 48, "maxLength": 48, "pattern": "^[a-f0-9]{48}$" },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "phone": { "type": "string", "maxLength": 32 },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "location": { "type": "string", "maxLength": 160 },
+        "umUsername": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "umPassword": { "type": "string", "maxLength": 80 },
+        "portalUrl": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "wispName": { "type": "string", "maxLength": 80 },
+        "supportPhone": { "type": "string", "maxLength": 32 },
+        "profile": { "type": "string", "maxLength": 80 },
+        "rateLimit": { "type": "string", "maxLength": 64 },
+        "price": { "type": "string", "maxLength": 32 },
+        "validity": { "type": "string", "maxLength": 48 },
+        "endTime": { "type": "string", "maxLength": 64 },
+        "downloadUsed": { "type": "number" },
+        "uploadUsed": { "type": "number" },
+        "transferLimit": { "type": "number" },
+        "uptimeUsed": { "type": "string", "maxLength": 64 },
+        "uptimeLimit": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["active", "expired", "disabled"] },
+        "online": { "type": "boolean" },
+        "framedIp": { "type": "string", "maxLength": 45 },
+        "portalPasswordHint": { "type": "string", "maxLength": 32 },
+        "enabled": { "type": "boolean" },
+        "lastSyncedAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["accessKey", "customerId", "fullName", "umUsername", "portalUrl", "status", "online", "enabled", "downloadUsed", "uploadUsed", "transferLimit", "uptimeUsed", "lastSyncedAt"]
     }
   },
   "firestore": {
@@ -247,6 +299,14 @@
     "/agentStatus/{agentId}": {
       "schema": { "$ref": "#/entities/AgentHeartbeat" },
       "description": "Local agent liveness heartbeat."
+    },
+    "/portalConfig/{docId}": {
+      "schema": { "$ref": "#/entities/PortalConfig" },
+      "description": "Admin-only WISP customer portal settings (document ID: main)."
+    },
+    "/portalProfiles/{accessKey}": {
+      "schema": { "$ref": "#/entities/PortalProfile" },
+      "description": "Customer self-service portal profiles keyed by 48-char SHA-256 hex digest of phone + portal password."
     }
   }
 }
