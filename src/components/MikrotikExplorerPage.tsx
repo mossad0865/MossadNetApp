@@ -509,9 +509,9 @@ export const MikrotikExplorerPage: React.FC = () => {
         enabled: true,
         notes: `${snapshot.resource.boardName} · RouterOS ${snapshot.resource.version}`,
       });
-      showToast(`تمت إضافة/مزامنة الراوتر (${snapshot.identity}) في لوحة أجهزة Mousaad Network App.`);
+      showToast(`تمت إضافة/مزامنة الراوتر (${snapshot.identity}) في لوحة أجهزة Mossad Net.`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'تعذر مزامنة الجهاز في لوحة Mousaad Network App.');
+      setErrorMsg(err instanceof Error ? err.message : 'تعذر مزامنة الجهاز في لوحة Mossad Net.');
     }
   };
 
@@ -800,7 +800,7 @@ export const MikrotikExplorerPage: React.FC = () => {
 
           {/* Guide Sidebar */}
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4 text-sm">
-            <h3 className="font-bold text-slate-900 dark:text-white">ماذا يقرأ Mousaad Network App من الميكروتيك؟</h3>
+            <h3 className="font-bold text-slate-900 dark:text-white">ماذا يقرأ Mossad Net من الميكروتيك؟</h3>
             <ul className="space-y-2 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
               <li>• <strong>النظام والصحة والـ LEDs:</strong> المعالج، الرام، التخزين، الحرارة، الفولت، والمصابيح.</li>
               <li>• <strong>الواجهات والسرعات:</strong> كل منافذ Ethernet / SFP / VLAN / Bridge وسرعة الرفع والتحميل.</li>

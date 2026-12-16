@@ -249,6 +249,20 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["accessKey", "customerId", "fullName", "umUsername", "portalUrl", "status", "online", "enabled", "downloadUsed", "uploadUsed", "transferLimit", "uptimeUsed", "lastSyncedAt"]
+    },
+    "PortalRefreshRequest": {
+      "title": "PortalRefreshRequest",
+      "description": "On-demand subscriber refresh order keyed by the subscriber's 48-char SHA-256 accessKey. Fulfilled by the admin Mossad Net app or local agent from MikroTik User Manager.",
+      "type": "object",
+      "properties": {
+        "accessKey": { "type": "string", "minLength": 48, "maxLength": 48, "pattern": "^[a-f0-9]{48}$" },
+        "umUsername": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "status": { "type": "string", "enum": ["pending", "processing", "done", "failed"] },
+        "requestedAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "format": "date-time" },
+        "note": { "type": "string", "maxLength": 200 }
+      },
+      "required": ["accessKey", "umUsername", "status", "requestedAt"]
     }
   },
   "firestore": {
@@ -307,6 +321,10 @@
     "/portalProfiles/{accessKey}": {
       "schema": { "$ref": "#/entities/PortalProfile" },
       "description": "Customer self-service portal profiles keyed by 48-char SHA-256 hex digest of phone + portal password."
+    },
+    "/portalRefreshRequests/{accessKey}": {
+      "schema": { "$ref": "#/entities/PortalRefreshRequest" },
+      "description": "Customer on-demand live refresh orders fulfilled from MikroTik User Manager."
     }
   }
 }

@@ -397,7 +397,7 @@ const DashboardShell: React.FC = () => {
             <Radio className="w-4 h-4" />
           </div>
           <span className="text-base font-bold tracking-tight text-slate-900 dark:text-white truncate">
-            Mousaad Network App
+            Mossad Net
           </span>
         </div>
 
@@ -470,7 +470,7 @@ const DashboardShell: React.FC = () => {
           <aside className="relative w-72 max-w-[82vw] bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 flex flex-col z-10">
             <div className="h-14 px-4 flex items-center justify-between border-b border-slate-200 dark:border-slate-800">
               <span className="text-base font-bold text-slate-900 dark:text-white">
-                Mousaad Network App
+                Mossad Net
               </span>
               <button
                 type="button"

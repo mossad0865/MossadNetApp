@@ -39,7 +39,7 @@ export const PWAInstallButton: React.FC = () => {
             <div className="w-full max-w-sm rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                  تثبيت Mousaad Network App على iPhone / iPad
+                  تثبيت Mossad Net على iPhone / iPad
                 </h3>
                 <button
                   type="button"

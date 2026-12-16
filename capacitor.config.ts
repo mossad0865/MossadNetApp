@@ -2,7 +2,7 @@ import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
   appId: 'com.mousaad.networkapp',
-  appName: 'Mousaad Network App',
+  appName: 'Mossad Net',
   webDir: 'dist',
   server: {
     androidScheme: 'https',

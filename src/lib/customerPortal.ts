@@ -4,7 +4,7 @@ import type { PortalConfig, PortalProfile } from '../types/netwatch';
 const PORTAL_KEY_PEPPER = 'mousaad-network-portal-v1';
 
 export const DEFAULT_PORTAL_CONFIG: PortalConfig = {
-  wispName: 'Mousaad Network',
+  wispName: 'Mossad Net',
   supportPhone: '',
   routerHost: '10.10.10.1',
   routerApiPort: 8728,
@@ -231,7 +231,7 @@ export function buildPortalProfileFromUserMan(
     umUsername: user.name.slice(0, 80),
     umPassword: (user.password || '').slice(0, 80),
     portalUrl: sanitizePortalUrl(config.customerPortalUrl),
-    wispName: (config.wispName || 'Mousaad Network').slice(0, 80),
+    wispName: (config.wispName || 'Mossad Net').slice(0, 80),
     supportPhone: (config.supportPhone || '').slice(0, 32),
     profile: String(user.profile || prof?.name || '').slice(0, 80),
     rateLimit: String(user.rateLimit || prof?.rateLimit || '').slice(0, 64),

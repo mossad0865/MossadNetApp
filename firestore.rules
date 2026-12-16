@@ -173,6 +173,17 @@ service cloud.firestore {
         && (!('updatedAt' in data) || data.updatedAt == request.time);
     }
 
+    function isValidPortalRefreshRequest(data, accessKey) {
+      return data.keys().hasAll(['accessKey', 'umUsername', 'status', 'requestedAt'])
+        && data.keys().hasOnly(['accessKey', 'umUsername', 'status', 'requestedAt', 'completedAt', 'note'])
+        && data.accessKey is string && data.accessKey == accessKey && isValidPortalKey(data.accessKey)
+        && data.umUsername is string && data.umUsername.size() >= 1 && data.umUsername.size() <= 80
+        && data.status is string && data.status in ['pending', 'processing', 'done', 'failed']
+        && data.requestedAt is timestamp
+        && (!('completedAt' in data) || data.completedAt is timestamp)
+        && (!('note' in data) || (data.note is string && data.note.size() <= 200));
+    }
+
     // --- Collection Rules ---
 
     // Users (PII isolated: owner or admin only; no role self-escalation)
@@ -308,6 +319,45 @@ service cloud.firestore {
       allow update: if isSignedIn() && isValidPortalKey(accessKey) && isValidPortalProfile(incoming(), accessKey) && isAdmin()
         && incoming().accessKey == existing().accessKey
         && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'phone', 'fullName', 'location', 'umUsername', 'umPassword', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'lastSyncedAt', 'updatedAt']);
+      allow delete: if isValidPortalKey(accessKey) && isAdmin();
+    }
+
+    // Customer On-Demand Refresh Orders (1 doc per enabled customer; admin lists & fulfills from MikroTik)
+    match /portalRefreshRequests/{accessKey} {
+      allow get: if isValidPortalKey(accessKey) && (
+        isAdmin() ||
+        (
+          exists(/databases/$(database)/documents/portalProfiles/$(accessKey))
+          && get(/databases/$(database)/documents/portalProfiles/$(accessKey)).data.enabled == true
+        )
+      );
+      allow list: if isAdmin();
+      allow create: if isValidPortalKey(accessKey)
+        && isValidPortalRefreshRequest(incoming(), accessKey)
+        && incoming().status == 'pending'
+        && incoming().requestedAt == request.time
+        && !('completedAt' in incoming())
+        && exists(/databases/$(database)/documents/portalProfiles/$(accessKey))
+        && get(/databases/$(database)/documents/portalProfiles/$(accessKey)).data.enabled == true
+        && incoming().umUsername == get(/databases/$(database)/documents/portalProfiles/$(accessKey)).data.umUsername;
+      allow update: if isValidPortalKey(accessKey)
+        && isValidPortalRefreshRequest(incoming(), accessKey)
+        && incoming().accessKey == existing().accessKey
+        && incoming().umUsername == existing().umUsername
+        && (
+          (
+            isAdmin()
+            && incoming().requestedAt == existing().requestedAt
+            && (!('completedAt' in incoming()) || incoming().completedAt == request.time)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'completedAt', 'note'])
+          ) || (
+            incoming().status == 'pending'
+            && incoming().requestedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'requestedAt'])
+            && exists(/databases/$(database)/documents/portalProfiles/$(accessKey))
+            && get(/databases/$(database)/documents/portalProfiles/$(accessKey)).data.enabled == true
+          )
+        );
       allow delete: if isValidPortalKey(accessKey) && isAdmin();
     }
   }

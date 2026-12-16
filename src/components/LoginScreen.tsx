@@ -98,7 +98,7 @@ export const LoginScreen: React.FC = () => {
             <Radio className="w-6 h-6" />
           </div>
           <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50">
-            Mousaad Network App
+            Mossad Net
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
             {tab === 'customer'

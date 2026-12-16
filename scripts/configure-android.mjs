@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { patchAndroidBuildGradle } from './androidSigning.mjs';
 
 const rootDir = process.cwd();
 const androidDir = path.join(rootDir, 'android');
@@ -39,14 +40,14 @@ if (fs.existsSync(manifestPath)) {
   console.log('Patched AndroidManifest.xml');
 }
 
-// 2. Ensure Android app display name is Mousaad Network App
+// 2. Ensure Android app display name is Mossad Net
 if (fs.existsSync(stringsPath)) {
   let stringsXml = fs.readFileSync(stringsPath, 'utf8');
   stringsXml = stringsXml
-    .replace(/<string name="app_name">[^<]*<\/string>/, '<string name="app_name">Mousaad Network App</string>')
-    .replace(/<string name="title_activity_main">[^<]*<\/string>/, '<string name="title_activity_main">Mousaad Network App</string>');
+    .replace(/<string name="app_name">[^<]*<\/string>/, '<string name="app_name">Mossad Net</string>')
+    .replace(/<string name="title_activity_main">[^<]*<\/string>/, '<string name="title_activity_main">Mossad Net</string>');
   fs.writeFileSync(stringsPath, stringsXml, 'utf8');
-  console.log('Updated strings.xml app name');
+  console.log('Updated strings.xml app name to Mossad Net');
 }
 
 // 3. Copy generated app PNG icon into Android launcher mipmap directories
@@ -67,18 +68,20 @@ for (const t of mipmapTargets) {
     fs.copyFileSync(t.src, path.join(targetDir, 'ic_launcher_foreground.png'));
   }
 }
-console.log('Applied Mousaad Network App launcher icons');
+console.log('Applied Mossad Net launcher icons');
 
-// 4. Optional release version bump from GITHUB_RUN_NUMBER / APP_VERSION
+// 4. Configure persistent signing (v1/v2/v3) & monotonic versionCode / versionName
 if (fs.existsSync(gradlePath)) {
-  const runNum = Number(process.env.GITHUB_RUN_NUMBER || '1');
-  const appVer = process.env.APP_VERSION || `1.0.${Number.isFinite(runNum) ? runNum : 1}`;
-  let gradle = fs.readFileSync(gradlePath, 'utf8');
-  gradle = gradle
-    .replace(/versionCode\s+\d+/, `versionCode ${Number.isFinite(runNum) ? runNum : 1}`)
-    .replace(/versionName\s+"[^"]+"/, `versionName "${appVer}"`);
-  fs.writeFileSync(gradlePath, gradle, 'utf8');
-  console.log(`Set Android versionName=${appVer}, versionCode=${runNum}`);
+  const gradleRaw = fs.readFileSync(gradlePath, 'utf8');
+  const patched = patchAndroidBuildGradle(gradleRaw, {
+    runNumber: process.env.GITHUB_RUN_NUMBER,
+    versionCode: process.env.ANDROID_VERSION_CODE,
+    appVersion: process.env.APP_VERSION,
+  });
+  fs.writeFileSync(gradlePath, patched.gradleContent, 'utf8');
+  console.log(
+    `Configured Mossad Net Android signing & versionName=${patched.versionName}, versionCode=${patched.versionCode}`
+  );
 }
 
 // 5. Install native Android networking plugin (direct MikroTik TCP API, HTTP, LAN scanner)

@@ -15,8 +15,8 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'Mousaad Network App — إدارة ومراقبة شبكات الميكروتيك',
-          short_name: 'Mousaad Net',
+          name: 'Mossad Net — إدارة ومراقبة شبكات الميكروتيك',
+          short_name: 'Mossad Net',
           description: 'تطبيق إدارة ومراقبة شبكات مزودي الإنترنت (WISP) والميكروتيك واليوزر مانجر لحظياً.',
           lang: 'ar',
           dir: 'rtl',

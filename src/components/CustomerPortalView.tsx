@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Calendar,
@@ -19,15 +19,20 @@ import {
   RefreshCw,
   ShieldCheck,
   Sun,
+  Timer,
   Upload,
   Wifi,
 } from 'lucide-react';
 import { useNetWatch } from '../context/NetWatchContext';
 import { sanitizePortalUrl } from '../lib/customerPortal';
 import {
-  isNativeAndroidNetworkAvailable,
-  nativeFetchCustomerPortalUsage,
-} from '../lib/nativeBridge';
+  CUSTOMER_REFRESH_INTERVAL_OPTIONS,
+  formatCountdownArabic,
+  loadCustomerAutoRefreshPref,
+  saveCustomerAutoRefreshPref,
+  type CustomerAutoRefreshPref,
+  type CustomerRefreshIntervalSec,
+} from '../lib/customerSync';
 import { formatBytes, formatRelativeArabic } from '../utils/metrics';
 
 interface Props {
@@ -36,79 +41,118 @@ interface Props {
 }
 
 export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode }) => {
-  const { customerProfile, updateCustomerLiveProfile, logout } = useNetWatch();
+  const {
+    customerProfile,
+    customerRefreshOrder,
+    requestCustomerRefresh,
+    logout,
+  } = useNetWatch();
+
   const [liveLoading, setLiveLoading] = useState(false);
-  const [liveStatus, setLiveStatus] = useState<'idle' | 'live' | 'fallback'>('idle');
+  const [liveStatus, setLiveStatus] = useState<'idle' | 'live' | 'pending' | 'fallback'>('idle');
   const [liveNote, setLiveNote] = useState<string | null>(null);
   const [showCreds, setShowCreds] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const autoLoginFormRef = useRef<HTMLFormElement | null>(null);
 
-  const nativeReady = isNativeAndroidNetworkAvailable();
+  // Auto-refresh preference (persisted per device: 30s / 1m / 5m / 30m)
+  const [autoRefresh, setAutoRefresh] = useState<CustomerAutoRefreshPref>(() =>
+    loadCustomerAutoRefreshPref()
+  );
+  const [secondsLeft, setSecondsLeft] = useState<number>(() => autoRefresh.intervalSec);
+  const loadingRef = useRef(false);
 
-  const fetchLiveFromRouter = async (silent = false) => {
-    if (!customerProfile || !customerProfile.umUsername) return;
-    if (!nativeReady) {
+  const runLiveRefresh = useCallback(
+    async (silent = false) => {
+      if (!customerProfile || loadingRef.current) return;
+      loadingRef.current = true;
+      setLiveLoading(true);
       if (!silent) {
-        setLiveStatus('fallback');
-        setLiveNote(
-          'للقراءة اللحظية المباشرة من 10.10.10.1/user، افتح التطبيق من هاتف الأندرويد المتصل بشبكة الواي فاي، أو اضغط "فتح صفحة الاستهلاك المباشرة" بالأسفل.'
-        );
+        setLiveStatus('pending');
+        setLiveNote('جاري إرسال أمر التحديث إلى Firebase والميكروتيك...');
       }
-      return;
-    }
-
-    setLiveLoading(true);
-    setLiveNote(null);
-    try {
-      const res = await nativeFetchCustomerPortalUsage(
-        customerProfile.portalUrl,
-        customerProfile.umUsername,
-        customerProfile.umPassword
-      );
-      if (res.authenticated) {
-        const u = res.usage;
-        updateCustomerLiveProfile({
-          ...(u.profile ? { profile: u.profile } : {}),
-          ...(u.uptimeUsed ? { uptimeUsed: u.uptimeUsed } : {}),
-          ...(u.endTime ? { endTime: u.endTime } : {}),
-          ...(typeof u.downloadUsed === 'number' && u.downloadUsed > 0
-            ? { downloadUsed: u.downloadUsed }
-            : {}),
-          ...(typeof u.uploadUsed === 'number' && u.uploadUsed > 0
-            ? { uploadUsed: u.uploadUsed }
-            : {}),
-          ...(typeof u.transferLimit === 'number' && u.transferLimit > 0
-            ? { transferLimit: u.transferLimit }
-            : {}),
-          online: u.online ?? true,
-          lastSyncedAt: new Date().toISOString(),
-        });
-        setLiveStatus('live');
-        setLiveNote(`تم سحب استهلاكك اللحظي مباشرة من ${customerProfile.portalUrl}`);
-      } else {
+      try {
+        const res = await requestCustomerRefresh({ silent });
+        if (res.source === 'mikrotik_lan' || res.source === 'demo') {
+          setLiveStatus('live');
+        } else if (res.source === 'firebase_order') {
+          setLiveStatus('pending');
+        } else {
+          setLiveStatus('fallback');
+        }
+        setLiveNote(res.message);
+      } catch {
         setLiveStatus('fallback');
         if (!silent) {
-          setLiveNote(res.error || 'يتم عرض آخر قراءة محفوظة من السحابة.');
+          setLiveNote('تعذر الاتصال الآن — يتم عرض آخر قراءة محفوظة.');
         }
+      } finally {
+        loadingRef.current = false;
+        setLiveLoading(false);
+        setSecondsLeft(autoRefresh.intervalSec);
       }
-    } catch {
+    },
+    [customerProfile, requestCustomerRefresh, autoRefresh.intervalSec]
+  );
+
+  // Reflect real-time refresh order completion pushed from Firebase
+  useEffect(() => {
+    if (customerRefreshOrder.status === 'done') {
+      setLiveStatus('live');
+      setLiveNote(customerRefreshOrder.note || 'تم استلام أحدث قراءة من الميكروتيك بنجاح.');
+    } else if (customerRefreshOrder.status === 'pending' || customerRefreshOrder.status === 'processing') {
+      setLiveStatus('pending');
+      if (customerRefreshOrder.note) setLiveNote(customerRefreshOrder.note);
+    } else if (customerRefreshOrder.status === 'failed' && customerRefreshOrder.note) {
       setLiveStatus('fallback');
-      if (!silent) {
-        setLiveNote('تأكد من اتصالك بواي فاي الشبكة للسحب اللحظي — يتم عرض آخر مزامنة محفوظة.');
-      }
-    } finally {
-      setLiveLoading(false);
+      setLiveNote(customerRefreshOrder.note);
     }
+  }, [customerRefreshOrder]);
+
+  // Initial background sync once customer logs in
+  const initialSyncedKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!customerProfile?.accessKey) return;
+    if (initialSyncedKeyRef.current === customerProfile.accessKey) return;
+    initialSyncedKeyRef.current = customerProfile.accessKey;
+    void runLiveRefresh(true);
+  }, [customerProfile?.accessKey, runLiveRefresh]);
+
+  // Auto-refresh countdown timer (ticks every 1s when enabled, fires live refresh on 0)
+  useEffect(() => {
+    if (!autoRefresh.enabled || !customerProfile) return;
+    setSecondsLeft(autoRefresh.intervalSec);
+
+    const timerId = window.setInterval(() => {
+      setSecondsLeft((prev) => {
+        if (prev <= 1) {
+          void runLiveRefresh(true);
+          return autoRefresh.intervalSec;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+
+    return () => window.clearInterval(timerId);
+  }, [autoRefresh.enabled, autoRefresh.intervalSec, customerProfile?.accessKey, runLiveRefresh]);
+
+  const handleToggleAutoRefresh = () => {
+    const next = saveCustomerAutoRefreshPref({
+      ...autoRefresh,
+      enabled: !autoRefresh.enabled,
+    });
+    setAutoRefresh(next);
+    setSecondsLeft(next.intervalSec);
   };
 
-  // Automatically attempt live background login to http://10.10.10.1/user on Android LAN
-  useEffect(() => {
-    if (nativeReady && customerProfile?.umUsername) {
-      void fetchLiveFromRouter(true);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [customerProfile?.accessKey]);
+  const handleChangeInterval = (nextInterval: CustomerRefreshIntervalSec) => {
+    const next = saveCustomerAutoRefreshPref({
+      enabled: true,
+      intervalSec: nextInterval,
+    });
+    setAutoRefresh(next);
+    setSecondsLeft(next.intervalSec);
+  };
 
   if (!customerProfile) {
     return (
@@ -126,6 +170,11 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
       </div>
     );
   }
+
+  const brandName =
+    !customerProfile.wispName || customerProfile.wispName === 'Mousaad Network'
+      ? 'Mossad Net'
+      : customerProfile.wispName;
 
   const safePortalUrl = sanitizePortalUrl(customerProfile.portalUrl);
   const totalUsed = customerProfile.downloadUsed + customerProfile.uploadUsed;
@@ -176,7 +225,7 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
             </div>
             <div className="min-w-0">
               <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                {customerProfile.wispName || 'Mousaad Network'}
+                {brandName}
               </div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400">
                 بوابة المشترك ومتابعة الاستهلاك
@@ -206,7 +255,7 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
       </header>
 
       <main className="max-w-3xl mx-auto p-4 sm:p-6 space-y-5">
-        {/* Welcome / Customer Identity Hero */}
+        {/* Welcome / Customer Identity + Live Sync & Auto-Refresh Controls */}
         <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-4 shadow-xs">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="space-y-1">
@@ -248,7 +297,7 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                     {customerProfile.location}
                   </span>
                 )}
-                <span className="inline-flex items-center gap-1">
+                <span className="inline-flex items-center gap-1" data-testid="customer-last-synced">
                   <Clock className="w-3.5 h-3.5 text-slate-400" />
                   آخر تحديث: {formatRelativeArabic(customerProfile.lastSyncedAt)}
                 </span>
@@ -257,21 +306,88 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
 
             <button
               type="button"
-              onClick={() => fetchLiveFromRouter(false)}
+              data-testid="customer-refresh-now-btn"
+              onClick={() => void runLiveRefresh(false)}
               disabled={liveLoading}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+              className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-xs sm:text-sm font-bold cursor-pointer transition-colors"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${liveLoading ? 'animate-spin' : ''}`} />
-              {liveLoading ? 'جاري التحديث من الراوتر...' : 'تحديث الاستهلاك الآن'}
+              <RefreshCw className={`w-4 h-4 ${liveLoading ? 'animate-spin' : ''}`} />
+              {liveLoading ? 'جاري إرسال أمر التحديث...' : 'تحديث الآن'}
             </button>
+          </div>
+
+          {/* Auto-Refresh Controls Bar */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
+              <button
+                type="button"
+                data-testid="customer-autorefresh-toggle"
+                aria-pressed={autoRefresh.enabled}
+                onClick={handleToggleAutoRefresh}
+                className={`min-h-[44px] inline-flex items-center gap-2 px-3 py-2 rounded-lg border text-xs font-bold transition-colors cursor-pointer ${
+                  autoRefresh.enabled
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    autoRefresh.enabled ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
+                  }`}
+                />
+                <span>{autoRefresh.enabled ? 'التحديث التلقائي: مفعّل' : 'التحديث التلقائي: متوقف'}</span>
+              </button>
+
+              <div className="flex items-center gap-1.5">
+                <label
+                  htmlFor="customer-refresh-interval"
+                  className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1"
+                >
+                  <Timer className="w-3.5 h-3.5" />
+                  <span>كل:</span>
+                </label>
+                <select
+                  id="customer-refresh-interval"
+                  data-testid="customer-refresh-interval"
+                  value={autoRefresh.intervalSec}
+                  onChange={(e) =>
+                    handleChangeInterval(Number(e.target.value) as CustomerRefreshIntervalSec)
+                  }
+                  className="min-h-[44px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 cursor-pointer focus:outline-none focus:ring-2 focus:ring-sky-500"
+                >
+                  {CUSTOMER_REFRESH_INTERVAL_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+              {autoRefresh.enabled ? (
+                <span data-testid="customer-countdown">
+                  التحديث القادم خلال{' '}
+                  <strong className="font-mono-num text-sky-600 dark:text-sky-400">
+                    {formatCountdownArabic(secondsLeft)}
+                  </strong>
+                </span>
+              ) : (
+                <span>اضغط «تحديث الآن» لإرسال أمر تحديث فوري</span>
+              )}
+            </div>
           </div>
 
           {liveNote && (
             <div
+              role="status"
+              data-testid="customer-refresh-status"
               className={`rounded-xl px-3.5 py-2.5 text-xs flex items-center gap-2 border ${
                 liveStatus === 'live'
                   ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                  : 'border-sky-500/30 bg-sky-500/10 text-sky-800 dark:text-sky-200'
+                  : liveStatus === 'pending'
+                    ? 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                    : 'border-sky-500/30 bg-sky-500/10 text-sky-800 dark:text-sky-200'
               }`}
             >
               <ShieldCheck className="w-4 h-4 shrink-0" />
@@ -332,7 +448,11 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                 <Download className="w-3.5 h-3.5 text-sky-500" />
                 التحميل
               </div>
-              <div className="text-base font-bold font-mono-num text-slate-900 dark:text-white mt-1" dir="ltr">
+              <div
+                data-testid="customer-download-used"
+                className="text-base font-bold font-mono-num text-slate-900 dark:text-white mt-1"
+                dir="ltr"
+              >
                 {formatBytes(customerProfile.downloadUsed)}
               </div>
             </div>
@@ -342,7 +462,11 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                 <Upload className="w-3.5 h-3.5 text-violet-500" />
                 الرفع
               </div>
-              <div className="text-base font-bold font-mono-num text-slate-900 dark:text-white mt-1" dir="ltr">
+              <div
+                data-testid="customer-upload-used"
+                className="text-base font-bold font-mono-num text-slate-900 dark:text-white mt-1"
+                dir="ltr"
+              >
                 {formatBytes(customerProfile.uploadUsed)}
               </div>
             </div>
@@ -428,7 +552,7 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
             <button
               type="button"
               onClick={handleAutoOpenPortal}
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs sm:text-sm font-bold cursor-pointer shadow-xs"
+              className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs sm:text-sm font-bold cursor-pointer shadow-xs"
             >
               <ExternalLink className="w-4 h-4" />
               <span>فتح صفحة</span>
@@ -524,7 +648,7 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                 هل تحتاج لتجديد الباقة أو مساعدة فنية؟
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                تواصل مباشرة مع إدارة {customerProfile.wispName || 'الشبكة'}
+                تواصل مباشرة مع إدارة {brandName}
               </p>
             </div>
             <div className="flex items-center gap-2">

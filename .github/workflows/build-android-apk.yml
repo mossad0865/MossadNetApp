@@ -1,4 +1,4 @@
-name: Build Mousaad Network APK & Release
+name: Build Mossad Net APK & Release
 
 on:
   push:
@@ -41,7 +41,7 @@ jobs:
         with:
           packages: 'platforms;android-36 build-tools;36.0.0 platform-tools'
 
-      - name: Compute release version
+      - name: Compute release version & monotonic versionCode
         id: meta
         shell: bash
         run: |
@@ -52,8 +52,43 @@ jobs:
           else
             TAG="v1.0.${{ github.run_number }}"
           fi
+          VERSION_CODE=$((1000 + ${{ github.run_number }}))
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure persistent Android signing fingerprint
+        id: signing
+        shell: bash
+        env:
+          SECRET_KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SECRET_KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$SECRET_KS_B64" ] && [ -n "$SECRET_KS_PASS" ] && [ -n "$SECRET_KEY_ALIAS" ]; then
+            KS_FILE="${{ runner.temp }}/mossad-net-release.keystore"
+            printf '%s' "$SECRET_KS_B64" | tr -d '[:space:]' | base64 --decode > "$KS_FILE"
+            KEY_PASS="${SECRET_KEY_PASS:-$SECRET_KS_PASS}"
+            echo "ANDROID_KEYSTORE_FILE=${KS_FILE}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=${SECRET_KS_PASS}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=${SECRET_KEY_ALIAS}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=${KEY_PASS}" >> "$GITHUB_ENV"
+            echo "mode=custom-secret" >> "$GITHUB_OUTPUT"
+            echo "Using private GitHub Secret release keystore."
+          else
+            KS_FILE="${{ github.workspace }}/android-signing/mossad-net.p12"
+            if [ ! -f "$KS_FILE" ]; then
+              echo "ERROR: Persistent keystore android-signing/mossad-net.p12 is missing!"
+              exit 1
+            fi
+            echo "ANDROID_KEYSTORE_FILE=${KS_FILE}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=android" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=androiddebugkey" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=android" >> "$GITHUB_ENV"
+            echo "mode=persistent-project-key" >> "$GITHUB_OUTPUT"
+            echo "Using persistent Mossad Net project keystore (android-signing/mossad-net.p12)."
+          fi
 
       - name: Install dependencies
         run: npm install --legacy-peer-deps --no-audit --no-fund
@@ -61,7 +96,7 @@ jobs:
       - name: TypeScript typecheck
         run: npm run lint
 
-      - name: Run MikroTik, User Manager, and Metrics tests
+      - name: Run MikroTik, User Manager, Signing, and Metrics tests
         run: npm test
 
       - name: Build web bundle (Vite)
@@ -72,45 +107,70 @@ jobs:
       - name: Generate and configure Capacitor Android project
         env:
           APP_VERSION: ${{ steps.meta.outputs.version }}
+          ANDROID_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
         run: |
           rm -rf android
           npx cap add android
           node scripts/configure-android.mjs
           npx cap sync android
 
-      - name: Build installable Android APK
+      - name: Build signed Release Android APK (v1 + v2 + v3)
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleRelease --no-daemon --stacktrace
 
-      - name: Prepare APK artifact
+      - name: Prepare & verify signed APK fingerprint
+        id: verify
+        shell: bash
         run: |
           mkdir -p release-output
-          cp android/app/build/outputs/apk/debug/app-debug.apk release-output/Mousaad-Network-App.apk
-          ls -lh release-output/Mousaad-Network-App.apk
+          APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_SRC" ]; then
+            echo "ERROR: Signed Release APK was not produced at $APK_SRC"
+            ls -la android/app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+          cp "$APK_SRC" release-output/Mossad-Net.apk
+          ls -lh release-output/Mossad-Net.apk
+
+          APKSIGNER="${ANDROID_HOME}/build-tools/36.0.0/apksigner"
+          if [ ! -x "$APKSIGNER" ]; then
+            APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          fi
+          VERIFY_OUT="$("$APKSIGNER" verify --verbose --print-certs release-output/Mossad-Net.apk)"
+          echo "$VERIFY_OUT"
+          SHA256="$(printf '%s\n' "$VERIFY_OUT" | grep -i 'SHA-256 digest:' | head -n 1 | awk '{print toupper($NF)}')"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
 
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Mousaad-Network-App-APK
-          path: release-output/Mousaad-Network-App.apk
+          name: Mossad-Net-APK
+          path: release-output/Mossad-Net.apk
           retention-days: 30
 
-      - name: Publish GitHub Release with APK
+      - name: Publish GitHub Release with signed APK
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: Mousaad Network App ${{ steps.meta.outputs.tag }}
+          name: Mossad Net ${{ steps.meta.outputs.tag }}
           body: |
-            ## Mousaad Network App (Android APK)
+            ## Mossad Net (Android Release APK)
 
-            حمّل ملف **`Mousaad-Network-App.apk`** من الأسفل وثبّته مباشرة على هاتف الأندرويد.
+            حمّل ملف **`Mossad-Net.apk`** من الأسفل وثبّته مباشرة على هاتف الأندرويد.
+
+            ### بيانات الإصدار والتوقيع الثابت (البصمة):
+            - **الإصدار:** `${{ steps.meta.outputs.version }}` (Build `${{ steps.meta.outputs.version_code }}`)
+            - **معرّف الحزمة:** `com.mousaad.networkapp`
+            - **بصمة التوقيع (SHA-256):** `${{ steps.verify.outputs.sha256 }}`
+            - **التحديث التلقائي فوق النسخة السابقة:** مفعّل (نفس البصمة الثابتة في كل إصدار — إذا كنت تثبت فوق نسخة قديمة جداً قبل تفعيل البصمة احذف النسخة القديمة مرة واحدة فقط، وبعدها كل التحديثات القادمة ستنزل فوق البرنامج مباشرة بدون فقدان البيانات).
 
             ### المميزات المضمّنة في هذا الإصدار:
             - اتصال مباشر بجهاز **الميكروتيك** (RouterOS v6/v7 API و REST) لقراءة الواجهات والسرعات، PPPoE، الهوتسبوت، الوايرلس، DHCP Leases، Queues، LEDs، والسجل الحي.
             - إدارة **اليوزر مانجر (User Manager)** بالكامل (قراءة، إضافة، تعديل، تفعيل/تعطيل، تصفير، وتوليد كروت جماعي).
+            - بوابة عملاء بتحديث لحظي وأمر تحديث مباشر مع Firebase والميكروتيك وتحديث تلقائي مجدول.
             - لوحة مراقبة WISP كاملة باللغة العربية (RTL) مع وضع ليلي/نهاري وخريطة الشبكة.
-          files: release-output/Mousaad-Network-App.apk
+          files: release-output/Mossad-Net.apk
           fail_on_unmatched_files: true
           make_latest: true

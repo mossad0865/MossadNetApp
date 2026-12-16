@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   onAuthStateChanged,
   sendEmailVerification,
@@ -21,6 +21,7 @@ import {
   setDoc,
   Timestamp,
   updateDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import {
@@ -47,20 +48,26 @@ import {
 import {
   DEFAULT_PORTAL_CONFIG,
   buildDemoPortalProfiles,
+  buildPortalProfileFromUserMan,
   computePortalAccessKey,
   normalizePortalIdentifier,
   sanitizePortalUrl,
 } from '../lib/customerPortal';
 import {
   clearLocalAdminVault,
+  isAdminVaultConfigured,
   loadLocalAdminVault,
   saveLocalAdminVault,
   type LocalAdminVault,
 } from '../lib/adminVault';
+import { shouldThrottleRefreshOrder } from '../lib/customerSync';
 import { createDemoUserManSnapshot } from '../data/mikrotikDemo';
 import {
   isNativeAndroidNetworkAvailable,
+  nativeConnectUserManager,
   nativeFetchCustomerPortalUsage,
+  parseUserManUrlClient,
+  type NativeUserManConfig,
 } from '../lib/nativeBridge';
 import type {
   AgentCommand,
@@ -222,6 +229,12 @@ export interface NetWatchContextValue {
 
   // Customer Portal state
   customerProfile: PortalProfile | null;
+  customerRefreshOrder: {
+    status: 'idle' | 'pending' | 'processing' | 'done' | 'failed';
+    requestedAt?: string;
+    completedAt?: string;
+    note?: string;
+  };
   portalConfig: PortalConfig;
   portalProfiles: PortalProfile[];
 
@@ -237,6 +250,11 @@ export interface NetWatchContextValue {
   loginAsCustomer: (identifier: string, password: string) => Promise<PortalProfile>;
   enterDemoCustomerMode: () => void;
   updateCustomerLiveProfile: (patch: Partial<PortalProfile>) => void;
+  requestCustomerRefresh: (opts?: { silent?: boolean }) => Promise<{
+    source: 'mikrotik_lan' | 'firebase_order' | 'firebase_cache' | 'demo';
+    message: string;
+    updatedAt: string;
+  }>;
   logout: () => Promise<void>;
 
   saveDevice: (input: DeviceFormInput, existingId?: string) => Promise<string>;
@@ -336,6 +354,14 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [customerProfile, setCustomerProfile] = useState<PortalProfile | null>(() =>
     mode === 'customer' ? demoPortalSeed[0] ?? null : null
   );
+  const [customerRefreshOrder, setCustomerRefreshOrder] = useState<{
+    status: 'idle' | 'pending' | 'processing' | 'done' | 'failed';
+    requestedAt?: string;
+    completedAt?: string;
+    note?: string;
+  }>({ status: 'idle' });
+  const lastRefreshOrderMsRef = useRef<number>(0);
+  const fulfillingOrdersRef = useRef<Set<string>>(new Set());
 
   const [adminVault, setAdminVault] = useState<LocalAdminVault>(() => loadLocalAdminVault());
 
@@ -762,12 +788,162 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           (error) => console.warn('portalProfiles warning (using local profiles):', error)
         )
       );
+      // Auto-fulfill pending customer refresh orders when Admin is online on LAN with saved MikroTik vault
+      unsubs.push(
+        onSnapshot(
+          query(
+            collection(db, 'portalRefreshRequests'),
+            where('status', '==', 'pending'),
+            limit(20)
+          ),
+          (snap) => {
+            if (snap.empty) return;
+            if (!isNativeAndroidNetworkAvailable()) return;
+            const currentVault = loadLocalAdminVault();
+            if (!isAdminVaultConfigured(currentVault)) return;
+
+            const pendingDocs = snap.docs.filter((d) => !fulfillingOrdersRef.current.has(d.id));
+            if (pendingDocs.length === 0) return;
+
+            for (const d of pendingDocs) fulfillingOrdersRef.current.add(d.id);
+
+            void (async () => {
+              try {
+                const parsed = parseUserManUrlClient(currentVault.usermanUrl);
+                const cfg: NativeUserManConfig = {
+                  url: parsed.normalizedUrl,
+                  host: parsed.host,
+                  webPort: parsed.webPort,
+                  apiPort: currentVault.mikrotikPort || 8728,
+                  basePath: parsed.basePath,
+                  useHttps: parsed.useHttps,
+                  useApiTls: false,
+                  username: currentVault.usermanUseSameCreds
+                    ? currentVault.mikrotikUsername
+                    : currentVault.usermanUsername,
+                  password: currentVault.usermanUseSameCreds
+                    ? currentVault.mikrotikPassword
+                    : currentVault.usermanPassword,
+                  preferredVersion: currentVault.usermanVersion || 'auto',
+                  transport: 'api',
+                };
+                const res = await nativeConnectUserManager(cfg);
+                const nowIso = new Date().toISOString();
+
+                for (const reqDoc of pendingDocs) {
+                  const reqData = reqDoc.data();
+                  const targetKey = reqDoc.id;
+                  const targetUmUser = String(reqData.umUsername || '');
+                  const matchedUser = res.snapshot.users.find(
+                    (u) => u.name.toLowerCase() === targetUmUser.toLowerCase()
+                  );
+                  if (matchedUser) {
+                    const existingSnap = await getDoc(doc(db, 'portalProfiles', targetKey));
+                    const existingProfile = existingSnap.exists()
+                      ? mapPortalProfileDoc(existingSnap.id, existingSnap.data() as Record<string, unknown>)
+                      : null;
+                    const rebuilt = buildPortalProfileFromUserMan(
+                      matchedUser,
+                      res.snapshot,
+                      portalConfig
+                    );
+                    const mergedProfile: PortalProfile = {
+                      ...(existingProfile || rebuilt),
+                      accessKey: targetKey,
+                      profile: rebuilt.profile || existingProfile?.profile || '',
+                      rateLimit: rebuilt.rateLimit || existingProfile?.rateLimit || '',
+                      downloadUsed: rebuilt.downloadUsed,
+                      uploadUsed: rebuilt.uploadUsed,
+                      transferLimit: rebuilt.transferLimit,
+                      uptimeUsed: rebuilt.uptimeUsed,
+                      status: rebuilt.status,
+                      online: rebuilt.online,
+                      endTime: rebuilt.endTime || existingProfile?.endTime,
+                      lastSyncedAt: nowIso,
+                    };
+                    await setDoc(
+                      doc(db, 'portalProfiles', targetKey),
+                      serializePortalProfileForFirestore(mergedProfile)
+                    );
+                    await updateDoc(doc(db, 'portalRefreshRequests', targetKey), {
+                      status: 'done',
+                      completedAt: serverTimestamp(),
+                      note: 'تم التحديث مباشرة من الميكروتيك',
+                    });
+                  } else {
+                    await updateDoc(doc(db, 'portalRefreshRequests', targetKey), {
+                      status: 'failed',
+                      completedAt: serverTimestamp(),
+                      note: 'لم يُعثر على حساب المشترك داخل اليوزر مانجر',
+                    });
+                  }
+                }
+              } catch {
+                // Non-fatal: router may be temporarily unreachable from this device
+              } finally {
+                for (const d of pendingDocs) fulfillingOrdersRef.current.delete(d.id);
+              }
+            })();
+          },
+          (error) => console.warn('portalRefreshRequests listener warning:', error)
+        )
+      );
     }
 
     return () => {
       unsubs.forEach((u) => u());
     };
   }, [mode, authReady, fbUser, isAdmin]);
+
+  // Real-time Firestore listener for logged-in Customer (instant live updates when Firebase or MikroTik updates!)
+  const customerAccessKey = mode === 'customer' ? customerProfile?.accessKey ?? null : null;
+  useEffect(() => {
+    if (mode !== 'customer' || !customerAccessKey) return;
+    if (!/^[a-f0-9]{48}$/.test(customerAccessKey)) return;
+
+    const unsubProfile = onSnapshot(
+      doc(db, 'portalProfiles', customerAccessKey),
+      (snap) => {
+        if (snap.exists()) {
+          const fresh = mapPortalProfileDoc(snap.id, snap.data() as Record<string, unknown>);
+          if (fresh.enabled) {
+            setCustomerProfile((prev) => ({
+              ...(prev || fresh),
+              ...fresh,
+            }));
+          }
+        }
+      },
+      () => {
+        // Ignore permission/offline errors on demo-only profiles
+      }
+    );
+
+    const unsubReq = onSnapshot(
+      doc(db, 'portalRefreshRequests', customerAccessKey),
+      (snap) => {
+        if (!snap.exists()) return;
+        const d = snap.data();
+        const st = String(d.status || 'idle');
+        const status: 'idle' | 'pending' | 'processing' | 'done' | 'failed' =
+          st === 'pending' || st === 'processing' || st === 'done' || st === 'failed' ? st : 'idle';
+        setCustomerRefreshOrder({
+          status,
+          requestedAt: d.requestedAt ? toIso(d.requestedAt) : undefined,
+          completedAt: d.completedAt ? toIso(d.completedAt) : undefined,
+          note: d.note ? String(d.note) : undefined,
+        });
+      },
+      () => {
+        // Ignore if no refresh order doc exists yet
+      }
+    );
+
+    return () => {
+      unsubProfile();
+      unsubReq();
+    };
+  }, [mode, customerAccessKey]);
 
   const enterDemoMode = useCallback(() => {
     setAuthError(null);
@@ -905,6 +1081,172 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const updateCustomerLiveProfile = useCallback((patch: Partial<PortalProfile>) => {
     setCustomerProfile((prev) => (prev ? { ...prev, ...patch } : prev));
   }, []);
+
+  const requestCustomerRefresh = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const current = customerProfile;
+      const nowIso = new Date().toISOString();
+      if (!current) {
+        return {
+          source: 'firebase_cache' as const,
+          message: 'لا توجد بيانات مشترك حالية.',
+          updatedAt: nowIso,
+        };
+      }
+
+      // 1. On Android LAN, try pulling directly from MikroTik User Portal (10.10.10.1/user)
+      if (isNativeAndroidNetworkAvailable() && current.umUsername) {
+        try {
+          const live = await nativeFetchCustomerPortalUsage(
+            current.portalUrl,
+            current.umUsername,
+            current.umPassword
+          );
+          if (live.authenticated) {
+            const u = live.usage;
+            const stampedAt = new Date().toISOString();
+            setCustomerProfile((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    ...(u.profile ? { profile: u.profile } : {}),
+                    ...(u.uptimeUsed ? { uptimeUsed: u.uptimeUsed } : {}),
+                    ...(u.endTime ? { endTime: u.endTime } : {}),
+                    ...(typeof u.downloadUsed === 'number' && u.downloadUsed > 0
+                      ? { downloadUsed: u.downloadUsed }
+                      : {}),
+                    ...(typeof u.uploadUsed === 'number' && u.uploadUsed > 0
+                      ? { uploadUsed: u.uploadUsed }
+                      : {}),
+                    ...(typeof u.transferLimit === 'number' && u.transferLimit > 0
+                      ? { transferLimit: u.transferLimit }
+                      : {}),
+                    online: u.online ?? true,
+                    lastSyncedAt: stampedAt,
+                  }
+                : prev
+            );
+            setCustomerRefreshOrder({
+              status: 'done',
+              completedAt: stampedAt,
+              note: `تم السحب المباشر من ${current.portalUrl}`,
+            });
+            return {
+              source: 'mikrotik_lan' as const,
+              message: `تم تحديث استهلاكك مباشرة من الراوتر (${current.portalUrl})`,
+              updatedAt: stampedAt,
+            };
+          }
+        } catch {
+          // Fall through to Firebase live read + refresh order
+        }
+      }
+
+      const isDemoProfile = demoPortalSeed.some((p) => p.accessKey === current.accessKey);
+      let cloudProfileExists = false;
+
+      // 2. Fetch latest snapshot directly from Firebase Firestore
+      if (/^[a-f0-9]{48}$/.test(current.accessKey)) {
+        try {
+          const snap = await getDoc(doc(db, 'portalProfiles', current.accessKey));
+          if (snap.exists()) {
+            cloudProfileExists = true;
+            const fresh = mapPortalProfileDoc(snap.id, snap.data() as Record<string, unknown>);
+            if (fresh.enabled) {
+              setCustomerProfile((prev) => ({ ...(prev || fresh), ...fresh }));
+            }
+          }
+        } catch {
+          // Non-fatal; fallback below
+        }
+      }
+
+      // 3. Dispatch a real Refresh Order to Firebase (/portalRefreshRequests/{accessKey})
+      if (cloudProfileExists && current.umUsername) {
+        const nowMs = Date.now();
+        const throttled = Boolean(opts?.silent) && shouldThrottleRefreshOrder(lastRefreshOrderMsRef.current, nowMs);
+        if (!throttled) {
+          try {
+            const reqRef = doc(db, 'portalRefreshRequests', current.accessKey);
+            const existingReq = await getDoc(reqRef);
+            if (existingReq.exists()) {
+              await updateDoc(reqRef, {
+                status: 'pending',
+                requestedAt: serverTimestamp(),
+              });
+            } else {
+              await setDoc(reqRef, {
+                accessKey: current.accessKey,
+                umUsername: current.umUsername.slice(0, 80),
+                status: 'pending',
+                requestedAt: serverTimestamp(),
+              });
+            }
+            lastRefreshOrderMsRef.current = nowMs;
+            setCustomerRefreshOrder({
+              status: 'pending',
+              requestedAt: nowIso,
+              note: 'تم إرسال أمر التحديث إلى Firebase بانتظار رد الميكروتيك...',
+            });
+            return {
+              source: 'firebase_order' as const,
+              message: 'تم إرسال أمر التحديث إلى Firebase — ستظهر أحدث قراءة من الميكروتيك فور وصولها.',
+              updatedAt: nowIso,
+            };
+          } catch {
+            // Fall back to latest Firebase cached snapshot
+          }
+        }
+        return {
+          source: 'firebase_cache' as const,
+          message: 'تم جلب أحدث بيانات محفوظة من Firebase.',
+          updatedAt: nowIso,
+        };
+      }
+
+      // 4. Demo customer simulation: show end-to-end live refresh order & usage counter tick
+      if (isDemoProfile) {
+        setCustomerRefreshOrder({
+          status: 'pending',
+          requestedAt: nowIso,
+          note: 'جاري إرسال أمر التحديث وقراءة أحدث استهلاك...',
+        });
+        await new Promise((resolve) => window.setTimeout(resolve, 350));
+        const stampedAt = new Date().toISOString();
+        const dlDelta = Math.round((12 + Math.random() * 28) * 1024 * 1024); // +12..40 MB
+        const ulDelta = Math.round((2 + Math.random() * 6) * 1024 * 1024); // +2..8 MB
+        setCustomerProfile((prev) =>
+          prev
+            ? {
+                ...prev,
+                downloadUsed: prev.downloadUsed + dlDelta,
+                uploadUsed: prev.uploadUsed + ulDelta,
+                online: true,
+                lastSyncedAt: stampedAt,
+              }
+            : prev
+        );
+        setCustomerRefreshOrder({
+          status: 'done',
+          requestedAt: nowIso,
+          completedAt: stampedAt,
+          note: 'تم تنفيذ أمر التحديث واستلام أحدث قراءة بنجاح (وضع تجريبي).',
+        });
+        return {
+          source: 'demo' as const,
+          message: 'تم إرسال أمر التحديث وتحديث استهلاكك بنجاح.',
+          updatedAt: stampedAt,
+        };
+      }
+
+      return {
+        source: 'firebase_cache' as const,
+        message: 'تم التحقق من آخر بيانات متاحة — تأكد من مزامنة حسابك عبر الإدارة أو اتصل بشبكة الواي فاي.',
+        updatedAt: nowIso,
+      };
+    },
+    [customerProfile, demoPortalSeed]
+  );
 
   const loginWithEmail = useCallback(async (email: string, password: string) => {
     setAuthError(null);
@@ -1521,6 +1863,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       topology,
       agentHeartbeat,
       customerProfile,
+      customerRefreshOrder,
       portalConfig,
       portalProfiles,
       adminVault,
@@ -1533,6 +1876,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       loginAsCustomer,
       enterDemoCustomerMode,
       updateCustomerLiveProfile,
+      requestCustomerRefresh,
       logout,
       saveDevice,
       deleteDevice,
@@ -1568,6 +1912,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       topology,
       agentHeartbeat,
       customerProfile,
+      customerRefreshOrder,
       portalConfig,
       portalProfiles,
       adminVault,
@@ -1580,6 +1925,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       loginAsCustomer,
       enterDemoCustomerMode,
       updateCustomerLiveProfile,
+      requestCustomerRefresh,
       logout,
       saveDevice,
       deleteDevice,
