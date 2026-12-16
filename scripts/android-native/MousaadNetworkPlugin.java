@@ -12,10 +12,12 @@ import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.Inet4Address;
@@ -59,7 +61,15 @@ public class MousaadNetworkPlugin extends Plugin {
     private static final ExecutorService IO_POOL = Executors.newCachedThreadPool();
     private static final Pattern TITLE_PATTERN =
             Pattern.compile("<title[^>]*>(.*?)</title>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
-    private static final int[] PROBE_PORTS = new int[]{8728, 8291, 80, 443, 22, 8080};
+    private static final Pattern PING_TIME_PATTERN =
+            Pattern.compile("time[=<]([0-9.]+)\\s*ms", Pattern.CASE_INSENSITIVE);
+    private static final Pattern REALM_PATTERN =
+            Pattern.compile("realm=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+
+    // Ports used for full single-device / CPE probing (covers MikroTik, Ubiquiti, TP-Link, DD-WRT, OpenWrt, Netis)
+    private static final int[] FULL_PROBE_PORTS = new int[]{80, 8080, 443, 8728, 8291, 8081, 8443, 81, 22, 23};
+    // Faster subset used during 254-IP subnet scan (combined with real ICMP ping)
+    private static final int[] SCAN_PROBE_PORTS = new int[]{80, 8080, 443, 8728, 8291, 22, 23, 8081};
 
     private static String safeStr(String value, String fallback) {
         return value != null ? value : fallback;
@@ -306,7 +316,6 @@ public class MousaadNetworkPlugin extends Plugin {
 
         String challenge = r1.doneAttrs.get("ret");
         if (challenge != null && !challenge.isEmpty()) {
-            // RouterOS pre-6.43 challenge-response login
             String responseHash = computeLegacyMd5Response(password, challenge);
             List<String> login2 = new ArrayList<>();
             login2.add("/login");
@@ -323,7 +332,6 @@ public class MousaadNetworkPlugin extends Plugin {
         }
 
         if (r1.trapMessage != null) {
-            // Some very old RouterOS versions reject =password= on first step; retry bare /login
             List<String> legacyInit = new ArrayList<>();
             legacyInit.add("/login");
             RosResponse rInit = executeSentence(in, out, legacyInit);
@@ -443,7 +451,7 @@ public class MousaadNetworkPlugin extends Plugin {
     }
 
     // =========================================================================
-    // Native HTTP/HTTPS Request (No CORS, Local Self-Signed TLS Supported)
+    // Native HTTP/HTTPS Request (No CORS, Cookies, Local Self-Signed TLS)
     // =========================================================================
 
     @PluginMethod
@@ -453,6 +461,7 @@ public class MousaadNetworkPlugin extends Plugin {
         final JSObject headersObj = call.getObject("headers", new JSObject());
         final String body = call.getString("body", null);
         final int timeoutMs = Math.max(1500, Math.min(20000, safeInt(call.getInt("timeoutMs", 8000), 8000)));
+        final boolean followRedirects = !Boolean.FALSE.equals(call.getBoolean("followRedirects", true));
 
         if (urlStr.isEmpty()) {
             call.reject("الرابط غير صالح.");
@@ -473,7 +482,7 @@ public class MousaadNetworkPlugin extends Plugin {
                     }
                     conn.setConnectTimeout(timeoutMs);
                     conn.setReadTimeout(timeoutMs);
-                    conn.setInstanceFollowRedirects(true);
+                    conn.setInstanceFollowRedirects(followRedirects);
                     conn.setRequestMethod(method);
 
                     if (headersObj != null) {
@@ -502,11 +511,32 @@ public class MousaadNetworkPlugin extends Plugin {
                             : conn.getErrorStream();
                     String responseBody = readStreamLimited(stream, 2 * 1024 * 1024);
                     String serverHeader = conn.getHeaderField("Server");
+                    String wwwAuth = conn.getHeaderField("WWW-Authenticate");
+                    String location = conn.getHeaderField("Location");
+
+                    StringBuilder cookieBuilder = new StringBuilder();
+                    Map<String, List<String>> headerFields = conn.getHeaderFields();
+                    if (headerFields != null) {
+                        for (Map.Entry<String, List<String>> entry : headerFields.entrySet()) {
+                            if (entry.getKey() != null && "set-cookie".equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
+                                for (String c : entry.getValue()) {
+                                    String pair = c.split(";", 2)[0].trim();
+                                    if (!pair.isEmpty()) {
+                                        if (cookieBuilder.length() > 0) cookieBuilder.append("; ");
+                                        cookieBuilder.append(pair);
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     JSObject ret = new JSObject();
                     ret.put("status", status);
                     ret.put("body", responseBody);
                     ret.put("serverHeader", serverHeader != null ? serverHeader : "");
+                    ret.put("wwwAuth", wwwAuth != null ? wwwAuth : "");
+                    ret.put("location", location != null ? location : "");
+                    ret.put("cookies", cookieBuilder.toString());
                     call.resolve(ret);
                 } catch (Exception ex) {
                     String msg = ex.getMessage();
@@ -542,42 +572,98 @@ public class MousaadNetworkPlugin extends Plugin {
     }
 
     // =========================================================================
-    // Local Wi-Fi Subnet Detection, Device Fingerprinting & Parallel LAN Scanner
+    // Real ICMP Ping + Extended HTTP Fingerprinting (TP-Link, Netis, DD-WRT,
+    // OpenWrt, Ubiquiti, MikroTik, Cambium) + Parallel LAN Scanner
     // =========================================================================
 
-    private static String detectVendor(List<Integer> openPorts, String title, String serverHeader) {
-        String combined = ((title != null ? title : "") + " " + (serverHeader != null ? serverHeader : ""))
-                .toLowerCase(Locale.US);
+    private static double systemPingMs(String ip) {
+        Process proc = null;
+        try {
+            long start = System.nanoTime();
+            proc = new ProcessBuilder("/system/bin/ping", "-c", "1", "-W", "1", ip)
+                    .redirectErrorStream(true)
+                    .start();
+            BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) {
+                sb.append(line).append('\n');
+            }
+            int code = proc.waitFor();
+            if (code == 0) {
+                Matcher m = PING_TIME_PATTERN.matcher(sb.toString());
+                if (m.find()) {
+                    try {
+                        return Double.parseDouble(m.group(1));
+                    } catch (Exception ignored) {
+                    }
+                }
+                return Math.max(0.5, (System.nanoTime() - start) / 1_000_000.0);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (proc != null) {
+                proc.destroy();
+            }
+        }
+        return -1.0;
+    }
+
+    private static String detectVendor(List<Integer> openPorts, String title, String serverHeader, String wwwAuth, String location, String bodySnippet) {
+        String combined = (
+                safeStr(title, "") + " " +
+                safeStr(serverHeader, "") + " " +
+                safeStr(wwwAuth, "") + " " +
+                safeStr(location, "") + " " +
+                safeStr(bodySnippet, "")
+        ).toLowerCase(Locale.US);
 
         if (openPorts.contains(8728) || openPorts.contains(8291)
-                || combined.contains("mikrotik") || combined.contains("routeros")) {
+                || combined.contains("mikrotik") || combined.contains("routeros") || combined.contains("winbox")) {
             return "mikrotik";
         }
         if (combined.contains("dd-wrt") || combined.contains("ddwrt")) {
             return "ddwrt";
         }
-        if (combined.contains("openwrt") || combined.contains("luci")) {
+        if (combined.contains("openwrt") || combined.contains("luci") || combined.contains("/cgi-bin/luci")) {
             return "openwrt";
         }
         if (combined.contains("ubiquiti") || combined.contains("airos") || combined.contains("ubnt")
                 || combined.contains("airmax") || combined.contains("unifi") || combined.contains("edgeos")
-                || combined.contains("edgemax") || combined.contains("nanostation") || combined.contains("litebeam")) {
+                || combined.contains("edgemax") || combined.contains("nanostation") || combined.contains("litebeam")
+                || combined.contains("powerbeam") || combined.contains("rocket") || combined.contains("login.cgi")) {
             return "ubnt";
+        }
+        if (combined.contains("tp-link") || combined.contains("tplink") || combined.contains("tl-wr")
+                || combined.contains("tl-wa") || combined.contains("tl-mr") || combined.contains("archer")
+                || combined.contains("pharos") || combined.contains("omada") || combined.contains("cpe210")
+                || combined.contains("cpe510") || combined.contains("router webserver")) {
+            return "tplink";
+        }
+        if (combined.contains("netis") || combined.contains("wf24") || combined.contains("wf27")
+                || combined.contains("netcore")) {
+            return "netis";
         }
         if (combined.contains("cambium") || combined.contains("epmp") || combined.contains("cnmaestro")) {
             return "cambium";
         }
-        if (combined.contains("tp-link") || combined.contains("tplink") || combined.contains("pharos")
-                || combined.contains("omada")) {
-            return "tplink";
-        }
-        if (combined.contains("netis")) {
-            return "netis";
-        }
         return "other";
     }
 
-    private static String[] fetchHttpBanner(String host, int port, boolean useHttps) {
+    private static class HttpBannerInfo {
+        String title = "";
+        String serverHeader = "";
+        String wwwAuth = "";
+        String location = "";
+        String bodySnippet = "";
+        int webPort = 0;
+        boolean webHttps = false;
+    }
+
+    private static HttpBannerInfo fetchHttpBanner(String host, int port, boolean useHttps) {
+        HttpBannerInfo info = new HttpBannerInfo();
+        info.webPort = port;
+        info.webHttps = useHttps;
         HttpURLConnection conn = null;
         try {
             String scheme = useHttps ? "https" : "http";
@@ -588,38 +674,52 @@ public class MousaadNetworkPlugin extends Plugin {
                 https.setSSLSocketFactory(createLenientSslSocketFactory());
                 https.setHostnameVerifier(LENIENT_HOST_VERIFIER);
             }
-            conn.setConnectTimeout(900);
-            conn.setReadTimeout(900);
+            conn.setConnectTimeout(1100);
+            conn.setReadTimeout(1100);
             conn.setInstanceFollowRedirects(true);
             conn.setRequestMethod("GET");
 
             int code = conn.getResponseCode();
-            String server = conn.getHeaderField("Server");
+            info.serverHeader = safeStr(conn.getHeaderField("Server"), "");
+            info.wwwAuth = safeStr(conn.getHeaderField("WWW-Authenticate"), "");
+            info.location = safeStr(conn.getHeaderField("Location"), "");
             InputStream stream = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
-            String html = readStreamLimited(stream, 12 * 1024);
-            String title = "";
+            String html = readStreamLimited(stream, 14 * 1024);
+            info.bodySnippet = html.length() > 3000 ? html.substring(0, 3000) : html;
+
             Matcher m = TITLE_PATTERN.matcher(html);
             if (m.find()) {
-                title = m.group(1).replaceAll("\\s+", " ").trim();
-                if (title.length() > 80) {
-                    title = title.substring(0, 80);
+                String t = m.group(1).replaceAll("<[^>]+>", " ").replaceAll("\\s+", " ").trim();
+                if (t.length() > 80) t = t.substring(0, 80);
+                info.title = t;
+            }
+            if (info.title.isEmpty() && !info.wwwAuth.isEmpty()) {
+                Matcher rm = REALM_PATTERN.matcher(info.wwwAuth);
+                if (rm.find()) {
+                    info.title = rm.group(1).trim();
                 }
             }
-            return new String[]{title, server != null ? server : ""};
         } catch (Exception ignored) {
-            return new String[]{"", ""};
         } finally {
             if (conn != null) {
                 conn.disconnect();
             }
         }
+        return info;
     }
 
-    private static JSObject probeSingleHost(String ip, int timeoutMs, boolean fetchBanner) {
+    private static JSObject probeSingleHost(String ip, int timeoutMs, boolean fetchBanner, int[] portsToProbe) {
         List<Integer> openPorts = new ArrayList<>();
         double bestLatency = -1.0;
 
-        for (int port : PROBE_PORTS) {
+        // 1. Real ICMP ping first (fast and catches TP-Link/Netis/Ubiquiti/OpenWrt even when web port is custom)
+        double pingMs = systemPingMs(ip);
+        if (pingMs >= 0) {
+            bestLatency = pingMs;
+        }
+
+        // 2. TCP port check on common management/web ports
+        for (int port : portsToProbe) {
             Socket s = new Socket();
             long start = System.nanoTime();
             try {
@@ -638,39 +738,23 @@ public class MousaadNetworkPlugin extends Plugin {
             }
         }
 
-        boolean reachable = !openPorts.isEmpty();
+        boolean reachable = (pingMs >= 0) || !openPorts.isEmpty();
 
-        if (!reachable) {
-            long start = System.nanoTime();
-            try {
-                InetAddress addr = InetAddress.getByName(ip);
-                if (addr.isReachable(timeoutMs)) {
-                    reachable = true;
-                    bestLatency = (System.nanoTime() - start) / 1_000_000.0;
-                }
-            } catch (Exception ignored) {
-            }
-        }
-
-        String title = "";
-        String serverHeader = "";
+        HttpBannerInfo banner = new HttpBannerInfo();
         if (reachable && fetchBanner) {
-            if (openPorts.contains(80)) {
-                String[] info = fetchHttpBanner(ip, 80, false);
-                title = info[0];
-                serverHeader = info[1];
-            } else if (openPorts.contains(443)) {
-                String[] info = fetchHttpBanner(ip, 443, true);
-                title = info[0];
-                serverHeader = info[1];
-            } else if (openPorts.contains(8080)) {
-                String[] info = fetchHttpBanner(ip, 8080, false);
-                title = info[0];
-                serverHeader = info[1];
+            int[] httpCandidates = new int[]{80, 8080, 8081, 81, 443, 8443};
+            for (int p : httpCandidates) {
+                if (openPorts.contains(p)) {
+                    boolean https = (p == 443 || p == 8443);
+                    banner = fetchHttpBanner(ip, p, https);
+                    if (!banner.title.isEmpty() || !banner.serverHeader.isEmpty() || !banner.wwwAuth.isEmpty() || !banner.bodySnippet.isEmpty()) {
+                        break;
+                    }
+                }
             }
         }
 
-        String vendor = detectVendor(openPorts, title, serverHeader);
+        String vendor = detectVendor(openPorts, banner.title, banner.serverHeader, banner.wwwAuth, banner.location, banner.bodySnippet);
 
         JSArray portsArr = new JSArray();
         for (Integer p : openPorts) {
@@ -683,8 +767,11 @@ public class MousaadNetworkPlugin extends Plugin {
         out.put("latencyMs", bestLatency >= 0 ? Math.round(bestLatency * 10.0) / 10.0 : 0.0);
         out.put("openPorts", portsArr);
         out.put("vendor", vendor);
-        out.put("title", title);
-        out.put("serverHeader", serverHeader);
+        out.put("title", banner.title);
+        out.put("serverHeader", banner.serverHeader);
+        out.put("wwwAuth", banner.wwwAuth);
+        out.put("webPort", banner.webPort);
+        out.put("webHttps", banner.webHttps);
         return out;
     }
 
@@ -703,7 +790,7 @@ public class MousaadNetworkPlugin extends Plugin {
             @Override
             public void run() {
                 try {
-                    JSObject res = probeSingleHost(host, timeoutMs, fetchBanner);
+                    JSObject res = probeSingleHost(host, timeoutMs, fetchBanner, FULL_PROBE_PORTS);
                     call.resolve(res);
                 } catch (Exception ex) {
                     call.reject(ex.getMessage() != null ? ex.getMessage() : "فشل فحص الجهاز.");
@@ -767,7 +854,7 @@ public class MousaadNetworkPlugin extends Plugin {
         final String subnetPrefix = safeStr(call.getString("subnetPrefix", ""), "").trim();
         final int startHost = Math.max(1, Math.min(254, safeInt(call.getInt("startHost", 1), 1)));
         final int endHost = Math.max(startHost, Math.min(254, safeInt(call.getInt("endHost", 254), 254)));
-        final int timeoutMs = Math.max(200, Math.min(1500, safeInt(call.getInt("timeoutMs", 380), 380)));
+        final int timeoutMs = Math.max(180, Math.min(1200, safeInt(call.getInt("timeoutMs", 280), 280)));
 
         if (!subnetPrefix.matches("^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$")) {
             call.reject("صيغة الشبكة غير صحيحة. مثال صحيح: 192.168.88 أو 192.168.1");
@@ -777,7 +864,7 @@ public class MousaadNetworkPlugin extends Plugin {
         IO_POOL.execute(new Runnable() {
             @Override
             public void run() {
-                ExecutorService scanPool = Executors.newFixedThreadPool(40);
+                ExecutorService scanPool = Executors.newFixedThreadPool(48);
                 try {
                     List<Future<JSObject>> futures = new ArrayList<>();
                     for (int h = startHost; h <= endHost; h++) {
@@ -785,7 +872,7 @@ public class MousaadNetworkPlugin extends Plugin {
                         futures.add(scanPool.submit(new Callable<JSObject>() {
                             @Override
                             public JSObject call() {
-                                return probeSingleHost(ip, timeoutMs, true);
+                                return probeSingleHost(ip, timeoutMs, true, SCAN_PROBE_PORTS);
                             }
                         }));
                     }

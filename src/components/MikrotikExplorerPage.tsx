@@ -44,6 +44,7 @@ import {
   type NativeMikrotikConfig,
 } from '../lib/nativeBridge';
 import { formatBps, formatBytes } from '../utils/metrics';
+import { CpeAccessModal } from './CpeAccessModal';
 
 type SubTab =
   | 'system'
@@ -104,6 +105,9 @@ export const MikrotikExplorerPage: React.FC = () => {
   const [newHsPass, setNewHsPass] = useState('');
   const [newHsProfile, setNewHsProfile] = useState('default');
   const [newHsComment, setNewHsComment] = useState('');
+
+  // Client CPE Access Modal
+  const [cpeTarget, setCpeTarget] = useState<{ ip: string; label: string } | null>(null);
 
   const apiBase = resolveApiBaseUrl(useLocalBridge, localBridgeUrl);
   const usingNativeDirect = shouldUseDirectNativeNetwork(useLocalBridge);
@@ -1136,15 +1140,28 @@ export const MikrotikExplorerPage: React.FC = () => {
                             <td className="py-2.5 px-3 font-mono-num text-slate-500" dir="ltr">{p.callerId || '—'}</td>
                             <td className="py-2.5 px-3 font-mono-num" dir="ltr">{p.uptime}</td>
                             <td className="py-2.5 px-3">
-                              <button
-                                type="button"
-                                disabled={actionBusy === `disc-ppp-${p.id}`}
-                                onClick={() => runAction('disconnect_ppp', { id: p.id }, `disc-ppp-${p.id}`)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 font-semibold cursor-pointer"
-                              >
-                                <Power className="w-3 h-3" />
-                                قطع اتصال
-                              </button>
+                              <div className="flex items-center gap-1.5">
+                                {p.address && (
+                                  <button
+                                    type="button"
+                                    aria-label={`إدارة أكسيس ${p.name}`}
+                                    onClick={() => setCpeTarget({ ip: p.address, label: `عميل PPPoE: ${p.name}` })}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50 font-semibold cursor-pointer"
+                                  >
+                                    <Wifi className="w-3 h-3" />
+                                    إدارة الأكسيس
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={actionBusy === `disc-ppp-${p.id}`}
+                                  onClick={() => runAction('disconnect_ppp', { id: p.id }, `disc-ppp-${p.id}`)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 font-semibold cursor-pointer"
+                                >
+                                  <Power className="w-3 h-3" />
+                                  قطع اتصال
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         ))
@@ -1428,7 +1445,23 @@ export const MikrotikExplorerPage: React.FC = () => {
                           </span>
                         </td>
                         <td className="py-2.5 px-3 font-mono-num">{l.status || 'bound'}</td>
-                        <td className="py-2.5 px-3 flex items-center gap-2">
+                        <td className="py-2.5 px-3 flex items-center gap-1.5">
+                          {l.address && (
+                            <button
+                              type="button"
+                              aria-label={`إدارة أكسيس ${l.address}`}
+                              onClick={() =>
+                                setCpeTarget({
+                                  ip: l.address,
+                                  label: l.hostName ? `DHCP: ${l.hostName}` : `DHCP: ${l.address}`,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-semibold hover:bg-emerald-100 dark:hover:bg-emerald-900/50 cursor-pointer"
+                            >
+                              <Wifi className="w-3 h-3" />
+                              الأكسيس
+                            </button>
+                          )}
                           {l.dynamic && (
                             <button
                               type="button"
@@ -1678,6 +1711,13 @@ export const MikrotikExplorerPage: React.FC = () => {
           </div>
         </div>
       )}
+      {/* Client CPE Access Point Manager */}
+      <CpeAccessModal
+        open={Boolean(cpeTarget)}
+        ip={cpeTarget?.ip || ''}
+        label={cpeTarget?.label}
+        onClose={() => setCpeTarget(null)}
+      />
     </div>
   );
 };

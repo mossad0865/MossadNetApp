@@ -2,11 +2,13 @@ import { Capacitor, registerPlugin } from '@capacitor/core';
 import type {
   MikrotikFullSnapshot,
   MikrotikProtocolMode,
+  UserManLimitation,
   UserManProfile,
   UserManRouter,
   UserManSession,
   UserManSnapshot,
   UserManUser,
+  UserManUserProfile,
 } from '../data/mikrotikDemo';
 import type { DeviceType } from '../types/netwatch';
 
@@ -29,6 +31,10 @@ export interface NativeDeviceProbe {
   vendor: DeviceType;
   title: string;
   serverHeader: string;
+  wwwAuth?: string;
+  location?: string;
+  webPort?: number;
+  webHttps?: boolean;
 }
 
 interface MousaadNetworkPluginInterface {
@@ -48,7 +54,15 @@ interface MousaadNetworkPluginInterface {
     headers?: Record<string, string>;
     body?: string;
     timeoutMs?: number;
-  }): Promise<{ status: number; body: string; serverHeader: string }>;
+    followRedirects?: boolean;
+  }): Promise<{
+    status: number;
+    body: string;
+    serverHeader: string;
+    wwwAuth?: string;
+    location?: string;
+    cookies?: string | string[];
+  }>;
 
   probeDevice(options: {
     host: string;
@@ -652,6 +666,7 @@ export async function nativeFetchUserManagerSnapshot(
           { path: '/user-manager/session/print' },
           { path: '/user-manager/router/print' },
           { path: '/user-manager/limitation/print' },
+          { path: '/user-manager/profile-limitation/print' },
         ]
       : [
           { path: '/tool/user-manager/user/print' },
@@ -660,6 +675,7 @@ export async function nativeFetchUserManagerSnapshot(
           { path: '/tool/user-manager/session/print' },
           { path: '/tool/user-manager/router/print' },
           { path: '/tool/user-manager/profile/limitation/print' },
+          { path: '/tool/user-manager/profile/profile-limitation/print' },
         ];
 
   const results = await runNativeBatch(mkCfg, cmds);
@@ -668,33 +684,101 @@ export async function nativeFetchUserManagerSnapshot(
 
   const userRows = rowsAt(0);
   const profileRows = rowsAt(1);
-  const userProfileRows = rowsAt(2);
+  const userProfileRows = version === 'v7' ? rowsAt(2) : [];
   const sessionRows = rowsAt(3);
   const routerRows = rowsAt(4);
   const limitRows = rowsAt(5);
+  const profLimRows = rowsAt(6);
 
-  const userProfileMap = new Map<string, { profile: string; state: string }>();
-  if (version === 'v7') {
-    for (const up of userProfileRows) {
-      if (up.user) {
-        userProfileMap.set(up.user, { profile: up.profile || '', state: up.state || '' });
-      }
-    }
+  const limitations: UserManLimitation[] = limitRows.map((lim, idx) => ({
+    id: lim['.id'] || `uml-${idx}`,
+    name: lim.name || '',
+    owner: lim.owner || '',
+    downloadLimit: parseNum(lim['download-limit'], 0),
+    uploadLimit: parseNum(lim['upload-limit'], 0),
+    transferLimit: parseNum(lim['transfer-limit'], 0),
+    uptimeLimit: lim['uptime-limit'] || '',
+    rateLimitRx: lim['rate-limit-rx'] || lim['rate-limit'] || '',
+    rateLimitTx: lim['rate-limit-tx'] || '',
+    groupName: lim['group-name'] || '',
+    resetCountersInterval: lim['reset-counters-interval'] || '',
+  }));
+
+  const limByName = new Map<string, UserManLimitation>();
+  for (const l of limitations) {
+    if (l.name) limByName.set(l.name, l);
   }
 
-  const limitRateMap = new Map<string, string>();
-  for (const lim of limitRows) {
-    const name = lim.name || '';
-    const rx = lim['rate-limit-rx'] || lim['rate-limit'] || '';
-    const tx = lim['rate-limit-tx'] || '';
-    const combined = rx && tx ? `${rx}/${tx}` : rx || tx;
-    if (name && combined) limitRateMap.set(name, combined);
+  const limNameByProfile = new Map<string, string>();
+  for (const pl of profLimRows) {
+    const prof = pl.profile || '';
+    const lim = pl.limitation || '';
+    if (prof && lim) limNameByProfile.set(prof, lim);
+  }
+
+  const profiles: UserManProfile[] = profileRows.map((p, idx) => {
+    const name = p.name || '';
+    const linkedLimName = limNameByProfile.get(name) || p.limitation || name;
+    const limObj = limByName.get(linkedLimName);
+    const limRate =
+      limObj && (limObj.rateLimitRx || limObj.rateLimitTx)
+        ? `${limObj.rateLimitRx || '0'}/${limObj.rateLimitTx || '0'}`
+        : '';
+    return {
+      id: p['.id'] || String(idx),
+      name,
+      nameForUsers: p['name-for-users'] || name,
+      validity: p.validity || p['validity-time'] || 'غير محدد',
+      price: parseNum(p.price, 0),
+      startsWhen: p['starts-when'] || p['starts-at'] || 'assigned',
+      rateLimit: p['rate-limit'] || limRate,
+      overrideSharedUsers: p['override-shared-users'] || '',
+      limitationName: limObj?.name || '',
+      downloadLimit: limObj?.downloadLimit ?? 0,
+      uploadLimit: limObj?.uploadLimit ?? 0,
+      transferLimit: limObj?.transferLimit ?? 0,
+      uptimeLimit: limObj?.uptimeLimit ?? '',
+    };
+  });
+
+  const profileByName = new Map<string, UserManProfile>();
+  for (const p of profiles) {
+    if (p.name) profileByName.set(p.name, p);
+  }
+
+  const userProfiles: UserManUserProfile[] = userProfileRows.map((up, idx) => ({
+    id: up['.id'] || `umup-${idx}`,
+    user: up.user || '',
+    profile: up.profile || '',
+    state: up.state || '',
+    endTime: up['end-time'] || '',
+  }));
+
+  const userProfileMap = new Map<string, UserManUserProfile>();
+  for (const up of userProfiles) {
+    if (up.user && up.profile) {
+      const prev = userProfileMap.get(up.user);
+      if (!prev || up.state === 'running-active') {
+        userProfileMap.set(up.user, up);
+      }
+    }
   }
 
   const users: UserManUser[] = userRows.map((u, idx) => {
     const name = u.name || u.username || '';
     const disabled = parseBool(u.disabled);
     const up = userProfileMap.get(name);
+    const assignedProfile = up?.profile || u['actual-profile'] || u.profile || '';
+    const profObj = profileByName.get(assignedProfile);
+    const firstName = (u['first-name'] || '').trim();
+    const lastName = (u['last-name'] || '').trim();
+    const comment = (u.comment || '').trim();
+    const fullName =
+      [firstName, lastName].filter(Boolean).join(' ').trim() ||
+      (u['full-name'] || '').trim() ||
+      comment ||
+      '';
+    const endTime = up?.endTime || u['till-time'] || u['end-time'] || u['valid-until'] || '';
     const stateRaw = (up?.state || '').toLowerCase();
     const state: 'active' | 'disabled' | 'expired' = disabled
       ? 'disabled'
@@ -706,37 +790,35 @@ export async function nativeFetchUserManagerSnapshot(
       id: u['.id'] || String(idx),
       name,
       password: u.password || '',
+      firstName,
+      lastName,
+      fullName,
+      phone: (u.phone || '').trim(),
+      email: (u.email || '').trim(),
+      location: (u.location || '').trim(),
       group: u.group || u.customer || 'default',
-      profile: up?.profile || u['actual-profile'] || u.profile || '',
+      profile: assignedProfile,
       sharedUsers: parseNum(u['shared-users'], 1),
       disabled,
       uptimeUsed: u['uptime-used'] || u.uptime || '0s',
       downloadUsed: parseNum(u['download-used'], 0),
       uploadUsed: parseNum(u['upload-used'], 0),
-      comment: u.comment || '',
+      downloadLimit: profObj?.downloadLimit ?? 0,
+      uploadLimit: profObj?.uploadLimit ?? 0,
+      transferLimit: profObj?.transferLimit ?? 0,
+      uptimeLimit: profObj?.uptimeLimit || profObj?.validity || '',
+      rateLimit: profObj?.rateLimit || '',
+      endTime,
+      comment,
       state,
     };
   });
 
-  const profiles: UserManProfile[] = profileRows.map((p, idx) => {
-    const name = p.name || '';
-    return {
-      id: p['.id'] || String(idx),
-      name,
-      nameForUsers: p['name-for-users'] || name,
-      validity: p.validity || p['validity-time'] || 'غير محدد',
-      price: parseNum(p.price, 0),
-      startsWhen: p['starts-when'] || p['starts-at'] || 'assigned',
-      rateLimit: p['rate-limit'] || limitRateMap.get(name) || '',
-      overrideSharedUsers: p['override-shared-users'] || '',
-    };
-  });
-
-  const sessions: UserManSession[] = sessionRows.slice(-200).reverse().map((s, idx) => ({
+  const sessions: UserManSession[] = sessionRows.slice(-250).reverse().map((s, idx) => ({
     id: s['.id'] || String(idx),
     user: s.user || '',
     nasIp: s['nas-ip-address'] || s['nas-port-id'] || '',
-    callingStationId: s['calling-station-id'] || '',
+    callingStationId: (s['calling-station-id'] || '').toUpperCase(),
     framedIp: s['user-ip'] || s['framed-ip-address'] || '',
     uptime: s.uptime || '',
     download: parseNum(s.download, 0),
@@ -761,6 +843,8 @@ export async function nativeFetchUserManagerSnapshot(
     webReachable,
     users,
     profiles,
+    limitations,
+    userProfiles,
     sessions,
     routers,
   };
@@ -804,10 +888,16 @@ export async function nativeExecuteUserManagerAction(
   if (action === 'add_user') {
     const name = sanitizeParam(params.name, 64);
     const password = sanitizeParam(params.password, 64);
+    const firstName = sanitizeParam(params.firstName, 64);
+    const lastName = sanitizeParam(params.lastName, 64);
+    const phone = sanitizeParam(params.phone, 40);
+    const location = sanitizeParam(params.location, 80);
     const profile = sanitizeParam(params.profile, 64);
     const group = sanitizeParam(params.group || (version === 'v6' ? cfg.username : 'default'), 64);
     const shared = String(Math.max(1, Math.min(50, Number(params.sharedUsers || 1))));
-    const comment = sanitizeParam(params.comment, 128);
+    const rawComment = sanitizeParam(params.comment, 128);
+    const ownerCombined = [firstName, lastName].filter(Boolean).join(' ').trim();
+    const v7Comment = rawComment || [ownerCombined, phone].filter(Boolean).join(' - ').slice(0, 120);
     if (version === 'v7') {
       cmds.push({
         path: '/user-manager/user/add',
@@ -816,7 +906,7 @@ export async function nativeExecuteUserManagerAction(
           `=password=${password}`,
           `=group=${group}`,
           `=shared-users=${shared}`,
-          ...(comment ? [`=comment=${comment}`] : []),
+          ...(v7Comment ? [`=comment=${v7Comment}`] : []),
         ],
       });
       if (profile) {
@@ -830,7 +920,11 @@ export async function nativeExecuteUserManagerAction(
           `=password=${password}`,
           `=customer=${group || cfg.username}`,
           `=shared-users=${shared}`,
-          ...(comment ? [`=comment=${comment}`] : []),
+          ...(firstName ? [`=first-name=${firstName}`] : []),
+          ...(lastName ? [`=last-name=${lastName}`] : []),
+          ...(phone ? [`=phone=${phone}`] : []),
+          ...(location ? [`=location=${location}`] : []),
+          ...(rawComment ? [`=comment=${rawComment}`] : []),
         ],
       });
       if (profile) {
@@ -844,14 +938,28 @@ export async function nativeExecuteUserManagerAction(
   } else if (action === 'edit_user' || action === 'update_user') {
     const name = sanitizeParam(params.name, 64);
     const password = sanitizeParam(params.password, 64);
+    const firstName = params.firstName !== undefined ? sanitizeParam(params.firstName, 64) : undefined;
+    const lastName = params.lastName !== undefined ? sanitizeParam(params.lastName, 64) : undefined;
+    const phone = params.phone !== undefined ? sanitizeParam(params.phone, 40) : undefined;
+    const location = params.location !== undefined ? sanitizeParam(params.location, 80) : undefined;
     const profile = sanitizeParam(params.profile, 64);
     const group = sanitizeParam(params.group, 64);
-    const comment = sanitizeParam(params.comment, 128);
+    const rawComment = params.comment !== undefined ? sanitizeParam(params.comment, 128) : undefined;
     const setArgs: string[] = [`=.id=${id}`];
     if (password) setArgs.push(`=password=${password}`);
-    if (comment) setArgs.push(`=comment=${comment}`);
     if (params.sharedUsers) setArgs.push(`=shared-users=${Number(params.sharedUsers)}`);
-    if (version === 'v7' && group) setArgs.push(`=group=${group}`);
+    if (version === 'v7') {
+      if (group) setArgs.push(`=group=${group}`);
+      const ownerCombined = [firstName, lastName].filter(Boolean).join(' ').trim();
+      const v7Comment = rawComment || [ownerCombined, phone].filter(Boolean).join(' - ').slice(0, 120);
+      if (v7Comment) setArgs.push(`=comment=${v7Comment}`);
+    } else {
+      if (firstName !== undefined) setArgs.push(`=first-name=${firstName}`);
+      if (lastName !== undefined) setArgs.push(`=last-name=${lastName}`);
+      if (phone !== undefined) setArgs.push(`=phone=${phone}`);
+      if (location !== undefined) setArgs.push(`=location=${location}`);
+      if (rawComment !== undefined) setArgs.push(`=comment=${rawComment}`);
+    }
 
     cmds.push({
       path: version === 'v7' ? '/user-manager/user/set' : '/tool/user-manager/user/set',
@@ -968,7 +1076,7 @@ export async function nativeExecuteUserManagerAction(
 // Native Network Probing & Subnet Scanning (MikroTik, Ubiquiti, DD-WRT, OpenWrt, etc.)
 // =========================================================================
 
-export async function nativeProbeDevice(host: string, timeoutMs = 900): Promise<NativeDeviceProbe> {
+export async function nativeProbeDevice(host: string, timeoutMs = 1100): Promise<NativeDeviceProbe> {
   return MousaadNetwork.probeDevice({ host, timeoutMs, fetchBanner: true });
 }
 
@@ -981,6 +1089,392 @@ export async function nativeScanSubnet(
   startHost = 1,
   endHost = 254
 ): Promise<{ subnetPrefix: string; devices: NativeDeviceProbe[] }> {
-  const res = await MousaadNetwork.scanSubnet({ subnetPrefix, startHost, endHost, timeoutMs: 380 });
+  const res = await MousaadNetwork.scanSubnet({ subnetPrefix, startHost, endHost, timeoutMs: 420 });
   return { subnetPrefix: res.subnetPrefix || subnetPrefix, devices: res.devices || [] };
+}
+
+// =========================================================================
+// Native CPE / Access Point Wi-Fi Inspector & Editor
+// Supports MikroTik API, DD-WRT CGI, OpenWrt LuCI, Ubiquiti airOS, Classic TP-Link/Netis
+// =========================================================================
+
+export interface CpeWifiInfo {
+  vendor: DeviceType;
+  deviceName: string;
+  model: string;
+  ssid: string;
+  wifiPassword: string;
+  channel?: string;
+  signalDbm?: string;
+  canEditWifi: boolean;
+  note?: string;
+  internalMeta?: {
+    mkWifiId?: string;
+    mkSecProfileId?: string;
+    openwrtToken?: string;
+    openwrtSection?: string;
+    ddwrtIface?: string;
+  };
+}
+
+function buildWebBase(ip: string, port?: number, https?: boolean): string {
+  const scheme = https ? 'https' : 'http';
+  const p = port && port !== (https ? 443 : 80) ? `:${port}` : '';
+  return `${scheme}://${ip}${p}`;
+}
+
+export async function nativeInspectCpeWifi(params: {
+  ip: string;
+  vendor: DeviceType;
+  username: string;
+  password: string;
+  webPort?: number;
+  webHttps?: boolean;
+  apiPort?: number;
+}): Promise<CpeWifiInfo> {
+  const { ip, vendor, username, password, webPort, webHttps, apiPort } = params;
+  const base = buildWebBase(ip, webPort || (webHttps ? 443 : 80), webHttps);
+  const authHeader = makeBasicAuthHeader(username, password);
+
+  // 1. MikroTik CPE via RouterOS API (8728)
+  if (vendor === 'mikrotik' || apiPort === 8728) {
+    try {
+      const resp = await MousaadNetwork.mikrotikBatch({
+        host: ip,
+        port: apiPort || 8728,
+        username,
+        password,
+        useTls: false,
+        timeoutMs: 6000,
+        commands: [
+          { path: '/system/identity/print' },
+          { path: '/system/resource/print' },
+          { path: '/interface/wireless/print' },
+          { path: '/interface/wireless/security-profiles/print' },
+          { path: '/interface/wifi/print' },
+        ],
+      });
+      const idRow = resp.results?.[0]?.rows?.[0] || {};
+      const resRow = resp.results?.[1]?.rows?.[0] || {};
+      const wlRow = resp.results?.[2]?.rows?.[0];
+      const secRows = resp.results?.[3]?.rows || [];
+      const wifi7Row = resp.results?.[4]?.rows?.[0];
+
+      if (wlRow || wifi7Row || idRow.name) {
+        const secName = wlRow?.['security-profile'] || 'default';
+        const secObj = secRows.find((s) => s.name === secName) || secRows[0];
+        return {
+          vendor: 'mikrotik',
+          deviceName: idRow.name || ip,
+          model: resRow['board-name'] || 'MikroTik CPE',
+          ssid: wlRow?.ssid || wifi7Row?.['configuration.ssid'] || '—',
+          wifiPassword: secObj?.['wpa2-pre-shared-key'] || secObj?.['wpa-pre-shared-key'] || wifi7Row?.['security.passphrase'] || '',
+          channel: wlRow?.frequency || '',
+          canEditWifi: Boolean(wlRow?.['.id']),
+          internalMeta: {
+            mkWifiId: wlRow?.['.id'],
+            mkSecProfileId: secObj?.['.id'],
+          },
+          note: wlRow ? 'متصل عبر RouterOS API — يمكنك قراءة وتعديل اسم الشبكة وكلمة السر مباشرة.' : 'تمت القراءة من الميكروتيك.',
+        };
+      }
+    } catch (e) {
+      if (vendor === 'mikrotik') {
+        throw new Error(e instanceof Error ? e.message : 'تعذر الدخول على أكسيس الميكروتيك عبر API.');
+      }
+    }
+  }
+
+  // 2. DD-WRT via Basic Auth HTTP pages
+  if (vendor === 'ddwrt') {
+    const basicRes = await MousaadNetwork.httpRequest({
+      url: `${base}/Wireless_Basic.asp`,
+      method: 'GET',
+      headers: { Authorization: authHeader },
+      timeoutMs: 5000,
+    });
+    if (basicRes.status === 401 || basicRes.status === 403) {
+      throw new Error('بيانات الدخول غير صحيحة لجهاز DD-WRT.');
+    }
+    const secRes = await MousaadNetwork.httpRequest({
+      url: `${base}/WL_WPATable.asp`,
+      method: 'GET',
+      headers: { Authorization: authHeader },
+      timeoutMs: 5000,
+    }).catch(() => ({ status: 0, body: '', serverHeader: '' }));
+
+    const ssidMatch =
+      /name=["']wl0_ssid["'][^>]*value=["']([^"']*)["']/i.exec(basicRes.body) ||
+      /value=["']([^"']*)["'][^>]*name=["']wl0_ssid["']/i.exec(basicRes.body) ||
+      /wl0_ssid\s*=\s*['"]([^'"]+)['"]/i.exec(basicRes.body);
+    const pskMatch =
+      /name=["']wl0_wpa_psk["'][^>]*value=["']([^"']*)["']/i.exec(secRes.body) ||
+      /value=["']([^"']*)["'][^>]*name=["']wl0_wpa_psk["']/i.exec(secRes.body);
+    const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(basicRes.body);
+
+    return {
+      vendor: 'ddwrt',
+      deviceName: titleMatch ? titleMatch[1].trim() : `DD-WRT (${ip})`,
+      model: 'DD-WRT Access Point',
+      ssid: ssidMatch ? ssidMatch[1] : 'غير مقروء',
+      wifiPassword: pskMatch ? pskMatch[1] : '',
+      canEditWifi: true,
+      internalMeta: { ddwrtIface: 'wl0' },
+      note: 'تمت القراءة من واجهة DD-WRT — يمكنك تعديل الـ SSID وكلمة مرور الواي فاي مباشرة.',
+    };
+  }
+
+  // 3. OpenWrt via LuCI JSON-RPC
+  if (vendor === 'openwrt') {
+    const loginRes = await MousaadNetwork.httpRequest({
+      url: `${base}/cgi-bin/luci/rpc/auth`,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 1, method: 'login', params: [username, password] }),
+      timeoutMs: 5000,
+    });
+    if (loginRes.status === 200 && loginRes.body.includes('result')) {
+      const parsed = JSON.parse(loginRes.body);
+      const token = parsed.result;
+      if (!token) throw new Error('بيانات الدخول غير صحيحة لجهاز OpenWrt (LuCI).');
+      const uciRes = await MousaadNetwork.httpRequest({
+        url: `${base}/cgi-bin/luci/rpc/uci?auth=${encodeURIComponent(token)}`,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: 2, method: 'get_all', params: ['wireless'] }),
+        timeoutMs: 5000,
+      });
+      const uciData = JSON.parse(uciRes.body)?.result || {};
+      let foundSection = '';
+      let ssid = '';
+      let wifiPassword = '';
+      for (const [secKey, secVal] of Object.entries(uciData as Record<string, Record<string, string>>)) {
+        if (secVal && secVal['.type'] === 'wifi-iface') {
+          foundSection = secKey;
+          ssid = secVal.ssid || '';
+          wifiPassword = secVal.key || '';
+          break;
+        }
+      }
+      return {
+        vendor: 'openwrt',
+        deviceName: `OpenWrt (${ip})`,
+        model: 'OpenWrt / LuCI',
+        ssid: ssid || 'غير محدد',
+        wifiPassword,
+        canEditWifi: Boolean(foundSection),
+        internalMeta: { openwrtToken: token, openwrtSection: foundSection },
+        note: 'متصل عبر OpenWrt LuCI RPC — يمكنك قراءة وتعديل بيانات الواي فاي مباشرة.',
+      };
+    }
+    throw new Error('لم يرد OpenWrt على واجهة LuCI RPC — تأكد من تثبيت luci-mod-rpc أو افتح صفحة الراوتر مباشرة.');
+  }
+
+  // 4. Ubiquiti airOS (/login.cgi + /status.cgi)
+  if (vendor === 'ubnt') {
+    const formBody = `username=${encodeURIComponent(username)}&password=${encodeURIComponent(password)}&uri=/status.cgi`;
+    const loginRes = await MousaadNetwork.httpRequest({
+      url: `${base}/login.cgi`,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: formBody,
+      followRedirects: false,
+      timeoutMs: 5500,
+    });
+    const cookieHeader = Array.isArray(loginRes.cookies)
+      ? loginRes.cookies.map((c) => c.split(';')[0]).join('; ')
+      : String(loginRes.cookies || '').trim();
+    const stRes = await MousaadNetwork.httpRequest({
+      url: `${base}/status.cgi`,
+      method: 'GET',
+      headers: cookieHeader ? { Cookie: cookieHeader } : undefined,
+      timeoutMs: 5500,
+    });
+    if (stRes.status === 200 && stRes.body.trim().startsWith('{')) {
+      const st = JSON.parse(stRes.body);
+      return {
+        vendor: 'ubnt',
+        deviceName: st?.host?.hostname || `Ubiquiti (${ip})`,
+        model: st?.host?.devmodel || 'Ubiquiti airOS',
+        ssid: st?.wireless?.essid || '—',
+        wifiPassword: '',
+        channel: st?.wireless?.frequency ? `${st.wireless.frequency} MHz` : '',
+        signalDbm: st?.wireless?.signal !== undefined ? `${st.wireless.signal} dBm` : '',
+        canEditWifi: false,
+        note: 'تمت قراءة حالة Ubiquiti airOS (اسم الشبكة والإشارة). لتعديل كلمة المرور افتح واجهة airOS المباشرة.',
+      };
+    }
+    throw new Error('تعذر تسجيل الدخول إلى Ubiquiti airOS — تحقق من اسم المستخدم وكلمة المرور أو استخدم الفتح المباشر.');
+  }
+
+  // 5. Classic TP-Link / Netis HTTP Basic Auth CGI
+  const classicPaths =
+    vendor === 'netis'
+      ? ['/netcore_get.cgi', '/']
+      : ['/userRpm/WlanNetworkRpm.htm', '/userRpm/WlanSecurityRpm.htm', '/'];
+  const r1 = await MousaadNetwork.httpRequest({
+    url: `${base}${classicPaths[0]}`,
+    method: 'GET',
+    headers: { Authorization: authHeader, Referer: `${base}/` },
+    timeoutMs: 5000,
+  });
+  if (r1.status === 401 || r1.status === 403) {
+    throw new Error('اسم المستخدم أو كلمة المرور غير صحيحة للأكسيس.');
+  }
+  let ssid = '';
+  let wifiPassword = '';
+  if (vendor === 'netis') {
+    try {
+      const parsed = JSON.parse(r1.body);
+      ssid = parsed.wl_ssid || parsed.ssid || '';
+      wifiPassword = parsed.wl_key || parsed.wl_wpa_psk || '';
+    } catch {
+      const m = /"wl_ssid"\s*:\s*"([^"]+)"/i.exec(r1.body);
+      if (m) ssid = m[1];
+      const p = /"wl_wpa_psk"\s*:\s*"([^"]*)"/i.exec(r1.body);
+      if (p) wifiPassword = p[1];
+    }
+  } else {
+    const arrMatch = /wlanPara\s*=\s*new\s+Array\(([\s\S]*?)\);/i.exec(r1.body);
+    if (arrMatch) {
+      const strings = Array.from(arrMatch[1].matchAll(/"([^"]*)"/g)).map((m) => m[1]);
+      if (strings[0]) ssid = strings[0];
+    }
+    const r2 = await MousaadNetwork.httpRequest({
+      url: `${base}/userRpm/WlanSecurityRpm.htm`,
+      method: 'GET',
+      headers: { Authorization: authHeader, Referer: `${base}/` },
+      timeoutMs: 4500,
+    }).catch(() => ({ status: 0, body: '', serverHeader: '' }));
+    const secMatch = /wlanPara\s*=\s*new\s+Array\(([\s\S]*?)\);/i.exec(r2.body);
+    if (secMatch) {
+      const strings = Array.from(secMatch[1].matchAll(/"([^"]*)"/g)).map((m) => m[1]);
+      const candidate = strings.find((s) => s.length >= 8 && !s.includes('http'));
+      if (candidate) wifiPassword = candidate;
+    }
+  }
+
+  return {
+    vendor,
+    deviceName: `${vendor.toUpperCase()} (${ip})`,
+    model: vendor === 'tplink' ? 'TP-Link Router/AP' : vendor === 'netis' ? 'Netis Router/AP' : 'Network Access Point',
+    ssid: ssid || 'يتطلب فتح واجهة المتصفح',
+    wifiPassword,
+    canEditWifi: false,
+    note: ssid
+      ? 'تمت قراءة بيانات الأكسيس. لتعديل كلمة المرور وحفظها بأمان على هذا الموديل، اضغط زر "فتح صفحة الراوتر المباشرة".'
+      : 'هذا الموديل يستخدم تسجيل دخول مشفّر عبر المتصفح — اضغط زر "فتح صفحة الراوتر المباشرة" للدخول والتعديل فوراً.',
+  };
+}
+
+export async function nativeUpdateCpeWifi(params: {
+  ip: string;
+  vendor: DeviceType;
+  username: string;
+  password: string;
+  newSsid: string;
+  newWifiPassword: string;
+  webPort?: number;
+  webHttps?: boolean;
+  apiPort?: number;
+  internalMeta?: CpeWifiInfo['internalMeta'];
+}): Promise<string> {
+  const { ip, vendor, username, password, newSsid, newWifiPassword, webPort, webHttps, apiPort, internalMeta } = params;
+  const cleanSsid = sanitizeParam(newSsid, 32);
+  const cleanPass = sanitizeParam(newWifiPassword, 63);
+  if (!cleanSsid) throw new Error('اسم شبكة الواي فاي (SSID) مطلوب.');
+  if (cleanPass && cleanPass.length < 8) throw new Error('كلمة سر الواي فاي يجب ألا تقل عن 8 أحرف.');
+
+  // 1. MikroTik CPE update
+  if (vendor === 'mikrotik' && internalMeta?.mkWifiId) {
+    const cmds: NativeCommandSpec[] = [
+      { path: '/interface/wireless/set', args: [`=.id=${internalMeta.mkWifiId}`, `=ssid=${cleanSsid}`] },
+    ];
+    if (cleanPass && internalMeta.mkSecProfileId) {
+      cmds.push({
+        path: '/interface/wireless/security-profiles/set',
+        args: [
+          `=.id=${internalMeta.mkSecProfileId}`,
+          `=wpa2-pre-shared-key=${cleanPass}`,
+          `=wpa-pre-shared-key=${cleanPass}`,
+        ],
+      });
+    }
+    const resp = await MousaadNetwork.mikrotikBatch({
+      host: ip,
+      port: apiPort || 8728,
+      username,
+      password,
+      useTls: false,
+      timeoutMs: 6000,
+      commands: cmds,
+    });
+    if (!resp.results?.[0]?.ok) {
+      throw new Error(resp.results?.[0]?.error || 'تعذر حفظ إعدادات الواي فاي على الميكروتيك.');
+    }
+    return 'تم تحديث اسم شبكة الواي فاي وكلمة السر على جهاز الميكروتيك بنجاح.';
+  }
+
+  // 2. DD-WRT CGI apply
+  if (vendor === 'ddwrt') {
+    const base = buildWebBase(ip, webPort || (webHttps ? 443 : 80), webHttps);
+    const authHeader = makeBasicAuthHeader(username, password);
+    const body = `submit_button=Wireless_Basic&action=ApplyTake&change_action=&wl0_ssid=${encodeURIComponent(cleanSsid)}${
+      cleanPass ? `&wl0_wpa_psk=${encodeURIComponent(cleanPass)}` : ''
+    }`;
+    const res = await MousaadNetwork.httpRequest({
+      url: `${base}/apply.cgi`,
+      method: 'POST',
+      headers: {
+        Authorization: authHeader,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body,
+      timeoutMs: 6000,
+    });
+    if (res.status < 200 || res.status >= 400) {
+      throw new Error(`رفض جهاز DD-WRT التعديل (HTTP ${res.status}).`);
+    }
+    return 'تم إرسال تحديث الواي فاي إلى جهاز DD-WRT بنجاح.';
+  }
+
+  // 3. OpenWrt LuCI RPC commit
+  if (vendor === 'openwrt' && internalMeta?.openwrtToken && internalMeta?.openwrtSection) {
+    const base = buildWebBase(ip, webPort || (webHttps ? 443 : 80), webHttps);
+    const tok = encodeURIComponent(internalMeta.openwrtToken);
+    await MousaadNetwork.httpRequest({
+      url: `${base}/cgi-bin/luci/rpc/uci?auth=${tok}`,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 10,
+        method: 'set',
+        params: ['wireless', internalMeta.openwrtSection, 'ssid', cleanSsid],
+      }),
+      timeoutMs: 5000,
+    });
+    if (cleanPass) {
+      await MousaadNetwork.httpRequest({
+        url: `${base}/cgi-bin/luci/rpc/uci?auth=${tok}`,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 11,
+          method: 'set',
+          params: ['wireless', internalMeta.openwrtSection, 'key', cleanPass],
+        }),
+        timeoutMs: 5000,
+      });
+    }
+    await MousaadNetwork.httpRequest({
+      url: `${base}/cgi-bin/luci/rpc/uci?auth=${tok}`,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 12, method: 'commit', params: ['wireless'] }),
+      timeoutMs: 5000,
+    });
+    return 'تم حفظ اسم الواي فاي وكلمة السر في OpenWrt بنجاح.';
+  }
+
+  throw new Error('هذا الموديل لا يدعم التعديل البرمجي المباشر؛ افتح صفحة الراوتر المباشرة لتعديل الواي فاي.');
 }

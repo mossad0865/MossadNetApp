@@ -220,6 +220,42 @@ export const NetworkScannerModal: React.FC<Props> = ({
             </div>
           )}
 
+          {/* Quick Subnet Presets */}
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+              نطاقات شائعة (اضغط للاختيار السريع):
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {Array.from(
+                new Set([
+                  ...(detectedPhoneIp ? [detectedPhoneIp.split('.').slice(0, 3).join('.')] : []),
+                  '192.168.1',
+                  '192.168.0',
+                  '192.168.88',
+                  '10.0.0',
+                  '172.16.100',
+                ])
+              ).map((preset) => {
+                const active = subnetPrefix.trim() === preset;
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setSubnetPrefix(preset)}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-mono-num font-semibold border transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-sky-600 border-sky-600 text-white'
+                        : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                    dir="ltr"
+                  >
+                    {preset}.0/24
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <form onSubmit={handleScan} className="flex flex-col sm:flex-row gap-2.5">
             <div className="flex-1">
               <label htmlFor="scan-subnet" className="sr-only">

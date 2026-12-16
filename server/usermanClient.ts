@@ -28,6 +28,12 @@ export interface UserManUser {
   id: string;
   name: string;
   password: string;
+  firstName?: string;
+  lastName?: string;
+  fullName?: string;
+  phone?: string;
+  email?: string;
+  location?: string;
   group: string;
   profile: string;
   sharedUsers: number;
@@ -35,6 +41,12 @@ export interface UserManUser {
   uptimeUsed: string;
   downloadUsed: number;
   uploadUsed: number;
+  downloadLimit?: number;
+  uploadLimit?: number;
+  transferLimit?: number;
+  uptimeLimit?: string;
+  rateLimit?: string;
+  endTime?: string;
   comment: string;
   state: 'active' | 'disabled' | 'expired';
 }
@@ -48,6 +60,33 @@ export interface UserManProfile {
   startsWhen: string;
   rateLimit: string;
   overrideSharedUsers: string;
+  limitationName?: string;
+  downloadLimit?: number;
+  uploadLimit?: number;
+  transferLimit?: number;
+  uptimeLimit?: string;
+}
+
+export interface UserManLimitation {
+  id: string;
+  name: string;
+  owner?: string;
+  downloadLimit: number;
+  uploadLimit: number;
+  transferLimit: number;
+  uptimeLimit: string;
+  rateLimitRx: string;
+  rateLimitTx: string;
+  groupName?: string;
+  resetCountersInterval?: string;
+}
+
+export interface UserManUserProfile {
+  id: string;
+  user: string;
+  profile: string;
+  state: string;
+  endTime: string;
 }
 
 export interface UserManSession {
@@ -79,6 +118,8 @@ export interface UserManSnapshot {
   webReachable: boolean;
   users: UserManUser[];
   profiles: UserManProfile[];
+  limitations?: UserManLimitation[];
+  userProfiles?: UserManUserProfile[];
   sessions: UserManSession[];
   routers: UserManRouter[];
 }
@@ -174,7 +215,7 @@ export async function fetchUserManagerSnapshot(
     }
   };
 
-  const [webReachable, userRows, profileRows, userProfileRows, sessionRows, routerRows, limitRows] =
+  const [webReachable, userRows, profileRows, userProfileRows, sessionRows, routerRows, limitRows, profLimRows] =
     await Promise.all([
       probeWebUrl(cfg),
       safeList('/user-manager/user/print', '/user-manager/user', '/tool/user-manager/user/print'),
@@ -201,55 +242,47 @@ export async function fetchUserManagerSnapshot(
         '/user-manager/limitation',
         '/tool/user-manager/profile/limitation/print'
       ),
+      safeList(
+        '/user-manager/profile-limitation/print',
+        '/user-manager/profile-limitation',
+        '/tool/user-manager/profile/profile-limitation/print'
+      ),
     ]);
 
-  const limitByName = new Map<string, string>();
-  for (const l of limitRows) {
-    const lname = String(l.name ?? '');
-    const rx = String(l['rate-limit-rx'] ?? '');
-    const tx = String(l['rate-limit-tx'] ?? '');
-    if (lname && (rx || tx)) {
-      limitByName.set(lname, `${rx || '0'}/${tx || '0'}`);
-    }
+  const limitations: UserManLimitation[] = limitRows.map((l, idx) => ({
+    id: String(l['.id'] ?? `uml-${idx}`),
+    name: String(l.name ?? ''),
+    owner: String(l.owner ?? ''),
+    downloadLimit: parseRosNumber(l['download-limit'], 0),
+    uploadLimit: parseRosNumber(l['upload-limit'], 0),
+    transferLimit: parseRosNumber(l['transfer-limit'], 0),
+    uptimeLimit: String(l['uptime-limit'] ?? ''),
+    rateLimitRx: String(l['rate-limit-rx'] ?? l['rate-limit'] ?? ''),
+    rateLimitTx: String(l['rate-limit-tx'] ?? ''),
+    groupName: String(l['group-name'] ?? ''),
+    resetCountersInterval: String(l['reset-counters-interval'] ?? ''),
+  }));
+
+  const limByName = new Map<string, UserManLimitation>();
+  for (const l of limitations) {
+    if (l.name) limByName.set(l.name, l);
   }
 
-  // Map v7 user -> active profile name from /user-manager/user-profile
-  const v7ProfileByUser = new Map<string, string>();
-  for (const up of userProfileRows) {
-    const uname = String(up.user ?? '');
-    const pname = String(up.profile ?? '');
-    if (uname && pname) {
-      if (!v7ProfileByUser.has(uname) || String(up.state ?? '') === 'running-active') {
-        v7ProfileByUser.set(uname, pname);
-      }
-    }
+  const limNameByProfile = new Map<string, string>();
+  for (const pl of profLimRows) {
+    const prof = String(pl.profile ?? '');
+    const lim = String(pl.limitation ?? '');
+    if (prof && lim) limNameByProfile.set(prof, lim);
   }
-
-  const users: UserManUser[] = userRows.map((u, idx) => {
-    const name = String(u.name ?? u.username ?? '');
-    const disabled = parseRosBool(u.disabled);
-    const assignedProfile =
-      v7ProfileByUser.get(name) ||
-      String(u['actual-profile'] ?? u.profile ?? u.group ?? 'default');
-    return {
-      id: String(u['.id'] ?? `umu-${idx}`),
-      name,
-      password: String(u.password ?? ''),
-      group: String(u.group ?? u.customer ?? 'default'),
-      profile: assignedProfile,
-      sharedUsers: parseRosNumber(u['shared-users'], 1),
-      disabled,
-      uptimeUsed: String(u['uptime-used'] ?? '0s'),
-      downloadUsed: parseRosNumber(u['download-used'], 0),
-      uploadUsed: parseRosNumber(u['upload-used'], 0),
-      comment: String(u.comment ?? ''),
-      state: disabled ? 'disabled' : 'active',
-    };
-  });
 
   const profiles: UserManProfile[] = profileRows.map((p, idx) => {
     const pname = String(p.name ?? '');
-    const rawLimit = String(p['rate-limit'] ?? p.limitation ?? '');
+    const linkedLimName = limNameByProfile.get(pname) || String(p.limitation ?? '') || pname;
+    const limObj = limByName.get(linkedLimName);
+    const limRate =
+      limObj && (limObj.rateLimitRx || limObj.rateLimitTx)
+        ? `${limObj.rateLimitRx || '0'}/${limObj.rateLimitTx || '0'}`
+        : '';
     return {
       id: String(p['.id'] ?? `ump-${idx}`),
       name: pname,
@@ -257,12 +290,92 @@ export async function fetchUserManagerSnapshot(
       validity: String(p.validity ?? 'unlimited'),
       price: parseRosNumber(p.price, 0),
       startsWhen: String(p['starts-when'] ?? 'assigned'),
-      rateLimit: rawLimit || limitByName.get(pname) || '',
+      rateLimit: String(p['rate-limit'] ?? '') || limRate,
       overrideSharedUsers: String(p['override-shared-users'] ?? 'off'),
+      limitationName: limObj?.name || '',
+      downloadLimit: limObj?.downloadLimit ?? 0,
+      uploadLimit: limObj?.uploadLimit ?? 0,
+      transferLimit: limObj?.transferLimit ?? 0,
+      uptimeLimit: limObj?.uptimeLimit ?? '',
     };
   });
 
-  const sessions: UserManSession[] = sessionRows.slice(-150).reverse().map((s, idx) => ({
+  const profileByName = new Map<string, UserManProfile>();
+  for (const p of profiles) {
+    if (p.name) profileByName.set(p.name, p);
+  }
+
+  const userProfiles: UserManUserProfile[] = userProfileRows.map((up, idx) => ({
+    id: String(up['.id'] ?? `umup-${idx}`),
+    user: String(up.user ?? ''),
+    profile: String(up.profile ?? ''),
+    state: String(up.state ?? ''),
+    endTime: String(up['end-time'] ?? ''),
+  }));
+
+  const v7ProfileByUser = new Map<string, UserManUserProfile>();
+  for (const up of userProfiles) {
+    if (up.user && up.profile) {
+      const prev = v7ProfileByUser.get(up.user);
+      if (!prev || up.state === 'running-active') {
+        v7ProfileByUser.set(up.user, up);
+      }
+    }
+  }
+
+  const users: UserManUser[] = userRows.map((u, idx) => {
+    const name = String(u.name ?? u.username ?? '');
+    const disabled = parseRosBool(u.disabled);
+    const v7Up = v7ProfileByUser.get(name);
+    const assignedProfile =
+      v7Up?.profile ||
+      String(u['actual-profile'] ?? u.profile ?? u.group ?? 'default');
+    const profObj = profileByName.get(assignedProfile);
+    const firstName = String(u['first-name'] ?? '').trim();
+    const lastName = String(u['last-name'] ?? '').trim();
+    const comment = String(u.comment ?? '').trim();
+    const fullName =
+      [firstName, lastName].filter(Boolean).join(' ').trim() ||
+      String(u['full-name'] ?? '').trim() ||
+      comment ||
+      '';
+    const endTime = v7Up?.endTime || String(u['till-time'] ?? u['end-time'] ?? u['valid-until'] ?? '');
+    const stateRaw = (v7Up?.state || '').toLowerCase();
+    const state: 'active' | 'disabled' | 'expired' = disabled
+      ? 'disabled'
+      : stateRaw.includes('used') || stateRaw.includes('expired')
+        ? 'expired'
+        : 'active';
+
+    return {
+      id: String(u['.id'] ?? `umu-${idx}`),
+      name,
+      password: String(u.password ?? ''),
+      firstName,
+      lastName,
+      fullName,
+      phone: String(u.phone ?? '').trim(),
+      email: String(u.email ?? '').trim(),
+      location: String(u.location ?? '').trim(),
+      group: String(u.group ?? u.customer ?? 'default'),
+      profile: assignedProfile,
+      sharedUsers: parseRosNumber(u['shared-users'], 1),
+      disabled,
+      uptimeUsed: String(u['uptime-used'] ?? '0s'),
+      downloadUsed: parseRosNumber(u['download-used'], 0),
+      uploadUsed: parseRosNumber(u['upload-used'], 0),
+      downloadLimit: profObj?.downloadLimit ?? 0,
+      uploadLimit: profObj?.uploadLimit ?? 0,
+      transferLimit: profObj?.transferLimit ?? 0,
+      uptimeLimit: profObj?.uptimeLimit || profObj?.validity || '',
+      rateLimit: profObj?.rateLimit || '',
+      endTime,
+      comment,
+      state,
+    };
+  });
+
+  const sessions: UserManSession[] = sessionRows.slice(-250).reverse().map((s, idx) => ({
     id: String(s['.id'] ?? `ums-${idx}`),
     user: String(s.user ?? ''),
     nasIp: String(s['nas-ip-address'] ?? s['nas-port-id'] ?? ''),
@@ -291,6 +404,8 @@ export async function fetchUserManagerSnapshot(
     webReachable,
     users,
     profiles,
+    limitations,
+    userProfiles,
     sessions,
     routers,
   };
@@ -317,10 +432,16 @@ export async function executeUserManagerAction(
     case 'add_user': {
       const name = sanitizeText(params.name, 64);
       const password = sanitizeText(params.password, 64);
+      const firstName = sanitizeText(params.firstName || '', 64);
+      const lastName = sanitizeText(params.lastName || '', 64);
+      const phone = sanitizeText(params.phone || '', 40);
+      const location = sanitizeText(params.location || '', 80);
       const group = sanitizeText(params.group || 'default', 64);
       const profile = sanitizeText(params.profile || '', 64);
       const sharedUsers = String(Math.max(1, Math.min(50, Number(params.sharedUsers || 1))));
-      const comment = sanitizeText(params.comment || '', 120);
+      const ownerCombined = [firstName, lastName].filter(Boolean).join(' ').trim();
+      const rawComment = sanitizeText(params.comment || '', 120);
+      const v7Comment = rawComment || [ownerCombined, phone].filter(Boolean).join(' - ').slice(0, 120);
       if (!name || !password) throw new Error('اسم المشترك وكلمة المرور مطلوبان.');
 
       if (version === 'v7') {
@@ -330,7 +451,7 @@ export async function executeUserManagerAction(
           group,
           'shared-users': sharedUsers,
         };
-        if (comment) payload.comment = comment;
+        if (v7Comment) payload.comment = v7Comment;
         if (isRest) {
           await runMikrotikCommand(mkCfg, '/user-manager/user', payload, 'PUT');
           if (profile) {
@@ -350,7 +471,11 @@ export async function executeUserManagerAction(
           password,
           'shared-users': sharedUsers,
         };
-        if (comment) payload.comment = comment;
+        if (firstName) payload['first-name'] = firstName;
+        if (lastName) payload['last-name'] = lastName;
+        if (phone) payload.phone = phone;
+        if (location) payload.location = location;
+        if (rawComment) payload.comment = rawComment;
         await runMikrotikCommand(mkCfg, '/tool/user-manager/user/add', payload);
         if (profile) {
           await runMikrotikCommand(mkCfg, '/tool/user-manager/user/create-and-activate-profile', {
@@ -374,7 +499,23 @@ export async function executeUserManagerAction(
       if (params.sharedUsers !== undefined) {
         payload['shared-users'] = String(Math.max(1, Math.min(50, Number(params.sharedUsers))));
       }
-      if (params.comment !== undefined) payload.comment = sanitizeText(params.comment, 120);
+      const firstName = params.firstName !== undefined ? sanitizeText(params.firstName, 64) : undefined;
+      const lastName = params.lastName !== undefined ? sanitizeText(params.lastName, 64) : undefined;
+      const phone = params.phone !== undefined ? sanitizeText(params.phone, 40) : undefined;
+      const location = params.location !== undefined ? sanitizeText(params.location, 80) : undefined;
+      if (version === 'v6') {
+        if (firstName !== undefined) payload['first-name'] = firstName;
+        if (lastName !== undefined) payload['last-name'] = lastName;
+        if (phone !== undefined) payload.phone = phone;
+        if (location !== undefined) payload.location = location;
+        if (params.comment !== undefined) payload.comment = sanitizeText(params.comment, 120);
+      } else {
+        const ownerCombined = [firstName, lastName].filter(Boolean).join(' ').trim();
+        const rawComment = params.comment !== undefined ? sanitizeText(params.comment, 120) : undefined;
+        if (rawComment) payload.comment = rawComment;
+        else if (ownerCombined) payload.comment = [ownerCombined, phone].filter(Boolean).join(' - ').slice(0, 120);
+        else if (rawComment !== undefined) payload.comment = rawComment;
+      }
       if (params.disabled !== undefined) {
         payload.disabled = isRest
           ? Boolean(params.disabled)
@@ -407,6 +548,14 @@ export async function executeUserManagerAction(
         }
       } else {
         await runMikrotikCommand(mkCfg, '/tool/user-manager/user/set', { '.id': id, ...payload });
+        if (params.profile && params.name) {
+          const customer = sanitizeText(params.group || cfg.username || 'admin', 64);
+          await runMikrotikCommand(mkCfg, '/tool/user-manager/user/create-and-activate-profile', {
+            customer,
+            numbers: sanitizeText(params.name, 64),
+            profile: sanitizeText(params.profile, 64),
+          });
+        }
       }
       return { message: 'تم تعديل بيانات المشترك بنجاح.' };
     }

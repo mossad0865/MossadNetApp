@@ -5,6 +5,7 @@ import {
   Edit3,
   Eye,
   EyeOff,
+  Gauge,
   Globe,
   Layers,
   Plug,
@@ -19,7 +20,9 @@ import {
   Ticket,
   Trash2,
   Unplug,
+  User,
   Users,
+  Wifi,
   X,
 } from 'lucide-react';
 import {
@@ -40,8 +43,10 @@ import {
   type NativeUserManConfig,
 } from '../lib/nativeBridge';
 import { formatBytes } from '../utils/metrics';
+import { UserManSubscriberModal } from './UserManSubscriberModal';
+import { CpeAccessModal } from './CpeAccessModal';
 
-type UmTab = 'users' | 'profiles' | 'sessions' | 'routers';
+type UmTab = 'users' | 'profiles' | 'limitations' | 'sessions' | 'routers';
 
 function generateLocalDemoVouchers(
   count: number,
@@ -99,8 +104,14 @@ export const UserManagerPage: React.FC = () => {
   // Add / Edit User Modal
   const [userModalOpen, setUserModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<UserManUser | null>(null);
+  const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
+  const [cpeTarget, setCpeTarget] = useState<{ ip: string; label: string } | null>(null);
   const [uName, setUName] = useState('');
   const [uPass, setUPass] = useState('');
+  const [uFirstName, setUFirstName] = useState('');
+  const [uLastName, setULastName] = useState('');
+  const [uPhone, setUPhone] = useState('');
+  const [uLocation, setULocation] = useState('');
   const [uGroup, setUGroup] = useState('default');
   const [uProfile, setUProfile] = useState('');
   const [uShared, setUShared] = useState('1');
@@ -297,10 +308,19 @@ export const UserManagerPage: React.FC = () => {
         setSnapshot((prev) => {
           if (!prev) return prev;
           if (action === 'add_user') {
+            const fn = String(params.firstName || '').trim();
+            const ln = String(params.lastName || '').trim();
+            const full = [fn, ln].filter(Boolean).join(' ').trim() || String(params.comment || '').trim();
+            const profObj = prev.profiles.find((p) => p.name === String(params.profile || 'default'));
             const nextUser: UserManUser = {
               id: `*UM${Date.now().toString(36)}`,
               name: String(params.name),
-              password: '••••••',
+              password: String(params.password || '••••••'),
+              firstName: fn,
+              lastName: ln,
+              fullName: full,
+              phone: String(params.phone || ''),
+              location: String(params.location || ''),
               group: String(params.group || 'default'),
               profile: String(params.profile || 'default'),
               sharedUsers: Number(params.sharedUsers || 1),
@@ -308,6 +328,11 @@ export const UserManagerPage: React.FC = () => {
               uptimeUsed: '0s',
               downloadUsed: 0,
               uploadUsed: 0,
+              downloadLimit: profObj?.downloadLimit ?? 0,
+              uploadLimit: profObj?.uploadLimit ?? 0,
+              transferLimit: profObj?.transferLimit ?? 0,
+              uptimeLimit: profObj?.uptimeLimit || profObj?.validity || '',
+              rateLimit: profObj?.rateLimit || '',
               comment: String(params.comment || ''),
               state: 'active',
             };
@@ -316,17 +341,32 @@ export const UserManagerPage: React.FC = () => {
           if (action === 'update_user') {
             return {
               ...prev,
-              users: prev.users.map((u) =>
-                u.id === params.id
-                  ? {
-                      ...u,
-                      group: params.group ? String(params.group) : u.group,
-                      profile: params.profile ? String(params.profile) : u.profile,
-                      sharedUsers: params.sharedUsers !== undefined ? Number(params.sharedUsers) : u.sharedUsers,
-                      comment: params.comment !== undefined ? String(params.comment) : u.comment,
-                    }
-                  : u
-              ),
+              users: prev.users.map((u) => {
+                if (u.id !== params.id) return u;
+                const fn = params.firstName !== undefined ? String(params.firstName).trim() : u.firstName || '';
+                const ln = params.lastName !== undefined ? String(params.lastName).trim() : u.lastName || '';
+                const cm = params.comment !== undefined ? String(params.comment).trim() : u.comment;
+                const full = [fn, ln].filter(Boolean).join(' ').trim() || cm || u.fullName || '';
+                const nextProfile = params.profile ? String(params.profile) : u.profile;
+                const profObj = prev.profiles.find((p) => p.name === nextProfile);
+                return {
+                  ...u,
+                  password: params.password ? String(params.password) : u.password,
+                  firstName: fn,
+                  lastName: ln,
+                  fullName: full,
+                  phone: params.phone !== undefined ? String(params.phone) : u.phone,
+                  location: params.location !== undefined ? String(params.location) : u.location,
+                  group: params.group ? String(params.group) : u.group,
+                  profile: nextProfile,
+                  sharedUsers: params.sharedUsers !== undefined ? Number(params.sharedUsers) : u.sharedUsers,
+                  comment: cm,
+                  rateLimit: profObj?.rateLimit || u.rateLimit,
+                  transferLimit: profObj?.transferLimit ?? u.transferLimit,
+                  downloadLimit: profObj?.downloadLimit ?? u.downloadLimit,
+                  uploadLimit: profObj?.uploadLimit ?? u.uploadLimit,
+                };
+              }),
             };
           }
           if (action === 'toggle_user') {
@@ -435,6 +475,10 @@ export const UserManagerPage: React.FC = () => {
     setEditingUser(null);
     setUName('');
     setUPass('');
+    setUFirstName('');
+    setULastName('');
+    setUPhone('');
+    setULocation('');
     setUGroup('default');
     setUProfile(snapshot?.profiles[0]?.name ?? 'default');
     setUShared('1');
@@ -446,6 +490,10 @@ export const UserManagerPage: React.FC = () => {
     setEditingUser(user);
     setUName(user.name);
     setUPass('');
+    setUFirstName(user.firstName || (user.fullName && !user.lastName ? user.fullName : ''));
+    setULastName(user.lastName || '');
+    setUPhone(user.phone || '');
+    setULocation(user.location || '');
     setUGroup(user.group);
     setUProfile(user.profile);
     setUShared(String(user.sharedUsers));
@@ -470,9 +518,13 @@ export const UserManagerPage: React.FC = () => {
     if (!snapshot) return;
     exportCsv(
       [
-        ['Username', 'Group', 'Profile', 'SharedUsers', 'State', 'UptimeUsed', 'DownloadBytes', 'UploadBytes', 'Comment'],
+        ['OwnerName', 'Username', 'Password', 'Phone', 'Location', 'Group', 'Profile', 'SharedUsers', 'State', 'UptimeUsed', 'DownloadBytes', 'UploadBytes', 'Comment'],
         ...snapshot.users.map((u) => [
+          u.fullName || [u.firstName, u.lastName].filter(Boolean).join(' '),
           u.name,
+          u.password,
+          u.phone || '',
+          u.location || '',
           u.group,
           u.profile,
           u.sharedUsers,
@@ -498,12 +550,22 @@ export const UserManagerPage: React.FC = () => {
         if (!q) return true;
         return (
           u.name.toLowerCase().includes(q) ||
+          (u.fullName || '').toLowerCase().includes(q) ||
+          (u.firstName || '').toLowerCase().includes(q) ||
+          (u.lastName || '').toLowerCase().includes(q) ||
+          (u.phone || '').toLowerCase().includes(q) ||
+          (u.location || '').toLowerCase().includes(q) ||
           u.group.toLowerCase().includes(q) ||
           u.profile.toLowerCase().includes(q) ||
           u.comment.toLowerCase().includes(q)
         );
       }),
     [snapshot, statusFilter, profileFilter, q]
+  );
+
+  const selectedUser = useMemo(
+    () => (selectedUserId && snapshot ? snapshot.users.find((u) => u.id === selectedUserId) ?? null : null),
+    [selectedUserId, snapshot]
   );
 
   return (
@@ -840,6 +902,7 @@ export const UserManagerPage: React.FC = () => {
                 [
                   { id: 'users', label: 'المشتركون والكروت', count: snapshot.users.length, icon: Users },
                   { id: 'profiles', label: 'الباقات والأسعار', count: snapshot.profiles.length, icon: Layers },
+                  { id: 'limitations', label: 'الليمتس (Limitations)', count: snapshot.limitations?.length ?? 0, icon: Gauge },
                   { id: 'sessions', label: 'الجلسات', count: snapshot.sessions.length, icon: Power },
                   { id: 'routers', label: 'الراوترات (NAS)', count: snapshot.routers.length, icon: Router },
                 ] as const
@@ -892,13 +955,13 @@ export const UserManagerPage: React.FC = () => {
                     <option key={p.id} value={p.name}>{p.name}</option>
                   ))}
                 </select>
-                <div className="relative w-52">
+                <div className="relative w-56">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="search"
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
-                    placeholder="بحث عن مشترك أو كارت..."
+                    placeholder="بحث باسم العميل أو اليوزر أو الهاتف..."
                     aria-label="بحث في مشتركي اليوزر مانجر"
                     className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pr-8 pl-3 py-1.5 text-xs"
                   />
@@ -914,81 +977,131 @@ export const UserManagerPage: React.FC = () => {
                 <table className="w-full text-xs text-right">
                   <thead className="bg-slate-50 dark:bg-slate-950/70 text-slate-500 border-b border-slate-200 dark:border-slate-800">
                     <tr>
+                      <th className="py-2.5 px-3">صاحب الحساب</th>
                       <th className="py-2.5 px-3">اسم المستخدم / الكارت</th>
-                      <th className="py-2.5 px-3">المجموعة</th>
+                      <th className="py-2.5 px-3">كلمة المرور</th>
                       <th className="py-2.5 px-3">الباقة</th>
-                      <th className="py-2.5 px-3">الأجهزة</th>
                       <th className="py-2.5 px-3">المدة</th>
                       <th className="py-2.5 px-3">الاستهلاك (DL / UL)</th>
                       <th className="py-2.5 px-3">الحالة</th>
-                      <th className="py-2.5 px-3">ملاحظة</th>
                       <th className="py-2.5 px-3">إدارة وتعديل</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {filteredUsers.map((u) => (
-                      <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
-                        <td className="py-2.5 px-3 font-mono-num font-bold text-slate-900 dark:text-white" dir="ltr">
-                          {u.name}
-                        </td>
-                        <td className="py-2.5 px-3 font-mono-num text-slate-500" dir="ltr">{u.group}</td>
-                        <td className="py-2.5 px-3 font-mono-num font-semibold text-sky-600 dark:text-sky-400" dir="ltr">
-                          {u.profile}
-                        </td>
-                        <td className="py-2.5 px-3 font-mono-num">{u.sharedUsers}</td>
-                        <td className="py-2.5 px-3 font-mono-num" dir="ltr">{u.uptimeUsed}</td>
-                        <td className="py-2.5 px-3 font-mono-num text-slate-600 dark:text-slate-300" dir="ltr">
-                          {formatBytes(u.downloadUsed)} / {formatBytes(u.uploadUsed)}
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <span className={u.disabled ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-emerald-600 dark:text-emerald-400 font-semibold'}>
-                            {u.disabled ? 'معطّل' : 'فعّال'}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-3 text-slate-500 max-w-[160px] truncate">{u.comment || '—'}</td>
-                        <td className="py-2.5 px-3">
-                          <div className="flex items-center gap-1.5">
+                    {filteredUsers.map((u) => {
+                      const ownerLabel =
+                        u.fullName ||
+                        [u.firstName, u.lastName].filter(Boolean).join(' ') ||
+                        u.comment ||
+                        '—';
+                      const userSessionCount = snapshot.sessions.filter((s) => s.user === u.name && s.active).length;
+                      return (
+                        <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                          <td className="py-2.5 px-3">
                             <button
                               type="button"
-                              aria-label={`تعديل ${u.name}`}
-                              onClick={() => openEditUserModal(u)}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold cursor-pointer"
+                              onClick={() => setSelectedUserId(u.id)}
+                              className="text-right group cursor-pointer"
                             >
-                              <Edit3 className="w-3 h-3" />
-                              تعديل
+                              <div className="font-bold text-slate-900 dark:text-white group-hover:text-sky-600 dark:group-hover:text-sky-400 flex items-center gap-1.5">
+                                <span>{ownerLabel}</span>
+                                {userSessionCount > 0 && (
+                                  <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" title="متصل الآن" />
+                                )}
+                              </div>
+                              {(u.phone || u.location) && (
+                                <div className="text-[11px] text-slate-500 flex items-center gap-2 mt-0.5">
+                                  {u.phone && <span className="font-mono-num" dir="ltr">{u.phone}</span>}
+                                  {u.location && <span>{u.location}</span>}
+                                </div>
+                              )}
                             </button>
+                          </td>
+                          <td className="py-2.5 px-3">
                             <button
                               type="button"
-                              disabled={busyKey === `tog-${u.id}`}
-                              onClick={() => runAction('toggle_user', { id: u.id, disabled: !u.disabled }, `tog-${u.id}`)}
-                              className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold cursor-pointer"
+                              onClick={() => setSelectedUserId(u.id)}
+                              className="font-mono-num font-bold text-sky-700 dark:text-sky-300 hover:underline cursor-pointer"
+                              dir="ltr"
                             >
-                              {u.disabled ? 'تفعيل' : 'تعطيل'}
+                              {u.name}
                             </button>
-                            <button
-                              type="button"
-                              aria-label={`تصفير استهلاك ${u.name}`}
-                              title="تصفير العداد"
-                              disabled={busyKey === `rst-${u.id}`}
-                              onClick={() => runAction('reset_counters', { id: u.id }, `rst-${u.id}`)}
-                              className="p-1.5 rounded border border-slate-200 dark:border-slate-700 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40 cursor-pointer"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              aria-label={`حذف ${u.name}`}
-                              title="حذف"
-                              disabled={busyKey === `del-${u.id}`}
-                              onClick={() => runAction('delete_user', { id: u.id }, `del-${u.id}`)}
-                              className="p-1.5 rounded text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num text-slate-600 dark:text-slate-300" dir="ltr">
+                            {u.password || '—'}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <div className="font-mono-num font-semibold text-sky-600 dark:text-sky-400" dir="ltr">
+                              {u.profile || '—'}
+                            </div>
+                            {u.rateLimit && (
+                              <div className="text-[10px] font-mono-num text-slate-400" dir="ltr">
+                                {u.rateLimit}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num" dir="ltr">{u.uptimeUsed}</td>
+                          <td className="py-2.5 px-3 font-mono-num text-slate-600 dark:text-slate-300" dir="ltr">
+                            {formatBytes(u.downloadUsed)} / {formatBytes(u.uploadUsed)}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <span className={u.disabled ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-emerald-600 dark:text-emerald-400 font-semibold'}>
+                              {u.disabled ? 'معطّل' : 'فعّال'}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                aria-label={`تفاصيل ${u.name}`}
+                                onClick={() => setSelectedUserId(u.id)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50 font-semibold cursor-pointer"
+                              >
+                                <User className="w-3 h-3" />
+                                التفاصيل
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`تعديل ${u.name}`}
+                                onClick={() => openEditUserModal(u)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold cursor-pointer"
+                              >
+                                <Edit3 className="w-3 h-3" />
+                                تعديل
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyKey === `tog-${u.id}`}
+                                onClick={() => runAction('toggle_user', { id: u.id, disabled: !u.disabled }, `tog-${u.id}`)}
+                                className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold cursor-pointer"
+                              >
+                                {u.disabled ? 'تفعيل' : 'تعطيل'}
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`تصفير استهلاك ${u.name}`}
+                                title="تصفير العداد"
+                                disabled={busyKey === `rst-${u.id}`}
+                                onClick={() => runAction('reset_counters', { id: u.id }, `rst-${u.id}`)}
+                                className="p-1.5 rounded border border-slate-200 dark:border-slate-700 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40 cursor-pointer"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`حذف ${u.name}`}
+                                title="حذف"
+                                disabled={busyKey === `del-${u.id}`}
+                                onClick={() => runAction('delete_user', { id: u.id }, `del-${u.id}`)}
+                                className="p-1.5 rounded text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1019,8 +1132,8 @@ export const UserManagerPage: React.FC = () => {
                       <th className="py-2.5 px-3">الاسم الظاهر</th>
                       <th className="py-2.5 px-3">الصلاحية</th>
                       <th className="py-2.5 px-3">السرعة</th>
+                      <th className="py-2.5 px-3">الليمت المربوط</th>
                       <th className="py-2.5 px-3">السعر</th>
-                      <th className="py-2.5 px-3">بداية الحساب</th>
                       <th className="py-2.5 px-3">إجراء</th>
                     </tr>
                   </thead>
@@ -1031,8 +1144,10 @@ export const UserManagerPage: React.FC = () => {
                         <td className="py-2.5 px-3">{p.nameForUsers}</td>
                         <td className="py-2.5 px-3 font-mono-num" dir="ltr">{p.validity}</td>
                         <td className="py-2.5 px-3 font-mono-num text-sky-600 dark:text-sky-400" dir="ltr">{p.rateLimit || '—'}</td>
+                        <td className="py-2.5 px-3 font-mono-num text-amber-600 dark:text-amber-400" dir="ltr">
+                          {p.limitationName || (p.transferLimit ? formatBytes(p.transferLimit) : '—')}
+                        </td>
                         <td className="py-2.5 px-3 font-mono-num font-semibold">{p.price}</td>
-                        <td className="py-2.5 px-3 font-mono-num text-slate-500" dir="ltr">{p.startsWhen}</td>
                         <td className="py-2.5 px-3">
                           <button
                             type="button"
@@ -1051,7 +1166,71 @@ export const UserManagerPage: React.FC = () => {
             </div>
           )}
 
-          {/* TAB 3: SESSIONS */}
+          {/* TAB 3: LIMITATIONS */}
+          {tab === 'limitations' && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Gauge className="w-4 h-4 text-sky-500" />
+                  حدود السرعة والاستهلاك — الليمتس ({snapshot.limitations?.length ?? 0})
+                </h3>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-right">
+                  <thead className="bg-slate-50 dark:bg-slate-950/70 text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                    <tr>
+                      <th className="py-2.5 px-3">اسم الليمت (Limitation)</th>
+                      <th className="py-2.5 px-3">سرعة التحميل / الرفع</th>
+                      <th className="py-2.5 px-3">حد التحميل (DL)</th>
+                      <th className="py-2.5 px-3">حد الرفع (UL)</th>
+                      <th className="py-2.5 px-3">إجمالي الكوتة (Transfer)</th>
+                      <th className="py-2.5 px-3">حد المدة (Uptime)</th>
+                      <th className="py-2.5 px-3">المجموعة / المالك</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {(snapshot.limitations ?? []).length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-8 text-center text-slate-500">
+                          لا توجد قيود (Limitations) معرّفة في اليوزر مانجر.
+                        </td>
+                      </tr>
+                    ) : (
+                      (snapshot.limitations ?? []).map((lim) => (
+                        <tr key={lim.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                          <td className="py-2.5 px-3 font-mono-num font-bold text-slate-900 dark:text-white" dir="ltr">
+                            {lim.name}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num font-semibold text-sky-600 dark:text-sky-400" dir="ltr">
+                            {lim.rateLimitRx || lim.rateLimitTx
+                              ? `${lim.rateLimitRx || '0'} / ${lim.rateLimitTx || '0'}`
+                              : 'مفتوح'}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num" dir="ltr">
+                            {lim.downloadLimit > 0 ? formatBytes(lim.downloadLimit) : 'غير محدود'}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num" dir="ltr">
+                            {lim.uploadLimit > 0 ? formatBytes(lim.uploadLimit) : 'غير محدود'}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num font-semibold text-amber-600 dark:text-amber-400" dir="ltr">
+                            {lim.transferLimit > 0 ? formatBytes(lim.transferLimit) : 'غير محدود'}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num" dir="ltr">
+                            {lim.uptimeLimit || 'غير محدود'}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num text-slate-500" dir="ltr">
+                            {lim.groupName || lim.owner || '—'}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 4: SESSIONS */}
           {tab === 'sessions' && (
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
               <div className="overflow-x-auto">
@@ -1068,34 +1247,73 @@ export const UserManagerPage: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {snapshot.sessions.map((s) => (
-                      <tr key={s.id}>
-                        <td className="py-2.5 px-3 font-mono-num font-semibold" dir="ltr">{s.user}</td>
-                        <td className="py-2.5 px-3 font-mono-num" dir="ltr">{s.framedIp}</td>
-                        <td className="py-2.5 px-3 font-mono-num text-slate-500" dir="ltr">{s.callingStationId || '—'}</td>
-                        <td className="py-2.5 px-3 font-mono-num text-slate-500" dir="ltr">{s.nasIp}</td>
-                        <td className="py-2.5 px-3 font-mono-num" dir="ltr">{s.uptime}</td>
-                        <td className="py-2.5 px-3 font-mono-num" dir="ltr">
-                          {formatBytes(s.download)} / {formatBytes(s.upload)}
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <button
-                            type="button"
-                            onClick={() => runAction('close_session', { id: s.id }, `cls-${s.id}`)}
-                            className="px-2.5 py-1 rounded border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 font-semibold cursor-pointer"
-                          >
-                            إنهاء الجلسة
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                    {snapshot.sessions.map((s) => {
+                      const matchedUser = snapshot.users.find((u) => u.name === s.user);
+                      return (
+                        <tr key={s.id}>
+                          <td className="py-2.5 px-3">
+                            {matchedUser ? (
+                              <button
+                                type="button"
+                                onClick={() => setSelectedUserId(matchedUser.id)}
+                                className="text-right hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer"
+                              >
+                                <div className="font-bold text-slate-900 dark:text-white">
+                                  {matchedUser.fullName || matchedUser.name}
+                                </div>
+                                <div className="font-mono-num text-[11px] text-slate-500" dir="ltr">
+                                  {s.user}
+                                </div>
+                              </button>
+                            ) : (
+                              <span className="font-mono-num font-semibold" dir="ltr">{s.user}</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num" dir="ltr">{s.framedIp}</td>
+                          <td className="py-2.5 px-3 font-mono-num text-slate-500" dir="ltr">{s.callingStationId || '—'}</td>
+                          <td className="py-2.5 px-3 font-mono-num text-slate-500" dir="ltr">{s.nasIp}</td>
+                          <td className="py-2.5 px-3 font-mono-num" dir="ltr">{s.uptime}</td>
+                          <td className="py-2.5 px-3 font-mono-num" dir="ltr">
+                            {formatBytes(s.download)} / {formatBytes(s.upload)}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <div className="flex items-center gap-1.5">
+                              {s.framedIp && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCpeTarget({
+                                      ip: s.framedIp,
+                                      label: matchedUser?.fullName || s.user,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-sky-200 dark:border-sky-800 text-sky-600 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/40 font-semibold cursor-pointer"
+                                >
+                                  <Wifi className="w-3 h-3" />
+                                  الأكسيس
+                                </button>
+                              )}
+                              {s.active && (
+                                <button
+                                  type="button"
+                                  onClick={() => runAction('close_session', { id: s.id }, `cls-${s.id}`)}
+                                  className="px-2.5 py-1 rounded border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 font-semibold cursor-pointer"
+                                >
+                                  إنهاء الجلسة
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
             </div>
           )}
 
-          {/* TAB 4: ROUTERS */}
+          {/* TAB 5: ROUTERS */}
           {tab === 'routers' && (
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
               <div className="overflow-x-auto">
@@ -1137,7 +1355,7 @@ export const UserManagerPage: React.FC = () => {
           aria-modal="true"
           aria-label={editingUser ? 'تعديل مشترك اليوزر مانجر' : 'إضافة مشترك جديد في اليوزر مانجر'}
         >
-          <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+          <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-slate-900 dark:text-white">
                 {editingUser ? `تعديل المشترك: ${editingUser.name}` : 'إضافة مشترك جديد'}
@@ -1156,6 +1374,10 @@ export const UserManagerPage: React.FC = () => {
                       id: editingUser.id,
                       name: editingUser.name,
                       password: uPass.trim() || undefined,
+                      firstName: uFirstName.trim(),
+                      lastName: uLastName.trim(),
+                      phone: uPhone.trim(),
+                      location: uLocation.trim(),
                       group: uGroup.trim(),
                       profile: uProfile,
                       sharedUsers: Number(uShared) || 1,
@@ -1170,6 +1392,10 @@ export const UserManagerPage: React.FC = () => {
                     {
                       name: uName.trim(),
                       password: uPass.trim(),
+                      firstName: uFirstName.trim(),
+                      lastName: uLastName.trim(),
+                      phone: uPhone.trim(),
+                      location: uLocation.trim(),
                       group: uGroup.trim(),
                       profile: uProfile,
                       sharedUsers: Number(uShared) || 1,
@@ -1182,6 +1408,51 @@ export const UserManagerPage: React.FC = () => {
               }}
               className="space-y-3"
             >
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="um-m-fname" className="block text-xs font-semibold mb-1">اسم صاحب الحساب (الأول)</label>
+                  <input
+                    id="um-m-fname"
+                    value={uFirstName}
+                    onChange={(e) => setUFirstName(e.target.value)}
+                    placeholder="مثال: أحمد"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="um-m-lname" className="block text-xs font-semibold mb-1">الاسم الأخير</label>
+                  <input
+                    id="um-m-lname"
+                    value={uLastName}
+                    onChange={(e) => setULastName(e.target.value)}
+                    placeholder="مثال: حسن"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="um-m-phone" className="block text-xs font-semibold mb-1">رقم الهاتف</label>
+                  <input
+                    id="um-m-phone"
+                    dir="ltr"
+                    value={uPhone}
+                    onChange={(e) => setUPhone(e.target.value)}
+                    placeholder="010xxxxxxxx"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="um-m-loc" className="block text-xs font-semibold mb-1">العنوان / البرج</label>
+                  <input
+                    id="um-m-loc"
+                    value={uLocation}
+                    onChange={(e) => setULocation(e.target.value)}
+                    placeholder="شارع التحرير"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  />
+                </div>
+              </div>
               <div>
                 <label htmlFor="um-m-name" className="block text-xs font-semibold mb-1">اسم المستخدم / الكارت</label>
                 <input
@@ -1266,6 +1537,31 @@ export const UserManagerPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Subscriber Full Detail Modal */}
+      {selectedUser && snapshot && (
+        <UserManSubscriberModal
+          user={selectedUser}
+          profile={snapshot.profiles.find((p) => p.name === selectedUser.profile)}
+          userProfiles={(snapshot.userProfiles ?? []).filter((up) => up.user === selectedUser.name)}
+          sessions={snapshot.sessions.filter((s) => s.user === selectedUser.name)}
+          busyKey={busyKey}
+          onClose={() => setSelectedUserId(null)}
+          onEdit={(u) => openEditUserModal(u)}
+          onToggle={(u) => runAction('toggle_user', { id: u.id, disabled: !u.disabled }, `tog-${u.id}`)}
+          onResetCounters={(u) => runAction('reset_counters', { id: u.id }, `rst-${u.id}`)}
+          onCloseSession={(sid) => runAction('close_session', { id: sid }, `cls-${sid}`)}
+          onOpenCpe={(ip, label) => setCpeTarget({ ip, label })}
+        />
+      )}
+
+      {/* CPE Access Modal from User Manager Session */}
+      <CpeAccessModal
+        open={Boolean(cpeTarget)}
+        ip={cpeTarget?.ip || ''}
+        label={cpeTarget?.label}
+        onClose={() => setCpeTarget(null)}
+      />
 
       {/* Batch Voucher Generator Modal */}
       {voucherModalOpen && (

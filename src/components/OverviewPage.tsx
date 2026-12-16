@@ -10,6 +10,7 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  Wifi,
   Wrench,
 } from 'lucide-react';
 import { useNetWatch } from '../context/NetWatchContext';
@@ -33,6 +34,7 @@ import { isNativeAndroidNetworkAvailable, nativeProbeDevice } from '../lib/nativ
 import { formatConnectionError } from '../lib/apiBase';
 import { DeviceFormModal } from './DeviceFormModal';
 import { NetworkScannerModal } from './NetworkScannerModal';
+import { CpeAccessModal } from './CpeAccessModal';
 
 interface Props {
   onSelectDevice: (deviceId: string) => void;
@@ -52,6 +54,7 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
 
   const [modalOpen, setModalOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [cpeDevice, setCpeDevice] = useState<Device | null>(null);
   const [editingDevice, setEditingDevice] = useState<Device | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<Device | null>(null);
   const [pollingAll, setPollingAll] = useState(false);
@@ -515,6 +518,15 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
                         <div className="flex items-center justify-end gap-1">
                           <button
                             type="button"
+                            onClick={() => setCpeDevice(dev)}
+                            aria-label={`إدارة الأكسيس ${dev.name}`}
+                            title="إدارة الأكسيس والواي فاي"
+                            className="p-1.5 rounded-md text-slate-500 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 cursor-pointer"
+                          >
+                            <Wifi className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => onSelectDevice(dev.id)}
                             aria-label={`عرض تفاصيل ${dev.name}`}
                             className="p-1.5 rounded-md text-slate-500 hover:text-sky-600 dark:hover:text-sky-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
@@ -600,6 +612,14 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
         onClose={() => setScannerOpen(false)}
         existingDevices={devices}
         onImportDevices={handleImportScannedDevices}
+      />
+
+      <CpeAccessModal
+        open={Boolean(cpeDevice)}
+        ip={cpeDevice?.ip || ''}
+        label={cpeDevice?.name}
+        hintVendor={cpeDevice?.type}
+        onClose={() => setCpeDevice(null)}
       />
 
       {confirmDelete && (

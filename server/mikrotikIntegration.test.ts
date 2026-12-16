@@ -38,7 +38,24 @@ async function startMockRouterOSServer(opts: MockRouterOptions = {}) {
     { '.id': '*L1', address: '192.168.88.50', 'mac-address': 'AA:BB:CC:DD:EE:01', 'host-name': 'Phone-1', server: 'dhcp1', status: 'bound', dynamic: 'true', disabled: 'false' },
   ];
   const umUsers: Array<Record<string, string>> = [
-    { '.id': '*U1', name: 'card101', username: 'card101', password: 'pw1', group: 'default', customer: 'admin', 'shared-users': '1', disabled: 'false', 'uptime-used': '1h20m', 'download-used': '500000', 'upload-used': '100000' },
+    {
+      '.id': '*U1',
+      name: 'card101',
+      username: 'card101',
+      password: 'pw1',
+      'first-name': 'أحمد',
+      'last-name': 'سعد',
+      phone: '01012345678',
+      location: 'برج النيل',
+      group: 'default',
+      customer: 'admin',
+      'actual-profile': '10M-Month',
+      'shared-users': '1',
+      disabled: 'false',
+      'uptime-used': '1h20m',
+      'download-used': '500000',
+      'upload-used': '100000',
+    },
   ];
   const umProfiles: Array<Record<string, string>> = [
     { '.id': '*P1', name: '10M-Month', 'name-for-users': '10 ميجا', validity: '30d', price: '150', 'starts-when': 'assigned' },
@@ -121,10 +138,37 @@ async function startMockRouterOSServer(opts: MockRouterOptions = {}) {
         } else if (cmd === '/user-manager/profile/print' || cmd === '/tool/user-manager/profile/print') {
           writeRows(sock, umProfiles);
         } else if (cmd === '/user-manager/limitation/print' || cmd === '/tool/user-manager/profile/limitation/print') {
-          writeRows(sock, [{ name: '10M-Month', 'rate-limit-rx': '4M', 'rate-limit-tx': '10M' }]);
+          writeRows(sock, [
+            {
+              '.id': '*LIM1',
+              name: '10M-Month',
+              'rate-limit-rx': '4M',
+              'rate-limit-tx': '10M',
+              'transfer-limit': '107374182400',
+              'uptime-limit': '30d',
+            },
+          ]);
+        } else if (cmd === '/user-manager/profile-limitation/print' || cmd === '/tool/user-manager/profile/profile-limitation/print') {
+          writeRows(sock, [{ profile: '10M-Month', limitation: '10M-Month' }]);
         } else if (cmd === '/user-manager/user/add' || cmd === '/tool/user-manager/user/add') {
           const uname = s.attrs.name || s.attrs.username;
-          umUsers.push({ '.id': `*U${umUsers.length + 1}`, name: uname, username: uname, password: s.attrs.password || '', group: s.attrs.group || s.attrs.customer || 'admin', 'shared-users': s.attrs['shared-users'] || '1', disabled: 'false', 'uptime-used': '0s', 'download-used': '0', 'upload-used': '0', comment: s.attrs.comment || '' });
+          umUsers.push({
+            '.id': `*U${umUsers.length + 1}`,
+            name: uname,
+            username: uname,
+            password: s.attrs.password || '',
+            'first-name': s.attrs['first-name'] || '',
+            'last-name': s.attrs['last-name'] || '',
+            phone: s.attrs.phone || '',
+            location: s.attrs.location || '',
+            group: s.attrs.group || s.attrs.customer || 'admin',
+            'shared-users': s.attrs['shared-users'] || '1',
+            disabled: 'false',
+            'uptime-used': '0s',
+            'download-used': '0',
+            'upload-used': '0',
+            comment: s.attrs.comment || '',
+          });
           sock.write(encodeSentence(['!done']));
         } else if (cmd === '/user-manager/user-profile/add' || cmd === '/tool/user-manager/user/create-and-activate-profile') {
           sock.write(encodeSentence(['!done']));
@@ -206,7 +250,23 @@ test('End-to-end TCP RouterOS legacy pre-6.43 MD5 login & v6 User Manager auto-d
 
     const before = await fetchUserManagerSnapshot(umCfg, 'v6');
     assert.equal(before.users.length, 1);
+    assert.equal(before.users[0].fullName, 'أحمد سعد');
+    assert.equal(before.users[0].phone, '01012345678');
+    assert.equal(before.users[0].location, 'برج النيل');
+    assert.equal(before.users[0].transferLimit, 107374182400);
     assert.equal(before.profiles[0].rateLimit, '4M/10M');
+    assert.equal(before.limitations?.length, 1);
+    assert.equal(before.limitations?.[0].transferLimit, 107374182400);
+
+    await executeUserManagerAction(umCfg, 'v6', 'add_user', {
+      name: 'user202',
+      password: 'secret',
+      firstName: 'كريم',
+      lastName: 'منصور',
+      phone: '01155554444',
+      location: 'حي الشروق',
+      profile: '10M-Month',
+    });
 
     const res = await executeUserManagerAction(umCfg, 'v6', 'generate_vouchers', {
       count: 3,
@@ -217,7 +277,9 @@ test('End-to-end TCP RouterOS legacy pre-6.43 MD5 login & v6 User Manager auto-d
     assert.equal(res.generated?.length, 3);
 
     const after = await fetchUserManagerSnapshot(umCfg, 'v6');
-    assert.equal(after.users.length, 4);
+    assert.equal(after.users.length, 5);
+    assert.equal(after.users[1].fullName, 'كريم منصور');
+    assert.equal(after.users[1].phone, '01155554444');
   } finally {
     server.close();
   }

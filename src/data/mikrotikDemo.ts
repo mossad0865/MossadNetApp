@@ -137,6 +137,12 @@ export interface UserManUser {
   id: string;
   name: string;
   password: string;
+  firstName?: string;
+  lastName?: string;
+  fullName?: string;
+  phone?: string;
+  email?: string;
+  location?: string;
   group: string;
   profile: string;
   sharedUsers: number;
@@ -144,6 +150,12 @@ export interface UserManUser {
   uptimeUsed: string;
   downloadUsed: number;
   uploadUsed: number;
+  downloadLimit?: number;
+  uploadLimit?: number;
+  transferLimit?: number;
+  uptimeLimit?: string;
+  rateLimit?: string;
+  endTime?: string;
   comment: string;
   state: 'active' | 'disabled' | 'expired';
 }
@@ -157,6 +169,33 @@ export interface UserManProfile {
   startsWhen: string;
   rateLimit: string;
   overrideSharedUsers: string;
+  limitationName?: string;
+  downloadLimit?: number;
+  uploadLimit?: number;
+  transferLimit?: number;
+  uptimeLimit?: string;
+}
+
+export interface UserManLimitation {
+  id: string;
+  name: string;
+  owner?: string;
+  downloadLimit: number;
+  uploadLimit: number;
+  transferLimit: number;
+  uptimeLimit: string;
+  rateLimitRx: string;
+  rateLimitTx: string;
+  groupName?: string;
+  resetCountersInterval?: string;
+}
+
+export interface UserManUserProfile {
+  id: string;
+  user: string;
+  profile: string;
+  state: string;
+  endTime: string;
 }
 
 export interface UserManSession {
@@ -188,6 +227,8 @@ export interface UserManSnapshot {
   webReachable: boolean;
   users: UserManUser[];
   profiles: UserManProfile[];
+  limitations?: UserManLimitation[];
+  userProfiles?: UserManUserProfile[];
   sessions: UserManSession[];
   routers: UserManRouter[];
 }
@@ -386,6 +427,11 @@ export function createDemoUserManSnapshot(url = 'https://core-main.sn.mynetname.
         id: '*UM1',
         name: 'ahmed.nasser',
         password: '••••••',
+        firstName: 'أحمد',
+        lastName: 'ناصر',
+        fullName: 'أحمد ناصر محمود',
+        phone: '01012345678',
+        location: 'شارع الجمهورية — برج 4',
         group: 'PPPoE-Home',
         profile: '10M-Monthly',
         sharedUsers: 1,
@@ -393,6 +439,10 @@ export function createDemoUserManSnapshot(url = 'https://core-main.sn.mynetname.
         uptimeUsed: '14d06h12m',
         downloadUsed: 142_500_000_000,
         uploadUsed: 19_400_000_000,
+        transferLimit: 250_000_000_000,
+        uptimeLimit: '30d',
+        rateLimit: '4M/10M',
+        endTime: '2027-01-01 23:59:00',
         comment: 'دفع شهر ديسمبر',
         state: 'active',
       },
@@ -400,6 +450,11 @@ export function createDemoUserManSnapshot(url = 'https://core-main.sn.mynetname.
         id: '*UM2',
         name: 'sara.telecom',
         password: '••••••',
+        firstName: 'سارة',
+        lastName: 'عبدالرحمن',
+        fullName: 'سارة عبدالرحمن (شركة سارة)',
+        phone: '01198765432',
+        location: 'المنطقة الصناعية — مكتب 12',
         group: 'PPPoE-Business',
         profile: '25M-Business',
         sharedUsers: 2,
@@ -407,6 +462,10 @@ export function createDemoUserManSnapshot(url = 'https://core-main.sn.mynetname.
         uptimeUsed: '21d11h40m',
         downloadUsed: 388_200_000_000,
         uploadUsed: 64_100_000_000,
+        transferLimit: 600_000_000_000,
+        uptimeLimit: '30d',
+        rateLimit: '10M/25M',
+        endTime: '2026-12-25 18:00:00',
         comment: 'شركة سارة للاتصالات',
         state: 'active',
       },
@@ -414,6 +473,11 @@ export function createDemoUserManSnapshot(url = 'https://core-main.sn.mynetname.
         id: '*UM3',
         name: 'CARD-92K4M1',
         password: '••••••',
+        firstName: 'محل',
+        lastName: 'النور',
+        fullName: 'عميل كارت — محل النور',
+        phone: '01233445566',
+        location: 'الشارع الرئيسي',
         group: 'Vouchers',
         profile: 'Card-10GB-7d',
         sharedUsers: 1,
@@ -421,6 +485,10 @@ export function createDemoUserManSnapshot(url = 'https://core-main.sn.mynetname.
         uptimeUsed: '08h45m',
         downloadUsed: 4_820_000_000,
         uploadUsed: 610_000_000,
+        transferLimit: 10_737_418_240,
+        uptimeLimit: '7d',
+        rateLimit: '3M/8M',
+        endTime: '2026-12-22 13:12:00',
         comment: 'كارت محل النور',
         state: 'active',
       },
@@ -428,6 +496,11 @@ export function createDemoUserManSnapshot(url = 'https://core-main.sn.mynetname.
         id: '*UM4',
         name: 'CARD-55X8P2',
         password: '••••••',
+        firstName: 'كريم',
+        lastName: 'سالم',
+        fullName: 'كريم سالم',
+        phone: '01544556677',
+        location: 'الميدان الغربي',
         group: 'Vouchers',
         profile: 'Card-5GB-3d',
         sharedUsers: 1,
@@ -435,6 +508,10 @@ export function createDemoUserManSnapshot(url = 'https://core-main.sn.mynetname.
         uptimeUsed: '2d23h59m',
         downloadUsed: 5_368_709_120,
         uploadUsed: 490_000_000,
+        transferLimit: 5_368_709_120,
+        uptimeLimit: '3d',
+        rateLimit: '2M/6M',
+        endTime: '2026-12-14 09:00:00',
         comment: 'انتهى الرصيد',
         state: 'disabled',
       },
@@ -442,6 +519,11 @@ export function createDemoUserManSnapshot(url = 'https://core-main.sn.mynetname.
         id: '*UM5',
         name: 'clinic.alnoor',
         password: '••••••',
+        firstName: 'د. محمد',
+        lastName: 'السيد',
+        fullName: 'د. محمد السيد — عيادة النور',
+        phone: '01099887766',
+        location: 'برج الأطباء — الدور 3',
         group: 'VIP',
         profile: '50M-VIP',
         sharedUsers: 3,
@@ -449,16 +531,34 @@ export function createDemoUserManSnapshot(url = 'https://core-main.sn.mynetname.
         uptimeUsed: '29d04h15m',
         downloadUsed: 812_000_000_000,
         uploadUsed: 142_000_000_000,
+        transferLimit: 1_500_000_000_000,
+        uptimeLimit: '30d',
+        rateLimit: '25M/50M',
+        endTime: '2027-01-10 00:00:00',
         comment: 'خط أولوية طبية',
         state: 'active',
       },
     ],
     profiles: [
-      { id: '*P1', name: '10M-Monthly', nameForUsers: 'باقة 10 ميجا شهري', validity: '30d', price: 200, startsWhen: 'assigned', rateLimit: '4M/10M', overrideSharedUsers: '1' },
-      { id: '*P2', name: '25M-Business', nameForUsers: 'باقة 25 ميجا أعمال', validity: '30d', price: 450, startsWhen: 'assigned', rateLimit: '10M/25M', overrideSharedUsers: '2' },
-      { id: '*P3', name: '50M-VIP', nameForUsers: 'باقة 50 ميجا VIP', validity: '30d', price: 850, startsWhen: 'assigned', rateLimit: '25M/50M', overrideSharedUsers: '3' },
-      { id: '*P4', name: 'Card-5GB-3d', nameForUsers: 'كارت 5 جيجا (3 أيام)', validity: '3d', price: 25, startsWhen: 'first-auth', rateLimit: '2M/6M', overrideSharedUsers: '1' },
-      { id: '*P5', name: 'Card-10GB-7d', nameForUsers: 'كارت 10 جيجا (أسبوع)', validity: '7d', price: 45, startsWhen: 'first-auth', rateLimit: '3M/8M', overrideSharedUsers: '1' },
+      { id: '*P1', name: '10M-Monthly', nameForUsers: 'باقة 10 ميجا شهري', validity: '30d', price: 200, startsWhen: 'assigned', rateLimit: '4M/10M', overrideSharedUsers: '1', limitationName: 'Lim-250GB-10M', transferLimit: 250_000_000_000, uptimeLimit: '30d' },
+      { id: '*P2', name: '25M-Business', nameForUsers: 'باقة 25 ميجا أعمال', validity: '30d', price: 450, startsWhen: 'assigned', rateLimit: '10M/25M', overrideSharedUsers: '2', limitationName: 'Lim-600GB-25M', transferLimit: 600_000_000_000, uptimeLimit: '30d' },
+      { id: '*P3', name: '50M-VIP', nameForUsers: 'باقة 50 ميجا VIP', validity: '30d', price: 850, startsWhen: 'assigned', rateLimit: '25M/50M', overrideSharedUsers: '3', limitationName: 'Lim-1.5TB-50M', transferLimit: 1_500_000_000_000, uptimeLimit: '30d' },
+      { id: '*P4', name: 'Card-5GB-3d', nameForUsers: 'كارت 5 جيجا (3 أيام)', validity: '3d', price: 25, startsWhen: 'first-auth', rateLimit: '2M/6M', overrideSharedUsers: '1', limitationName: 'Lim-5GB-6M', transferLimit: 5_368_709_120, uptimeLimit: '3d' },
+      { id: '*P5', name: 'Card-10GB-7d', nameForUsers: 'كارت 10 جيجا (أسبوع)', validity: '7d', price: 45, startsWhen: 'first-auth', rateLimit: '3M/8M', overrideSharedUsers: '1', limitationName: 'Lim-10GB-8M', transferLimit: 10_737_418_240, uptimeLimit: '7d' },
+    ],
+    limitations: [
+      { id: '*L1', name: 'Lim-250GB-10M', owner: 'admin', downloadLimit: 0, uploadLimit: 0, transferLimit: 250_000_000_000, uptimeLimit: '30d', rateLimitRx: '4M', rateLimitTx: '10M', groupName: 'PPPoE-Home' },
+      { id: '*L2', name: 'Lim-600GB-25M', owner: 'admin', downloadLimit: 0, uploadLimit: 0, transferLimit: 600_000_000_000, uptimeLimit: '30d', rateLimitRx: '10M', rateLimitTx: '25M', groupName: 'PPPoE-Business' },
+      { id: '*L3', name: 'Lim-1.5TB-50M', owner: 'admin', downloadLimit: 0, uploadLimit: 0, transferLimit: 1_500_000_000_000, uptimeLimit: '30d', rateLimitRx: '25M', rateLimitTx: '50M', groupName: 'VIP' },
+      { id: '*L4', name: 'Lim-5GB-6M', owner: 'admin', downloadLimit: 0, uploadLimit: 0, transferLimit: 5_368_709_120, uptimeLimit: '3d', rateLimitRx: '2M', rateLimitTx: '6M', groupName: 'Vouchers' },
+      { id: '*L5', name: 'Lim-10GB-8M', owner: 'admin', downloadLimit: 0, uploadLimit: 0, transferLimit: 10_737_418_240, uptimeLimit: '7d', rateLimitRx: '3M', rateLimitTx: '8M', groupName: 'Vouchers' },
+    ],
+    userProfiles: [
+      { id: '*UP1', user: 'ahmed.nasser', profile: '10M-Monthly', state: 'running-active', endTime: '2027-01-01 23:59:00' },
+      { id: '*UP2', user: 'sara.telecom', profile: '25M-Business', state: 'running-active', endTime: '2026-12-25 18:00:00' },
+      { id: '*UP3', user: 'CARD-92K4M1', profile: 'Card-10GB-7d', state: 'running-active', endTime: '2026-12-22 13:12:00' },
+      { id: '*UP4', user: 'CARD-55X8P2', profile: 'Card-5GB-3d', state: 'used', endTime: '2026-12-14 09:00:00' },
+      { id: '*UP5', user: 'clinic.alnoor', profile: '50M-VIP', state: 'running-active', endTime: '2027-01-10 00:00:00' },
     ],
     sessions: [
       { id: '*US1', user: 'ahmed.nasser', nasIp: '10.10.0.1', callingStationId: 'E4:8D:8C:11:22:33', framedIp: '172.16.100.14', uptime: '3d06h12m', download: 18_420_000_000, upload: 2_140_000_000, started: '2026-12-12 09:15:00', ended: '', active: true },

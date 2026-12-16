@@ -368,23 +368,46 @@ export async function createApp() {
     });
 
   const probeHostServer = async (ip: string, timeoutMs = 800) => {
-    const ports = [8728, 8291, 80, 443, 22, 8080];
+    const ports = [80, 8080, 443, 8728, 8291, 8081, 8443, 81, 22, 23];
     const results = await Promise.all(ports.map(async (p) => ({ p, ms: await tcpProbePort(ip, p, timeoutMs) })));
     const open = results.filter((r) => r.ms !== null);
     const openPorts = open.map((r) => r.p);
     const latencyMs = open.length ? Math.min(...open.map((r) => r.ms as number)) : 0;
     let title = '';
     let serverHeader = '';
+    let wwwAuth = '';
+    let location = '';
+    let bodySnippet = '';
+    let webPort = 0;
+    let webHttps = false;
 
-    if (openPorts.includes(80) || openPorts.includes(8080)) {
-      const httpPort = openPorts.includes(80) ? 80 : 8080;
+    const webCandidates: Array<{ port: number; https: boolean }> = [
+      { port: 80, https: false },
+      { port: 8080, https: false },
+      { port: 8081, https: false },
+      { port: 81, https: false },
+      { port: 443, https: true },
+      { port: 8443, https: true },
+    ];
+    for (const c of webCandidates) {
+      if (openPorts.includes(c.port)) {
+        webPort = c.port;
+        webHttps = c.https;
+        break;
+      }
+    }
+
+    if (webPort > 0 && !webHttps) {
       try {
         const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 900);
-        const resp = await fetch(`http://${ip}:${httpPort}/`, { signal: ctrl.signal });
+        const t = setTimeout(() => ctrl.abort(), 1100);
+        const resp = await fetch(`http://${ip}:${webPort}/`, { redirect: 'manual', signal: ctrl.signal });
         clearTimeout(t);
         serverHeader = resp.headers.get('server') || '';
-        const text = (await resp.text()).slice(0, 8192);
+        wwwAuth = resp.headers.get('www-authenticate') || '';
+        location = resp.headers.get('location') || '';
+        const text = (await resp.text()).slice(0, 6144);
+        bodySnippet = text.slice(0, 3072);
         const m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(text);
         if (m) title = m[1].replace(/\s+/g, ' ').trim().slice(0, 80);
       } catch {
@@ -392,21 +415,41 @@ export async function createApp() {
       }
     }
 
-    const combined = `${title} ${serverHeader}`.toLowerCase();
+    const combined = `${title} ${serverHeader} ${wwwAuth} ${location} ${bodySnippet}`.toLowerCase();
     let vendor = 'other';
-    if (openPorts.includes(8728) || openPorts.includes(8291) || combined.includes('mikrotik') || combined.includes('routeros')) {
+    if (openPorts.includes(8728) || openPorts.includes(8291) || combined.includes('mikrotik') || combined.includes('routeros') || combined.includes('webfig')) {
       vendor = 'mikrotik';
     } else if (combined.includes('dd-wrt') || combined.includes('ddwrt')) {
       vendor = 'ddwrt';
     } else if (combined.includes('openwrt') || combined.includes('luci')) {
       vendor = 'openwrt';
-    } else if (combined.includes('ubiquiti') || combined.includes('airos') || combined.includes('ubnt') || combined.includes('unifi') || combined.includes('edgeos')) {
+    } else if (
+      combined.includes('ubiquiti') ||
+      combined.includes('airos') ||
+      combined.includes('ubnt') ||
+      combined.includes('unifi') ||
+      combined.includes('edgeos') ||
+      combined.includes('login.cgi') ||
+      combined.includes('nanostation') ||
+      combined.includes('litebeam') ||
+      combined.includes('powerbeam')
+    ) {
       vendor = 'ubnt';
-    } else if (combined.includes('cambium') || combined.includes('epmp')) {
+    } else if (combined.includes('cambium') || combined.includes('epmp') || combined.includes('cnmaestro')) {
       vendor = 'cambium';
-    } else if (combined.includes('tp-link') || combined.includes('tplink') || combined.includes('pharos')) {
+    } else if (
+      combined.includes('tp-link') ||
+      combined.includes('tplink') ||
+      combined.includes('pharos') ||
+      combined.includes('tl-wr') ||
+      combined.includes('tl-wa') ||
+      combined.includes('archer') ||
+      combined.includes('router webserver') ||
+      combined.includes('cpe210') ||
+      combined.includes('cpe510')
+    ) {
       vendor = 'tplink';
-    } else if (combined.includes('netis')) {
+    } else if (combined.includes('netis') || combined.includes('wf24') || combined.includes('netcore')) {
       vendor = 'netis';
     }
 
@@ -418,6 +461,10 @@ export async function createApp() {
       vendor,
       title,
       serverHeader,
+      wwwAuth,
+      location,
+      webPort,
+      webHttps,
     };
   };
 
