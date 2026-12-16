@@ -1,0 +1,6 @@
+{
+  "name": "NetWatch",
+  "description": "Arabic RTL WISP network monitoring platform with real-time Firestore telemetry, MikroTik/SNMP local agent, client management, interactive topology map, and PWA offline support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

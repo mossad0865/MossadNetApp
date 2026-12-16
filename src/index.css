@@ -1,0 +1,38 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    font-family: 'Cairo', system-ui, -apple-system, sans-serif;
+  }
+
+  .font-mono-num {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Optical compensation for light text on dark surfaces */
+  .dark body {
+    letter-spacing: 0.005em;
+  }
+}
+
+/* React Flow crisp theme integration */
+.dark .react-flow__controls button {
+  background-color: #0f172a;
+  border-color: #1e293b;
+  color: #cbd5e1;
+}
+
+.dark .react-flow__controls button:hover {
+  background-color: #1e293b;
+}
+
+.dark .react-flow__minimap {
+  background-color: #0f172a;
+  border: 1px solid #1e293b;
+}

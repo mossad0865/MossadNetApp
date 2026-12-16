@@ -1,0 +1,549 @@
+import {
+  runMikrotikCommand,
+  type MikrotikConnectionConfig,
+  type MikrotikProtocolMode,
+} from './mikrotikClient.ts';
+import { parseRosBool, parseRosNumber } from './mikrotikProtocol.ts';
+import { generateVoucherCodes, sanitizeText } from './security.ts';
+
+export type UserManVersion = 'auto' | 'v7' | 'v6';
+
+export interface UserManConnectionConfig {
+  url: string;
+  host: string;
+  resolvedIp?: string;
+  webPort: number;
+  apiPort: number;
+  basePath: string;
+  useHttps: boolean;
+  useApiTls: boolean;
+  username: string;
+  password: string;
+  preferredVersion: UserManVersion;
+  transport: 'rest' | 'api';
+  insecureTls?: boolean;
+}
+
+export interface UserManUser {
+  id: string;
+  name: string;
+  password: string;
+  group: string;
+  profile: string;
+  sharedUsers: number;
+  disabled: boolean;
+  uptimeUsed: string;
+  downloadUsed: number;
+  uploadUsed: number;
+  comment: string;
+  state: 'active' | 'disabled' | 'expired';
+}
+
+export interface UserManProfile {
+  id: string;
+  name: string;
+  nameForUsers: string;
+  validity: string;
+  price: number;
+  startsWhen: string;
+  rateLimit: string;
+  overrideSharedUsers: string;
+}
+
+export interface UserManSession {
+  id: string;
+  user: string;
+  nasIp: string;
+  callingStationId: string;
+  framedIp: string;
+  uptime: string;
+  download: number;
+  upload: number;
+  started: string;
+  ended: string;
+  active: boolean;
+}
+
+export interface UserManRouter {
+  id: string;
+  name: string;
+  address: string;
+  coaPort: number;
+  disabled: boolean;
+}
+
+export interface UserManSnapshot {
+  fetchedAt: string;
+  url: string;
+  version: 'v7' | 'v6';
+  webReachable: boolean;
+  users: UserManUser[];
+  profiles: UserManProfile[];
+  sessions: UserManSession[];
+  routers: UserManRouter[];
+}
+
+function toMikrotikConfig(cfg: UserManConnectionConfig): MikrotikConnectionConfig {
+  let protocol: MikrotikProtocolMode;
+  let port: number;
+  if (cfg.transport === 'rest') {
+    protocol = cfg.useHttps ? 'rest-https' : 'rest-http';
+    port = cfg.webPort;
+  } else {
+    protocol = cfg.useApiTls ? 'api-ssl' : 'api';
+    port = cfg.apiPort;
+  }
+  return {
+    host: cfg.host,
+    resolvedIp: cfg.resolvedIp,
+    port,
+    username: cfg.username,
+    password: cfg.password,
+    protocol,
+    insecureTls: cfg.insecureTls,
+  };
+}
+
+async function probeWebUrl(cfg: UserManConnectionConfig): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
+  try {
+    const res = await fetch(cfg.url, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+    return res.status >= 200 && res.status < 500;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function detectAndTestUserManager(
+  cfg: UserManConnectionConfig
+): Promise<{ version: 'v7' | 'v6'; webReachable: boolean }> {
+  const mkCfg = toMikrotikConfig(cfg);
+  const webReachable = await probeWebUrl(cfg);
+
+  if (cfg.preferredVersion === 'v7' || cfg.preferredVersion === 'auto') {
+    try {
+      await runMikrotikCommand(
+        mkCfg,
+        cfg.transport === 'rest' ? '/user-manager/user' : '/user-manager/user/print'
+      );
+      return { version: 'v7', webReachable };
+    } catch (err) {
+      if (cfg.preferredVersion === 'v7') throw err;
+    }
+  }
+
+  // Try RouterOS v6 User Manager via API
+  const v6Cfg: MikrotikConnectionConfig = {
+    ...mkCfg,
+    protocol: cfg.useApiTls ? 'api-ssl' : 'api',
+    port: cfg.apiPort,
+  };
+  await runMikrotikCommand(v6Cfg, '/tool/user-manager/user/print');
+  return { version: 'v6', webReachable };
+}
+
+export async function fetchUserManagerSnapshot(
+  cfg: UserManConnectionConfig,
+  detectedVersion: 'v7' | 'v6'
+): Promise<UserManSnapshot> {
+  const mkCfg =
+    detectedVersion === 'v6'
+      ? {
+          ...toMikrotikConfig(cfg),
+          protocol: (cfg.useApiTls ? 'api-ssl' : 'api') as MikrotikProtocolMode,
+          port: cfg.apiPort,
+        }
+      : toMikrotikConfig(cfg);
+  const isRest = mkCfg.protocol === 'rest-http' || mkCfg.protocol === 'rest-https';
+
+  const safeList = async (v7Api: string, v7Rest: string, v6Api: string) => {
+    try {
+      if (detectedVersion === 'v7') {
+        return await runMikrotikCommand(mkCfg, isRest ? v7Rest : v7Api);
+      }
+      return await runMikrotikCommand(mkCfg, v6Api);
+    } catch {
+      return [];
+    }
+  };
+
+  const [webReachable, userRows, profileRows, userProfileRows, sessionRows, routerRows, limitRows] =
+    await Promise.all([
+      probeWebUrl(cfg),
+      safeList('/user-manager/user/print', '/user-manager/user', '/tool/user-manager/user/print'),
+      safeList(
+        '/user-manager/profile/print',
+        '/user-manager/profile',
+        '/tool/user-manager/profile/print'
+      ),
+      detectedVersion === 'v7'
+        ? safeList('/user-manager/user-profile/print', '/user-manager/user-profile', '')
+        : Promise.resolve([]),
+      safeList(
+        '/user-manager/session/print',
+        '/user-manager/session',
+        '/tool/user-manager/session/print'
+      ),
+      safeList(
+        '/user-manager/router/print',
+        '/user-manager/router',
+        '/tool/user-manager/router/print'
+      ),
+      safeList(
+        '/user-manager/limitation/print',
+        '/user-manager/limitation',
+        '/tool/user-manager/profile/limitation/print'
+      ),
+    ]);
+
+  const limitByName = new Map<string, string>();
+  for (const l of limitRows) {
+    const lname = String(l.name ?? '');
+    const rx = String(l['rate-limit-rx'] ?? '');
+    const tx = String(l['rate-limit-tx'] ?? '');
+    if (lname && (rx || tx)) {
+      limitByName.set(lname, `${rx || '0'}/${tx || '0'}`);
+    }
+  }
+
+  // Map v7 user -> active profile name from /user-manager/user-profile
+  const v7ProfileByUser = new Map<string, string>();
+  for (const up of userProfileRows) {
+    const uname = String(up.user ?? '');
+    const pname = String(up.profile ?? '');
+    if (uname && pname) {
+      if (!v7ProfileByUser.has(uname) || String(up.state ?? '') === 'running-active') {
+        v7ProfileByUser.set(uname, pname);
+      }
+    }
+  }
+
+  const users: UserManUser[] = userRows.map((u, idx) => {
+    const name = String(u.name ?? u.username ?? '');
+    const disabled = parseRosBool(u.disabled);
+    const assignedProfile =
+      v7ProfileByUser.get(name) ||
+      String(u['actual-profile'] ?? u.profile ?? u.group ?? 'default');
+    return {
+      id: String(u['.id'] ?? `umu-${idx}`),
+      name,
+      password: String(u.password ?? ''),
+      group: String(u.group ?? u.customer ?? 'default'),
+      profile: assignedProfile,
+      sharedUsers: parseRosNumber(u['shared-users'], 1),
+      disabled,
+      uptimeUsed: String(u['uptime-used'] ?? '0s'),
+      downloadUsed: parseRosNumber(u['download-used'], 0),
+      uploadUsed: parseRosNumber(u['upload-used'], 0),
+      comment: String(u.comment ?? ''),
+      state: disabled ? 'disabled' : 'active',
+    };
+  });
+
+  const profiles: UserManProfile[] = profileRows.map((p, idx) => {
+    const pname = String(p.name ?? '');
+    const rawLimit = String(p['rate-limit'] ?? p.limitation ?? '');
+    return {
+      id: String(p['.id'] ?? `ump-${idx}`),
+      name: pname,
+      nameForUsers: String(p['name-for-users'] ?? pname),
+      validity: String(p.validity ?? 'unlimited'),
+      price: parseRosNumber(p.price, 0),
+      startsWhen: String(p['starts-when'] ?? 'assigned'),
+      rateLimit: rawLimit || limitByName.get(pname) || '',
+      overrideSharedUsers: String(p['override-shared-users'] ?? 'off'),
+    };
+  });
+
+  const sessions: UserManSession[] = sessionRows.slice(-150).reverse().map((s, idx) => ({
+    id: String(s['.id'] ?? `ums-${idx}`),
+    user: String(s.user ?? ''),
+    nasIp: String(s['nas-ip-address'] ?? s['nas-port-id'] ?? ''),
+    callingStationId: String(s['calling-station-id'] ?? '').toUpperCase(),
+    framedIp: String(s['user-ip'] ?? s['framed-ip-address'] ?? ''),
+    uptime: String(s.uptime ?? '0s'),
+    download: parseRosNumber(s.download, 0),
+    upload: parseRosNumber(s.upload, 0),
+    started: String(s.started ?? s['from-time'] ?? ''),
+    ended: String(s.ended ?? s['till-time'] ?? ''),
+    active: parseRosBool(s.active) || !s.ended,
+  }));
+
+  const routers: UserManRouter[] = routerRows.map((r, idx) => ({
+    id: String(r['.id'] ?? `umr-${idx}`),
+    name: String(r.name ?? ''),
+    address: String(r.address ?? r['ip-address'] ?? ''),
+    coaPort: parseRosNumber(r['coa-port'], 3799),
+    disabled: parseRosBool(r.disabled),
+  }));
+
+  return {
+    fetchedAt: new Date().toISOString(),
+    url: cfg.url,
+    version: detectedVersion,
+    webReachable,
+    users,
+    profiles,
+    sessions,
+    routers,
+  };
+}
+
+export async function executeUserManagerAction(
+  cfg: UserManConnectionConfig,
+  version: 'v7' | 'v6',
+  action: string,
+  params: Record<string, unknown>
+): Promise<{ message: string; generated?: Array<{ username: string; password: string }> }> {
+  const mkCfg =
+    version === 'v6'
+      ? {
+          ...toMikrotikConfig(cfg),
+          protocol: (cfg.useApiTls ? 'api-ssl' : 'api') as MikrotikProtocolMode,
+          port: cfg.apiPort,
+        }
+      : toMikrotikConfig(cfg);
+  const isRest = mkCfg.protocol === 'rest-http' || mkCfg.protocol === 'rest-https';
+  const id = sanitizeText(params.id, 64);
+
+  switch (action) {
+    case 'add_user': {
+      const name = sanitizeText(params.name, 64);
+      const password = sanitizeText(params.password, 64);
+      const group = sanitizeText(params.group || 'default', 64);
+      const profile = sanitizeText(params.profile || '', 64);
+      const sharedUsers = String(Math.max(1, Math.min(50, Number(params.sharedUsers || 1))));
+      const comment = sanitizeText(params.comment || '', 120);
+      if (!name || !password) throw new Error('اسم المشترك وكلمة المرور مطلوبان.');
+
+      if (version === 'v7') {
+        const payload: Record<string, string> = {
+          name,
+          password,
+          group,
+          'shared-users': sharedUsers,
+        };
+        if (comment) payload.comment = comment;
+        if (isRest) {
+          await runMikrotikCommand(mkCfg, '/user-manager/user', payload, 'PUT');
+          if (profile) {
+            await runMikrotikCommand(mkCfg, '/user-manager/user-profile', { user: name, profile }, 'PUT');
+          }
+        } else {
+          await runMikrotikCommand(mkCfg, '/user-manager/user/add', payload);
+          if (profile) {
+            await runMikrotikCommand(mkCfg, '/user-manager/user-profile/add', { user: name, profile });
+          }
+        }
+      } else {
+        const customer = !group || group === 'default' ? cfg.username || 'admin' : group;
+        const payload: Record<string, string> = {
+          customer,
+          username: name,
+          password,
+          'shared-users': sharedUsers,
+        };
+        if (comment) payload.comment = comment;
+        await runMikrotikCommand(mkCfg, '/tool/user-manager/user/add', payload);
+        if (profile) {
+          await runMikrotikCommand(mkCfg, '/tool/user-manager/user/create-and-activate-profile', {
+            customer,
+            numbers: name,
+            profile,
+          });
+        }
+      }
+      return { message: `تم إضافة المشترك (${name}) في اليوزر مانجر بنجاح.` };
+    }
+
+    case 'update_user': {
+      if (!id) throw new Error('معرّف المشترك مطلوب.');
+      const payload: Record<string, string> = {};
+      if (params.password) payload.password = sanitizeText(params.password, 64);
+      if (params.group) {
+        if (version === 'v7') payload.group = sanitizeText(params.group, 64);
+        else payload.customer = sanitizeText(params.group, 64);
+      }
+      if (params.sharedUsers !== undefined) {
+        payload['shared-users'] = String(Math.max(1, Math.min(50, Number(params.sharedUsers))));
+      }
+      if (params.comment !== undefined) payload.comment = sanitizeText(params.comment, 120);
+      if (params.disabled !== undefined) {
+        payload.disabled = isRest
+          ? Boolean(params.disabled)
+            ? 'true'
+            : 'false'
+          : Boolean(params.disabled)
+            ? 'yes'
+            : 'no';
+      }
+
+      if (version === 'v7') {
+        if (isRest) {
+          await runMikrotikCommand(mkCfg, `/user-manager/user/${encodeURIComponent(id)}`, payload, 'PATCH');
+          if (params.profile && params.name) {
+            await runMikrotikCommand(
+              mkCfg,
+              '/user-manager/user-profile',
+              { user: sanitizeText(params.name, 64), profile: sanitizeText(params.profile, 64) },
+              'PUT'
+            );
+          }
+        } else {
+          await runMikrotikCommand(mkCfg, '/user-manager/user/set', { '.id': id, ...payload });
+          if (params.profile && params.name) {
+            await runMikrotikCommand(mkCfg, '/user-manager/user-profile/add', {
+              user: sanitizeText(params.name, 64),
+              profile: sanitizeText(params.profile, 64),
+            });
+          }
+        }
+      } else {
+        await runMikrotikCommand(mkCfg, '/tool/user-manager/user/set', { '.id': id, ...payload });
+      }
+      return { message: 'تم تعديل بيانات المشترك بنجاح.' };
+    }
+
+    case 'toggle_user': {
+      if (!id) throw new Error('معرّف المشترك مطلوب.');
+      const disabled = Boolean(params.disabled);
+      if (version === 'v7') {
+        if (isRest) {
+          await runMikrotikCommand(
+            mkCfg,
+            `/user-manager/user/${encodeURIComponent(id)}`,
+            { disabled: disabled ? 'true' : 'false' },
+            'PATCH'
+          );
+        } else {
+          await runMikrotikCommand(mkCfg, '/user-manager/user/set', {
+            '.id': id,
+            disabled: disabled ? 'yes' : 'no',
+          });
+        }
+      } else {
+        await runMikrotikCommand(mkCfg, '/tool/user-manager/user/set', {
+          '.id': id,
+          disabled: disabled ? 'yes' : 'no',
+        });
+      }
+      return { message: disabled ? 'تم تعطيل المشترك.' : 'تم تفعيل المشترك.' };
+    }
+
+    case 'reset_counters': {
+      if (!id) throw new Error('معرّف المشترك مطلوب.');
+      if (version === 'v7') {
+        if (isRest) {
+          await runMikrotikCommand(mkCfg, '/user-manager/user/reset-counters', { '.id': id }, 'POST');
+        } else {
+          await runMikrotikCommand(mkCfg, '/user-manager/user/reset-counters', { '.id': id });
+        }
+      } else {
+        await runMikrotikCommand(mkCfg, '/tool/user-manager/user/clear-profiles', { numbers: id });
+      }
+      return { message: 'تم تصفير استهلاك المشترك بنجاح.' };
+    }
+
+    case 'delete_user': {
+      if (!id) throw new Error('معرّف المشترك مطلوب.');
+      if (version === 'v7') {
+        if (isRest) {
+          await runMikrotikCommand(mkCfg, `/user-manager/user/${encodeURIComponent(id)}`, undefined, 'DELETE');
+        } else {
+          await runMikrotikCommand(mkCfg, '/user-manager/user/remove', { '.id': id });
+        }
+      } else {
+        await runMikrotikCommand(mkCfg, '/tool/user-manager/user/remove', { '.id': id });
+      }
+      return { message: 'تم حذف المشترك من اليوزر مانجر.' };
+    }
+
+    case 'generate_vouchers': {
+      const count = Math.max(1, Math.min(50, Number(params.count || 5)));
+      const prefix = sanitizeText(params.prefix || 'NW-', 12);
+      const length = Math.max(4, Math.min(12, Number(params.length || 6)));
+      const profile = sanitizeText(params.profile || '', 64);
+      const group = sanitizeText(params.group || 'default', 64);
+      const comment = sanitizeText(params.comment || 'دفعة كروت NetWatch', 100);
+      const generated = generateVoucherCodes(count, prefix, length);
+
+      for (const card of generated) {
+        await executeUserManagerAction(cfg, version, 'add_user', {
+          name: card.username,
+          password: card.password,
+          group,
+          profile,
+          sharedUsers: 1,
+          comment,
+        });
+      }
+      return {
+        message: `تم توليد ${generated.length} كارت جديد بنجاح.`,
+        generated,
+      };
+    }
+
+    case 'add_profile': {
+      const name = sanitizeText(params.name, 64);
+      const nameForUsers = sanitizeText(params.nameForUsers || name, 64);
+      const validity = sanitizeText(params.validity || '30d', 32);
+      const price = String(Math.max(0, Number(params.price || 0)));
+      if (!name) throw new Error('اسم الباقة مطلوب.');
+      if (version === 'v7') {
+        const payload = { name, 'name-for-users': nameForUsers, validity, price };
+        if (isRest) {
+          await runMikrotikCommand(mkCfg, '/user-manager/profile', payload, 'PUT');
+        } else {
+          await runMikrotikCommand(mkCfg, '/user-manager/profile/add', payload);
+        }
+      } else {
+        await runMikrotikCommand(mkCfg, '/tool/user-manager/profile/add', {
+          name,
+          'name-for-users': nameForUsers,
+          validity,
+          price,
+          owner: 'admin',
+        });
+      }
+      return { message: `تم إنشاء الباقة (${name}) بنجاح.` };
+    }
+
+    case 'delete_profile': {
+      if (!id) throw new Error('معرّف الباقة مطلوب.');
+      if (version === 'v7') {
+        if (isRest) {
+          await runMikrotikCommand(mkCfg, `/user-manager/profile/${encodeURIComponent(id)}`, undefined, 'DELETE');
+        } else {
+          await runMikrotikCommand(mkCfg, '/user-manager/profile/remove', { '.id': id });
+        }
+      } else {
+        await runMikrotikCommand(mkCfg, '/tool/user-manager/profile/remove', { '.id': id });
+      }
+      return { message: 'تم حذف الباقة.' };
+    }
+
+    case 'close_session': {
+      if (!id) throw new Error('معرّف الجلسة مطلوب.');
+      if (version === 'v7') {
+        if (isRest) {
+          await runMikrotikCommand(mkCfg, `/user-manager/session/${encodeURIComponent(id)}`, undefined, 'DELETE');
+        } else {
+          await runMikrotikCommand(mkCfg, '/user-manager/session/remove', { '.id': id });
+        }
+      } else {
+        await runMikrotikCommand(mkCfg, '/tool/user-manager/session/close-session', { numbers: id });
+      }
+      return { message: 'تم إنهاء الجلسة بنجاح.' };
+    }
+
+    default:
+      throw new Error(`إجراء غير مدعوم في اليوزر مانجر: ${action}`);
+  }
+}

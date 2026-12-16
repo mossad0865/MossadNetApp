@@ -1,0 +1,43 @@
+# Dependencies & build
+node_modules/
+dist/
+dev-dist/
+build/
+.vite/
+.playwright-cli/
+.aistudio/
+*.local
+
+# Android / Capacitor generated build output & keystores
+android/
+release-output/
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Environment & secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+*service-account*.json
+*firebase-adminsdk*.json
+serviceAccountKey.json
+
+# Local Agent config, encrypted vaults, backups, databases, and logs
+agent/config.json
+agent/config.enc
+agent/.key
+agent/backups/
+agent/logs/
+agent/dist/
+agent/build/
+agent/__pycache__/
+agent/**/__pycache__/
+*.pyc
+*.pyo
+*.spec.bak
+*.db
+*.sqlite
+*.sqlite3
+*.log

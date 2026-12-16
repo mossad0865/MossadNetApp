@@ -1,0 +1,243 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'mohs76766@gmail.com';
+    }
+
+    function hasUserDoc() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (isVerified() && hasUserDoc() && userRole() == 'admin');
+    }
+
+    function isAuthorizedReader() {
+      return isBootstrappedAdmin() || (isSignedIn() && hasUserDoc() && userRole() in ['admin', 'viewer']);
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidUser(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'role'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'createdAt'])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.role is string && data.role in ['admin', 'viewer']
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 100))
+        && (!('createdAt' in data) || data.createdAt is timestamp);
+    }
+
+    function isValidDevice(data) {
+      return data.keys().hasAll(['name', 'ip', 'type', 'role', 'site', 'pollMode', 'enabled'])
+        && data.keys().hasOnly(['name', 'ip', 'type', 'role', 'site', 'parentId', 'pollMode', 'enabled', 'maintenanceMode', 'notes', 'updatedAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.ip is string && data.ip.size() >= 7 && data.ip.size() <= 45 && data.ip.matches('^[0-9a-fA-F.:]+$')
+        && data.type is string && data.type in ['mikrotik', 'ubnt', 'cambium', 'tplink', 'openwrt', 'netis', 'other']
+        && data.role is string && data.role in ['core', 'tower', 'ap', 'cpe', 'switch', 'other']
+        && data.site is string && data.site.size() >= 1 && data.site.size() <= 80
+        && (!('parentId' in data) || data.parentId == null || (data.parentId is string && data.parentId.size() <= 128))
+        && data.pollMode is string && data.pollMode in ['api', 'snmp', 'ping']
+        && data.enabled is bool
+        && (!('maintenanceMode' in data) || data.maintenanceMode is bool)
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 300))
+        && (!('updatedAt' in data) || data.updatedAt == request.time);
+    }
+
+    function isValidCommand(data) {
+      return data.keys().hasAll(['type', 'deviceId', 'params', 'status', 'requestedBy', 'createdAt'])
+        && data.keys().hasOnly(['type', 'deviceId', 'params', 'status', 'result', 'requestedBy', 'createdAt'])
+        && data.type is string && data.type in ['disconnect_client', 'disable_client', 'enable_client', 'change_profile', 'backup_now', 'reboot_device']
+        && data.deviceId is string && isValidId(data.deviceId)
+        && data.params is map && data.params.size() <= 12
+        && data.status is string && data.status == 'pending'
+        && (!('result' in data) || (data.result is string && data.result.size() <= 500))
+        && data.requestedBy is string && data.requestedBy == request.auth.uid
+        && data.createdAt == request.time;
+    }
+
+    function isValidSettings(data) {
+      return data.keys().hasAll(['cpuThresholdPct', 'signalThresholdDbm', 'latencyThresholdMs', 'packetLossThresholdPct', 'pingIntervalSec', 'telegramEnabled'])
+        && data.keys().hasOnly(['cpuThresholdPct', 'signalThresholdDbm', 'latencyThresholdMs', 'packetLossThresholdPct', 'trafficSaturationPct', 'bulkDropCount', 'pingIntervalSec', 'snmpIntervalSec', 'apiIntervalSec', 'telegramEnabled', 'dailySummaryHour', 'fcmEnabled', 'updatedAt'])
+        && data.cpuThresholdPct is number && data.cpuThresholdPct >= 10 && data.cpuThresholdPct <= 100
+        && data.signalThresholdDbm is number && data.signalThresholdDbm >= -100 && data.signalThresholdDbm <= -30
+        && data.latencyThresholdMs is number && data.latencyThresholdMs >= 5 && data.latencyThresholdMs <= 5000
+        && data.packetLossThresholdPct is number && data.packetLossThresholdPct >= 1 && data.packetLossThresholdPct <= 100
+        && (!('trafficSaturationPct' in data) || (data.trafficSaturationPct is number && data.trafficSaturationPct >= 10 && data.trafficSaturationPct <= 100))
+        && (!('bulkDropCount' in data) || (data.bulkDropCount is number && data.bulkDropCount >= 2 && data.bulkDropCount <= 500))
+        && data.pingIntervalSec is number && data.pingIntervalSec >= 10 && data.pingIntervalSec <= 300
+        && (!('snmpIntervalSec' in data) || (data.snmpIntervalSec is number && data.snmpIntervalSec >= 15 && data.snmpIntervalSec <= 600))
+        && (!('apiIntervalSec' in data) || (data.apiIntervalSec is number && data.apiIntervalSec >= 15 && data.apiIntervalSec <= 600))
+        && data.telegramEnabled is bool
+        && (!('dailySummaryHour' in data) || (data.dailySummaryHour is number && data.dailySummaryHour >= 0 && data.dailySummaryHour <= 23))
+        && (!('fcmEnabled' in data) || data.fcmEnabled is bool)
+        && (!('updatedAt' in data) || data.updatedAt == request.time);
+    }
+
+    function isValidAudit(data) {
+      return data.keys().hasAll(['ts', 'user', 'userId', 'action', 'detail'])
+        && data.keys().hasOnly(['ts', 'user', 'userId', 'action', 'detail'])
+        && data.ts == request.time
+        && data.user is string && data.user.size() >= 1 && data.user.size() <= 160
+        && data.userId is string && data.userId == request.auth.uid
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 80
+        && data.detail is string && data.detail.size() >= 1 && data.detail.size() <= 400;
+    }
+
+    function isValidTopology(data) {
+      return data.keys().hasAll(['positions', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['positions', 'updatedBy', 'updatedAt'])
+        && data.positions is map && data.positions.size() <= 500
+        && data.updatedBy is string && data.updatedBy == request.auth.uid
+        && data.updatedAt == request.time;
+    }
+
+    // --- Collection Rules ---
+
+    // Users (PII isolated: owner or admin only; no role self-escalation)
+    match /users/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && isValidId(uid) && isValidUser(incoming(), uid)
+        && (!('createdAt' in incoming()) || incoming().createdAt == request.time) && (
+          isAdmin() ||
+          (request.auth.uid == uid && incoming().role == 'viewer')
+        );
+      allow update: if isSignedIn() && isValidId(uid) && isValidUser(incoming(), uid) && (
+        isAdmin() ||
+        (
+          request.auth.uid == uid
+          && incoming().role == existing().role
+          && incoming().uid == existing().uid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName'])
+        )
+      );
+      allow delete: if isAdmin() && isValidId(uid);
+    }
+
+    // Devices (Non-secret inventory: admin write, admin/viewer read)
+    match /devices/{deviceId} {
+      allow get: if isValidId(deviceId) && isAuthorizedReader();
+      allow list: if isAuthorizedReader();
+      allow create: if isSignedIn() && isValidId(deviceId) && isValidDevice(incoming()) && isAdmin();
+      allow update: if isSignedIn() && isValidId(deviceId) && isValidDevice(incoming()) && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'ip', 'type', 'role', 'site', 'parentId', 'pollMode', 'enabled', 'maintenanceMode', 'notes', 'updatedAt']);
+      allow delete: if isValidId(deviceId) && isAdmin();
+    }
+
+    // DeviceState (Agent-only writes; admin/viewer read)
+    match /deviceState/{deviceId} {
+      allow get: if isValidId(deviceId) && isAuthorizedReader();
+      allow list: if isAuthorizedReader();
+      allow write: if false;
+    }
+
+    // Metrics subcollection (Agent-only writes; admin/viewer read)
+    match /metrics/{deviceId} {
+      allow read, write: if false;
+      match /points/{ts} {
+        allow get: if isValidId(deviceId) && isValidId(ts) && isAuthorizedReader()
+          && exists(/databases/$(database)/documents/devices/$(deviceId));
+        allow list: if isValidId(deviceId) && isAuthorizedReader()
+          && exists(/databases/$(database)/documents/devices/$(deviceId));
+        allow write: if false;
+      }
+    }
+
+    // Clients (Agent-only writes; admin/viewer read)
+    match /clients/{clientId} {
+      allow get: if isValidId(clientId) && isAuthorizedReader();
+      allow list: if isAuthorizedReader();
+      allow write: if false;
+    }
+
+    // Alerts (Agent-only writes; admin/viewer read)
+    match /alerts/{alertId} {
+      allow get: if isValidId(alertId) && isAuthorizedReader();
+      allow list: if isAuthorizedReader();
+      allow write: if false;
+    }
+
+    // Commands (Admin creates pending commands referencing real devices; Agent updates execution status)
+    match /commands/{commandId} {
+      allow get: if isValidId(commandId) && isAuthorizedReader();
+      allow list: if isAuthorizedReader();
+      allow create: if isSignedIn() && isValidId(commandId) && isValidCommand(incoming()) && isAdmin()
+        && exists(/databases/$(database)/documents/devices/$(incoming().deviceId));
+      allow update, delete: if false;
+    }
+
+    // Backups metadata (Agent-only writes; admin/viewer read)
+    match /backups/{backupId} {
+      allow get: if isValidId(backupId) && isAuthorizedReader();
+      allow list: if isAuthorizedReader();
+      allow write: if false;
+    }
+
+    // Global Settings (only docId == 'main'; admin writes, admin/viewer reads)
+    match /settings/{docId} {
+      allow get: if docId == 'main' && isAuthorizedReader();
+      allow list: if false;
+      allow create: if isSignedIn() && docId == 'main' && isValidSettings(incoming()) && isAdmin();
+      allow update: if isSignedIn() && docId == 'main' && isValidSettings(incoming()) && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['cpuThresholdPct', 'signalThresholdDbm', 'latencyThresholdMs', 'packetLossThresholdPct', 'trafficSaturationPct', 'bulkDropCount', 'pingIntervalSec', 'snmpIntervalSec', 'apiIntervalSec', 'telegramEnabled', 'dailySummaryHour', 'fcmEnabled', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Audit Log (Append-only for admins; readable by admin/viewer)
+    match /audit/{auditId} {
+      allow get: if isValidId(auditId) && isAuthorizedReader();
+      allow list: if isAuthorizedReader();
+      allow create: if isSignedIn() && isValidId(auditId) && isValidAudit(incoming()) && isAdmin();
+      allow update, delete: if false;
+    }
+
+    // Topology saved layout (only docId == 'main')
+    match /topology/{docId} {
+      allow get: if docId == 'main' && isAuthorizedReader();
+      allow list: if false;
+      allow create: if isSignedIn() && docId == 'main' && isValidTopology(incoming()) && isAdmin();
+      allow update: if isSignedIn() && docId == 'main' && isValidTopology(incoming()) && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['positions', 'updatedBy', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Agent Heartbeat (Agent-only writes; admin/viewer read)
+    match /agentStatus/{agentId} {
+      allow get: if isValidId(agentId) && isAuthorizedReader();
+      allow list: if isAuthorizedReader();
+      allow write: if false;
+    }
+  }
+}

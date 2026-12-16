@@ -1,0 +1,33 @@
+{
+  "agent_id": "win-noc-agent-01",
+  "dashboard_url": "https://your-netwatch-dashboard.web.app",
+  "firebase_service_account_path": "C:\\NetWatch\\secrets\\firebase-service-account.json",
+  "firestore_database_id": "(default)",
+  "telegram_bot_token": "REPLACE_WITH_TELEGRAM_BOT_TOKEN",
+  "telegram_chat_id": "REPLACE_WITH_TELEGRAM_CHAT_ID",
+  "backup_dir": "C:\\NetWatch\\backups",
+  "backup_retention_per_device": 30,
+  "log_dir": "C:\\NetWatch\\logs",
+  "credentials": {
+    "default_mikrotik": {
+      "username": "netwatch_ro",
+      "password": "CHANGE_ME_LOCAL_ONLY",
+      "api_port": 8728,
+      "use_tls": false,
+      "ssh_port": 22
+    },
+    "default_snmp": {
+      "community": "netwatch_public",
+      "port": 161
+    },
+    "per_device": {
+      "10.10.0.1": {
+        "username": "netwatch_admin",
+        "password": "CHANGE_ME_LOCAL_ONLY",
+        "api_port": 8729,
+        "use_tls": true,
+        "ssh_port": 22
+      }
+    }
+  }
+}

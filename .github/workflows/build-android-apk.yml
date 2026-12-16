@@ -1,0 +1,99 @@
+name: Build Mousaad Network APK & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'Release version tag (leave empty for auto v1.0.<run>)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Run MikroTik, User Manager, and Metrics tests
+        run: npm test
+
+      - name: Build web bundle (Vite)
+        env:
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || 'https://ais-pre-ttwff3gpl6fmdaxupeuvh2-132102761216.europe-west1.run.app' }}
+        run: npm run build
+
+      - name: Generate and configure Capacitor Android project
+        env:
+          APP_VERSION: ${{ inputs.release_version || '' }}
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          node scripts/configure-android.mjs
+          npx cap sync android
+
+      - name: Build installable Android APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Prepare APK artifact
+        run: |
+          mkdir -p release-output
+          cp android/app/build/outputs/apk/debug/app-debug.apk release-output/Mousaad-Network-App.apk
+          ls -lh release-output/Mousaad-Network-App.apk
+
+      - name: Upload APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mousaad-Network-App-APK
+          path: release-output/Mousaad-Network-App.apk
+          retention-days: 30
+
+      - name: Publish GitHub Release with APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_version || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || format('v1.0.{0}', github.run_number) }}
+          name: Mousaad Network App ${{ inputs.release_version || format('v1.0.{0}', github.run_number) }}
+          body: |
+            ## Mousaad Network App (Android APK)
+
+            حمّل ملف **`Mousaad-Network-App.apk`** من الأسفل وثبّته مباشرة على هاتف الأندرويد.
+
+            ### المميزات المضمّنة في هذا الإصدار:
+            - اتصال مباشر بجهاز **الميكروتيك** (RouterOS v6/v7 API و REST) لقراءة الواجهات والسرعات، PPPoE، الهوتسبوت، الوايرلس، DHCP Leases، Queues، LEDs، والسجل الحي.
+            - إدارة **اليوزر مانجر (User Manager)** بالكامل (قراءة، إضافة، تعديل، تفعيل/تعطيل، تصفير، وتوليد كروت جماعي).
+            - لوحة مراقبة WISP كاملة باللغة العربية (RTL) مع وضع ليلي/نهاري وخريطة الشبكة.
+          files: release-output/Mousaad-Network-App.apk
+          make_latest: true

@@ -1,0 +1,223 @@
+export type DeviceType = 'mikrotik' | 'ubnt' | 'cambium' | 'tplink' | 'openwrt' | 'netis' | 'other';
+export type DeviceRole = 'core' | 'tower' | 'ap' | 'cpe' | 'switch' | 'other';
+export type PollMode = 'api' | 'snmp' | 'ping';
+export type DeviceStatus = 'up' | 'down' | 'unknown';
+export type ClientKind = 'pppoe' | 'hotspot' | 'wireless';
+export type AlertLevel = 'info' | 'warning' | 'critical';
+export type CommandType =
+  | 'disconnect_client'
+  | 'disable_client'
+  | 'enable_client'
+  | 'change_profile'
+  | 'backup_now'
+  | 'reboot_device';
+export type CommandStatus = 'pending' | 'running' | 'done' | 'failed';
+export type UserRole = 'admin' | 'viewer';
+export type MetricRange = '1h' | '24h' | '7d';
+
+export interface UserProfile {
+  uid: string;
+  email: string;
+  displayName?: string;
+  role: UserRole;
+  createdAt?: string;
+}
+
+export interface Device {
+  id: string;
+  name: string;
+  ip: string;
+  type: DeviceType;
+  role: DeviceRole;
+  site: string;
+  parentId?: string | null;
+  pollMode: PollMode;
+  enabled: boolean;
+  maintenanceMode?: boolean;
+  notes?: string;
+  updatedAt?: string;
+}
+
+export interface DeviceState {
+  deviceId: string;
+  status: DeviceStatus;
+  latencyMs: number;
+  packetLoss: number;
+  cpu?: number | null;
+  memPct?: number | null;
+  temp?: number | null;
+  uptimeSec?: number | null;
+  rxBps: number;
+  txBps: number;
+  signalDbm?: number | null;
+  noiseDbm?: number | null;
+  ccq?: number | null;
+  clientsOnline: number;
+  lastSeen: string;
+  since: string;
+}
+
+export interface MetricPoint {
+  ts: number; // unix seconds
+  latencyMs: number;
+  packetLoss?: number;
+  cpu?: number;
+  memPct?: number;
+  rxBps: number;
+  txBps: number;
+  downsampled?: boolean;
+}
+
+export interface NetworkClient {
+  id: string;
+  deviceId: string;
+  name: string;
+  kind: ClientKind;
+  ip: string;
+  mac: string;
+  profile: string;
+  uptime: string;
+  signalDbm?: number | null;
+  ccq?: number | null;
+  online: boolean;
+  disabled: boolean;
+  rxBytes: number;
+  txBytes: number;
+  updatedAt: string;
+}
+
+export interface NetworkAlert {
+  id: string;
+  ts: string;
+  deviceId: string;
+  deviceName?: string;
+  site?: string;
+  level: AlertLevel;
+  kind: string;
+  message: string;
+  resolvedAt?: string | null;
+}
+
+export interface AgentCommand {
+  id: string;
+  type: CommandType;
+  deviceId: string;
+  params: Record<string, string | number | boolean>;
+  status: CommandStatus;
+  result?: string;
+  requestedBy: string;
+  createdAt: string;
+}
+
+export interface BackupRecord {
+  id: string;
+  deviceId: string;
+  deviceName?: string;
+  ts: string;
+  filename: string;
+  kind: 'export' | 'binary';
+  sizeBytes: number;
+}
+
+export interface NetworkSettings {
+  cpuThresholdPct: number;
+  signalThresholdDbm: number;
+  latencyThresholdMs: number;
+  packetLossThresholdPct: number;
+  trafficSaturationPct: number;
+  bulkDropCount: number;
+  pingIntervalSec: number;
+  snmpIntervalSec: number;
+  apiIntervalSec: number;
+  telegramEnabled: boolean;
+  dailySummaryHour: number;
+  fcmEnabled: boolean;
+  updatedAt?: string;
+}
+
+export interface AuditEntry {
+  id: string;
+  ts: string;
+  user: string;
+  userId: string;
+  action: string;
+  detail: string;
+}
+
+export interface AgentHeartbeat {
+  agentId: string;
+  hostname: string;
+  version: string;
+  mode: 'live' | 'demo';
+  paused: boolean;
+  devicesMonitored: number;
+  lastHeartbeat: string;
+}
+
+export interface TopologyLayout {
+  positions: Record<string, { x: number; y: number }>;
+  updatedBy?: string;
+  updatedAt?: string;
+}
+
+export type ActiveTab =
+  | 'overview'
+  | 'mikrotik'
+  | 'userman'
+  | 'alerts'
+  | 'clients'
+  | 'topology'
+  | 'backups'
+  | 'settings';
+
+export const DEVICE_TYPE_LABELS: Record<DeviceType, string> = {
+  mikrotik: 'MikroTik',
+  ubnt: 'Ubiquiti',
+  cambium: 'Cambium',
+  tplink: 'TP-Link',
+  openwrt: 'OpenWrt',
+  netis: 'Netis',
+  other: 'أخرى',
+};
+
+export const DEVICE_ROLE_LABELS: Record<DeviceRole, string> = {
+  core: 'موجه رئيسي (Core)',
+  tower: 'برج (Tower)',
+  ap: 'نقطة بث (AP)',
+  cpe: 'مستقبل (CPE)',
+  switch: 'مبدّل (Switch)',
+  other: 'أخرى',
+};
+
+export const POLL_MODE_LABELS: Record<PollMode, string> = {
+  api: 'RouterOS API',
+  snmp: 'SNMP v2c',
+  ping: 'ICMP Ping',
+};
+
+export const STATUS_LABELS: Record<DeviceStatus, string> = {
+  up: 'متصل',
+  down: 'منقطع',
+  unknown: 'غير معروف',
+};
+
+export const ALERT_LEVEL_LABELS: Record<AlertLevel, string> = {
+  critical: 'حرج',
+  warning: 'تحذير',
+  info: 'معلومات',
+};
+
+export const CLIENT_KIND_LABELS: Record<ClientKind, string> = {
+  pppoe: 'PPPoE',
+  hotspot: 'Hotspot',
+  wireless: 'لاسلكي',
+};
+
+export const COMMAND_TYPE_LABELS: Record<CommandType, string> = {
+  disconnect_client: 'قطع اتصال عميل',
+  disable_client: 'تعطيل حساب PPPoE',
+  enable_client: 'تفعيل حساب PPPoE',
+  change_profile: 'تغيير باقة السرعة',
+  backup_now: 'نسخ احتياطي فوري',
+  reboot_device: 'إعادة تشغيل الجهاز',
+};

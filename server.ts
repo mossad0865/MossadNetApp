@@ -1,0 +1,381 @@
+import 'dotenv/config';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  executeMikrotikAction,
+  fetchFullMikrotikSnapshot,
+  testMikrotikConnection,
+  type MikrotikConnectionConfig,
+  type MikrotikProtocolMode,
+} from './server/mikrotikClient.ts';
+import {
+  allowPrivateLanFromEnv,
+  EphemeralSessionStore,
+  extractBearerToken,
+  parseUserManagerUrl,
+  sanitizeText,
+  validateAndResolveHost,
+  validatePort,
+} from './server/security.ts';
+import {
+  detectAndTestUserManager,
+  executeUserManagerAction,
+  fetchUserManagerSnapshot,
+  type UserManConnectionConfig,
+  type UserManVersion,
+} from './server/usermanClient.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const ALLOWED_MK_PROTOCOLS: ReadonlySet<string> = new Set([
+  'api',
+  'api-ssl',
+  'rest-http',
+  'rest-https',
+]);
+
+interface StoredUserManSession {
+  config: UserManConnectionConfig;
+  version: 'v7' | 'v6';
+}
+
+const mkSessions = new EphemeralSessionStore<MikrotikConnectionConfig>(30 * 60_000, 100);
+const umSessions = new EphemeralSessionStore<StoredUserManSession>(30 * 60_000, 100);
+
+const CAPACITOR_ORIGINS: ReadonlySet<string> = new Set([
+  'https://localhost',
+  'http://localhost',
+  'capacitor://localhost',
+]);
+
+function applyScopedCors(req: Request, res: Response): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  const hostHeader = (req.headers['x-forwarded-host'] || req.headers.host || '') as string;
+  const primaryHost = hostHeader.split(',')[0].trim();
+
+  let sameHost = false;
+  try {
+    sameHost = Boolean(primaryHost && new URL(origin).host === primaryHost);
+  } catch {
+    return false;
+  }
+
+  if (sameHost || CAPACITOR_ORIGINS.has(origin)) {
+    if (CAPACITOR_ORIGINS.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+    }
+    return true;
+  }
+  return false;
+}
+
+function requireApiHeader(req: Request, res: Response, next: NextFunction): void {
+  if (!applyScopedCors(req, res)) {
+    res.status(403).json({ error: 'طلب غير مصرح به من مصدر خارجي.' });
+    return;
+  }
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  if (req.method !== 'GET' && req.headers['x-requested-with'] !== 'NetWatch') {
+    res.status(403).json({ error: 'رأس الأمان X-Requested-With مطلوب.' });
+    return;
+  }
+  next();
+}
+
+export async function createApp() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '512kb' }));
+
+  app.options('/api/*', requireApiHeader);
+
+  app.get('/api/health', (req: Request, res: Response) => {
+    applyScopedCors(req, res);
+    res.json({
+      ok: true,
+      allowPrivateLan: allowPrivateLanFromEnv(),
+      ts: new Date().toISOString(),
+    });
+  });
+
+  // --- MikroTik Direct Connection API ---
+  app.post('/api/mikrotik/connect', requireApiHeader, async (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const protocolRaw = String(body.protocol ?? 'api');
+      if (!ALLOWED_MK_PROTOCOLS.has(protocolRaw)) {
+        res.status(400).json({ error: 'بروتوكول الاتصال غير صالح.' });
+        return;
+      }
+      const protocol = protocolRaw as MikrotikProtocolMode;
+      const defaultPort =
+        protocol === 'api'
+          ? 8728
+          : protocol === 'api-ssl'
+            ? 8729
+            : protocol === 'rest-https'
+              ? 443
+              : 80;
+      const port = validatePort(body.port, defaultPort);
+      if (!port) {
+        res.status(400).json({ error: 'رقم المنفذ (Port) يجب أن يكون بين 1 و 65535.' });
+        return;
+      }
+
+      const username = sanitizeText(body.username, 80);
+      const password = String(body.password ?? '').slice(0, 128);
+      if (!username) {
+        res.status(400).json({ error: 'اسم مستخدم الميكروتيك مطلوب.' });
+        return;
+      }
+
+      const hostCheck = await validateAndResolveHost(
+        String(body.host ?? ''),
+        allowPrivateLanFromEnv()
+      );
+      if (!hostCheck.ok || !hostCheck.host) {
+        res.status(400).json({
+          error: hostCheck.error || 'عنوان جهاز الميكروتيك غير صالح.',
+          isPrivateLan: Boolean(hostCheck.isPrivateLan),
+        });
+        return;
+      }
+
+      const config: MikrotikConnectionConfig = {
+        host: hostCheck.host,
+        resolvedIp: hostCheck.resolvedIp,
+        port,
+        username,
+        password,
+        protocol,
+        insecureTls: Boolean(body.insecureTls ?? true),
+      };
+
+      const info = await testMikrotikConnection(config);
+      const sessionToken = mkSessions.create(config);
+      const snapshot = await fetchFullMikrotikSnapshot(config);
+
+      res.json({
+        ok: true,
+        sessionToken,
+        info,
+        snapshot,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'تعذر الاتصال بجهاز الميكروتيك.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/mikrotik/snapshot', requireApiHeader, async (req: Request, res: Response) => {
+    try {
+      const token = extractBearerToken(req.headers.authorization);
+      const config = mkSessions.get(token);
+      if (!config) {
+        res.status(401).json({ error: 'انتهت جلسة الميكروتيك. يرجى إعادة الاتصال.' });
+        return;
+      }
+      const snapshot = await fetchFullMikrotikSnapshot(config);
+      res.json({ ok: true, snapshot });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'فشل قراءة البيانات من الميكروتيك.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/mikrotik/action', requireApiHeader, async (req: Request, res: Response) => {
+    try {
+      const token = extractBearerToken(req.headers.authorization);
+      const config = mkSessions.get(token);
+      if (!config) {
+        res.status(401).json({ error: 'انتهت جلسة الميكروتيك. يرجى إعادة الاتصال.' });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const action = sanitizeText(body.action, 48);
+      const params =
+        body.params && typeof body.params === 'object' && !Array.isArray(body.params)
+          ? (body.params as Record<string, unknown>)
+          : {};
+      const result = await executeMikrotikAction(config, action, params);
+      const snapshot = await fetchFullMikrotikSnapshot(config);
+      res.json({ ok: true, message: result.message, snapshot });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'تعذر تنفيذ الإجراء على الميكروتيك.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/mikrotik/disconnect', requireApiHeader, (req: Request, res: Response) => {
+    const token = extractBearerToken(req.headers.authorization);
+    mkSessions.delete(token);
+    res.json({ ok: true });
+  });
+
+  // --- MikroTik User Manager Direct API ---
+  app.post('/api/userman/connect', requireApiHeader, async (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const parsed = parseUserManagerUrl(String(body.url ?? ''));
+      if (!parsed.ok || !parsed.host || !parsed.port || !parsed.normalizedUrl) {
+        res.status(400).json({ error: parsed.error || 'رابط اليوزر مانجر غير صالح.' });
+        return;
+      }
+
+      const hostCheck = await validateAndResolveHost(parsed.host, allowPrivateLanFromEnv());
+      if (!hostCheck.ok || !hostCheck.host) {
+        res.status(400).json({
+          error: hostCheck.error || 'عنوان اليوزر مانجر غير مسموح به.',
+          isPrivateLan: Boolean(hostCheck.isPrivateLan),
+        });
+        return;
+      }
+
+      const username = sanitizeText(body.username, 80);
+      const password = String(body.password ?? '').slice(0, 128);
+      if (!username) {
+        res.status(400).json({ error: 'اسم مستخدم اليوزر مانجر مطلوب.' });
+        return;
+      }
+
+      const apiPort = validatePort(body.apiPort, body.useApiTls ? 8729 : 8728);
+      if (!apiPort) {
+        res.status(400).json({ error: 'رقم منفذ API غير صالح.' });
+        return;
+      }
+
+      const preferredVersionRaw = String(body.version ?? 'auto');
+      const preferredVersion: UserManVersion =
+        preferredVersionRaw === 'v7' || preferredVersionRaw === 'v6' ? preferredVersionRaw : 'auto';
+      const transport = body.transport === 'rest' ? 'rest' : 'api';
+
+      const config: UserManConnectionConfig = {
+        url: parsed.normalizedUrl,
+        host: hostCheck.host,
+        resolvedIp: hostCheck.resolvedIp,
+        webPort: parsed.port,
+        apiPort,
+        basePath: parsed.basePath || '/userman',
+        useHttps: parsed.protocol === 'https:',
+        useApiTls: Boolean(body.useApiTls),
+        username,
+        password,
+        preferredVersion,
+        transport,
+        insecureTls: Boolean(body.insecureTls ?? true),
+      };
+
+      const detected = await detectAndTestUserManager(config);
+      const sessionToken = umSessions.create({ config, version: detected.version });
+      const snapshot = await fetchUserManagerSnapshot(config, detected.version);
+
+      res.json({
+        ok: true,
+        sessionToken,
+        version: detected.version,
+        webReachable: detected.webReachable,
+        snapshot,
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'تعذر الاتصال باليوزر مانجر. تحقق من الرابط والمنفذ وبيانات الدخول.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/userman/data', requireApiHeader, async (req: Request, res: Response) => {
+    try {
+      const token = extractBearerToken(req.headers.authorization);
+      const session = umSessions.get(token);
+      if (!session) {
+        res.status(401).json({ error: 'انتهت جلسة اليوزر مانجر. يرجى إعادة الاتصال.' });
+        return;
+      }
+      const snapshot = await fetchUserManagerSnapshot(session.config, session.version);
+      res.json({ ok: true, snapshot });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'فشل قراءة بيانات اليوزر مانجر.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/userman/action', requireApiHeader, async (req: Request, res: Response) => {
+    try {
+      const token = extractBearerToken(req.headers.authorization);
+      const session = umSessions.get(token);
+      if (!session) {
+        res.status(401).json({ error: 'انتهت جلسة اليوزر مانجر. يرجى إعادة الاتصال.' });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const action = sanitizeText(body.action, 48);
+      const params =
+        body.params && typeof body.params === 'object' && !Array.isArray(body.params)
+          ? (body.params as Record<string, unknown>)
+          : {};
+      const result = await executeUserManagerAction(session.config, session.version, action, params);
+      const snapshot = await fetchUserManagerSnapshot(session.config, session.version);
+      res.json({
+        ok: true,
+        message: result.message,
+        generated: result.generated,
+        snapshot,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'تعذر تنفيذ التعديل في اليوزر مانجر.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/userman/disconnect', requireApiHeader, (req: Request, res: Response) => {
+    const token = extractBearerToken(req.headers.authorization);
+    umSessions.delete(token);
+    res.json({ ok: true });
+  });
+
+  // --- Frontend Serving (Vite middleware in dev, dist/ in production) ---
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req: Request, res: Response) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
+  }
+
+  return app;
+}
+
+const PORT = Number(process.env.PORT || 3000);
+createApp()
+  .then((app) => {
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`NetWatch server listening on http://0.0.0.0:${PORT}`);
+    });
+  })
+  .catch((err) => {
+    console.error('Failed starting NetWatch server:', err);
+    process.exit(1);
+  });
