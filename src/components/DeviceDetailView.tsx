@@ -114,7 +114,7 @@ export const DeviceDetailView: React.FC<Props> = ({ deviceId, onBack }) => {
         { binary: false },
         `نسخ احتياطي فوري لجهاز ${device.name}`
       );
-      setActionNotice('تم إرسال أمر النسخ الاحتياطي إلى الوكيل المحلي.');
+      setActionNotice('تم تسجيل أمر النسخ الاحتياطي.');
     } else if (confirmAction === 'reboot_device') {
       await dispatchCommand(
         device.id,
@@ -122,7 +122,7 @@ export const DeviceDetailView: React.FC<Props> = ({ deviceId, onBack }) => {
         {},
         `إعادة تشغيل الجهاز ${device.name} (${device.ip})`
       );
-      setActionNotice('تم إرسال أمر إعادة التشغيل إلى الوكيل المحلي.');
+      setActionNotice('تم تسجيل أمر إعادة التشغيل.');
     }
     setConfirmAction(null);
   };
@@ -451,7 +451,7 @@ export const DeviceDetailView: React.FC<Props> = ({ deviceId, onBack }) => {
             </h3>
             <p className="text-sm text-slate-600 dark:text-slate-300">
               {confirmAction === 'backup_now'
-                ? `سيقوم الوكيل المحلي بأخذ نسخة /export من ${device.name} وحفظها محلياً على جهاز الحاسوب.`
+                ? `سيتم جدولة نسخة احتياطية (/export) للجهاز ${device.name}.`
                 : `سيؤدي إعادة تشغيل ${device.name} (${device.ip}) إلى قطع الاتصال مؤقتاً عن المشتركين المتصلين به.`}
             </p>
             <div className="flex justify-end gap-2.5 pt-2">

@@ -631,16 +631,10 @@ export const MikrotikExplorerPage: React.FC = () => {
               >
                 <p className="font-medium">{errorMsg}</p>
                 {isPrivateLanError && (
-                  <div className="text-xs bg-white/80 dark:bg-slate-900/80 rounded-md p-3 border border-rose-200/70 dark:border-rose-900 space-y-1.5 text-slate-700 dark:text-slate-300">
+                  <div className="text-xs bg-white/80 dark:bg-slate-900/80 rounded-md p-3 border border-rose-200/70 dark:border-rose-900 space-y-1 text-slate-700 dark:text-slate-300">
                     <div className="font-bold">للاتصال براوتر على شبكة داخلية (مثل 192.168.88.1):</div>
                     <div>
-                      1) شغّل الجسر المحلي على جهازك المتصل بالراوتر:
-                      <code className="block mt-1 px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 font-mono-num text-[11px]" dir="ltr">
-                        python -m netwatch_agent.main --bridge
-                      </code>
-                    </div>
-                    <div>
-                      2) ثم فعّل خيار <strong>«استخدام الجسر المحلي»</strong> بالأسفل، أو فعّل MikroTik Cloud DDNS على الراوتر عبر{' '}
+                      افتح تطبيق <strong>Mossad Net</strong> على هاتف الأندرويد المتصل بنفس شبكة الواي فاي للاتصال المباشر بالراوتر، أو فعّل MikroTik Cloud DDNS عبر{' '}
                       <code className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono-num text-[11px]" dir="ltr">
                         /ip cloud set ddns-enabled=yes
                       </code>
@@ -744,34 +738,10 @@ export const MikrotikExplorerPage: React.FC = () => {
               <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
                 <ShieldCheck className="w-4 h-4 shrink-0" />
                 <span>
-                  <strong>الاتصال المباشر من الهاتف مفعّل:</strong> يمكنك إدخال عنوان الراوتر المحلي مباشرة (مثل <span dir="ltr" className="font-mono-num">192.168.88.1</span>) أو IP العام بدون الحاجة لكمبيوتر أو جسر.
+                  <strong>الاتصال المباشر من الهاتف مفعّل:</strong> يمكنك إدخال عنوان الراوتر المحلي مباشرة (مثل <span dir="ltr" className="font-mono-num">192.168.88.1</span>) أو IP العام.
                 </span>
               </div>
             )}
-
-            {/* Optional Local Bridge Toggle */}
-            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5 space-y-2.5">
-              <label className="flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={useLocalBridge}
-                  onChange={(e) => setUseLocalBridge(e.target.checked)}
-                  className="rounded border-slate-300"
-                />
-                استخدام الجسر المحلي (Local Agent Bridge) للوصول لعناوين LAN الداخلية مثل 192.168.88.1
-              </label>
-              {useLocalBridge && (
-                <input
-                  type="url"
-                  dir="ltr"
-                  aria-label="رابط الجسر المحلي"
-                  value={localBridgeUrl}
-                  onChange={(e) => setLocalBridgeUrl(e.target.value)}
-                  placeholder="http://127.0.0.1:8787"
-                  className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono-num text-left"
-                />
-              )}
-            </div>
 
             {vaultConfigured && (
               <div className="rounded-lg border border-sky-200 dark:border-sky-800/70 bg-sky-50/70 dark:bg-sky-950/30 px-3.5 py-2 text-xs text-sky-800 dark:text-sky-200 flex items-center gap-2">

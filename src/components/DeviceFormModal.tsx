@@ -96,7 +96,7 @@ export const DeviceFormModal: React.FC<Props> = ({
         <div className="rounded-lg border border-sky-200 dark:border-sky-900/70 bg-sky-50 dark:bg-sky-950/40 px-4 py-3 flex items-start gap-2.5 text-xs text-sky-900 dark:text-sky-200">
           <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-sky-600 dark:text-sky-400" />
           <span>
-            هذا النموذج يحفظ البيانات التعريفية فقط في Firestore. يتم إدخال كلمات مرور MikroTik ومفاتيح SNMP حصرياً في واجهة الوكيل المحلي المشفرة على جهاز الحاسوب.
+            هذا النموذج يحفظ بيانات الجهاز التعريفية فقط؛ كلمات مرور الراوتر ومفاتيح الاتصال لا تُرفع أبداً إلى قاعدة البيانات السحابية.
           </span>
         </div>
 

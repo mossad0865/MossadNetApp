@@ -38,7 +38,7 @@ export const BackupsPage: React.FC = () => {
             النسخ الاحتياطي وسجل العمليات
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            تبقى ملفات النسخ الاحتياطي (<code className="font-mono-num">.rsc / .backup</code>) محفوظة محلياً على جهاز الوكيل فقط (آخر 30 نسخة لكل جهاز)، وتُعرض بياناتها الوصفية هنا.
+            سجل النسخ الاحتياطي (<code className="font-mono-num">.rsc / .backup</code>) وسجل الأوامر والتدقيق لأجهزة الشبكة.
           </p>
         </div>
 
@@ -204,11 +204,11 @@ export const BackupsPage: React.FC = () => {
                             ? 'قيد التنفيذ'
                             : c.status === 'failed'
                               ? 'فشل'
-                              : 'بانتظار الوكيل'}
+                              : 'قيد الانتظار'}
                       </span>
                     </td>
                     <td className="py-3 px-3 text-slate-600 dark:text-slate-300">
-                      {c.result || 'في انتظار استلام الوكيل المحلي...'}
+                      {c.result || 'بانتظار التنفيذ...'}
                     </td>
                     <td className="py-3 px-3 text-slate-500 font-mono-num">
                       {formatRelativeArabic(c.createdAt)}

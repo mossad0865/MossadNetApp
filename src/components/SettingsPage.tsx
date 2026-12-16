@@ -8,10 +8,8 @@ export const SettingsPage: React.FC = () => {
     settings,
     devices,
     isAdmin,
-    mode,
     saveSettings,
     toggleMaintenance,
-    simulateAgentOfflineToggle,
   } = useNetWatch();
 
   const [form, setForm] = useState<NetworkSettings>(settings);
@@ -41,7 +39,7 @@ export const SettingsPage: React.FC = () => {
           إعدادات المراقبة والتنبيهات
         </h2>
         <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-          تُقرأ هذه الإعدادات تلقائياً من قِبل الوكيل المحلي. تبقى مفاتيح Telegram وكلمات مرور الأجهزة مشفرة محلياً فقط.
+          إعدادات حدود التنبيهات وفترات الفحص للشبكة. تبقى بيانات الدخول وكلمات مرور الأجهزة محفوظة محلياً بأمان.
         </p>
       </div>
 
@@ -262,27 +260,18 @@ export const SettingsPage: React.FC = () => {
             <div className="rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3 flex items-start gap-2 text-xs text-slate-500 dark:text-slate-400">
               <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
               <span>
-                رمز بوت Telegram (Bot Token) ومعرّف المحادثة يُخزنان محلياً داخل الملف المشفر للوكيل على نظام Windows فقط.
+                بيانات الاتصال ومفاتيح التنبيهات تبقى محفوظة بأمان على جهازك فقط ولا تُشارك مع أي طرف خارجي.
               </span>
             </div>
           </div>
         </div>
 
         {isAdmin && (
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            {mode === 'demo' && (
-              <button
-                type="button"
-                onClick={simulateAgentOfflineToggle}
-                className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                اختبار تنبيه توقف الوكيل المحلي (أكثر من دقيقتين)
-              </button>
-            )}
+          <div className="flex flex-wrap items-center justify-end gap-3">
             <button
               type="submit"
               disabled={saving}
-              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-sm font-semibold cursor-pointer mr-auto"
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
             >
               <Save className="w-4 h-4" />
               {saving ? 'جاري الحفظ...' : 'حفظ الإعدادات'}

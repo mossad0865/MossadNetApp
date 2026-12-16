@@ -80,7 +80,7 @@ export const ClientsPage: React.FC = () => {
     }
 
     await dispatchCommand(client.deviceId, type, params, detail);
-    setNotice(`تم إرسال الأمر (${detail}) إلى الوكيل المحلي وتسجيله في سجل التدقيق.`);
+    setNotice(`تم إرسال الأمر (${detail}) وتسجيله في سجل التدقيق.`);
     setPendingAction(null);
   };
 
@@ -407,7 +407,7 @@ export const ClientsPage: React.FC = () => {
             )}
 
             <div className="text-xs text-slate-500 dark:text-slate-400">
-              سيُرسل الأمر إلى مجموعة <code className="font-mono-num">commands</code> لينفذه الوكيل المحلي ويُسجل تلقائياً في سجل التدقيق.
+              سيُرسل الأمر للتنفيذ ويُسجل تلقائياً في سجل التدقيق.
             </div>
 
             <div className="flex justify-end gap-2.5 pt-2">

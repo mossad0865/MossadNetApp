@@ -1490,7 +1490,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           setCommands((prev) =>
             prev.map((c) =>
               c.id === cmdId
-                ? { ...c, status: 'done', result: 'تم تنفيذ الأمر بنجاح عبر الوكيل المحلي (وضع المحاكاة).' }
+                ? { ...c, status: 'done', result: 'تم تنفيذ الأمر بنجاح (وضع المحاكاة).' }
                 : c
             )
           );

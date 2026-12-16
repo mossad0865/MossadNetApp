@@ -206,30 +206,13 @@ export const NetworkScannerModal: React.FC<Props> = ({
               </span>
             </div>
           ) : (
-            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200 space-y-2">
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
               <div className="flex items-center gap-2">
                 <Wifi className="w-4 h-4 shrink-0" />
                 <span>
-                  المتصفح السحابي لا يرى شبكتك الداخلية مباشرة؛ افتح تطبيق الأندرويد APK على نفس الواي فاي أو فعّل الجسر المحلي على الكمبيوتر.
+                  لمسح أجهزة شبكتك الداخلية مباشرة، افتح تطبيق <strong>Mossad Net</strong> على هاتف الأندرويد المتصل بنفس الواي فاي.
                 </span>
               </div>
-              <label className="flex items-center gap-2 cursor-pointer font-semibold">
-                <input
-                  type="checkbox"
-                  checked={useLocalBridge}
-                  onChange={(e) => setUseLocalBridge(e.target.checked)}
-                />
-                استخدام الجسر المحلي (Local Bridge)
-              </label>
-              {useLocalBridge && (
-                <input
-                  type="url"
-                  dir="ltr"
-                  value={localBridgeUrl}
-                  onChange={(e) => setLocalBridgeUrl(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs font-mono-num text-left"
-                />
-              )}
             </div>
           )}
 

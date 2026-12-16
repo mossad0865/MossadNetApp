@@ -1,13 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertOctagon,
   Bell,
   CornerUpLeft,
   CreditCard,
   HardDrive,
   LayoutDashboard,
   LogOut,
-  MailCheck,
   Menu,
   Moon,
   Network,
@@ -31,7 +29,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginScreen } from './components/LoginScreen';
 import { MikrotikExplorerPage } from './components/MikrotikExplorerPage';
 import { OverviewPage } from './components/OverviewPage';
-import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { SettingsPage } from './components/SettingsPage';
 import { TopologyPage } from './components/TopologyPage';
 import { UserManagerPage } from './components/UserManagerPage';
@@ -43,7 +41,6 @@ import {
 } from './lib/adminVault';
 import { nativeExitApp } from './lib/nativeBridge';
 import type { ActiveTab } from './types/netwatch';
-import { formatRelativeArabic, isAgentHeartbeatStale } from './utils/metrics';
 
 const NAV_ITEMS: Array<{
   id: ActiveTab;
@@ -137,11 +134,7 @@ const DashboardShell: React.FC = () => {
     mode,
     authReady,
     user,
-    isAdmin,
-    emailVerified,
-    sendVerificationEmail,
     alerts,
-    agentHeartbeat,
     adminVault,
     logout,
   } = useNetWatch();
@@ -150,8 +143,6 @@ const DashboardShell: React.FC = () => {
   const [tabHistory, setTabHistory] = useState<ActiveTab[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [verifSending, setVerifSending] = useState(false);
-  const [verifSentMsg, setVerifSentMsg] = useState<string | null>(null);
 
   // Double-swipe / double-back exit guard state
   const [exitToastVisible, setExitToastVisible] = useState(false);
@@ -303,11 +294,6 @@ const DashboardShell: React.FC = () => {
     [alerts]
   );
 
-  const agentStale = useMemo(
-    () => isAgentHeartbeatStale(agentHeartbeat?.lastHeartbeat),
-    [agentHeartbeat]
-  );
-
   const vaultReady = useMemo(() => isAdminVaultConfigured(adminVault), [adminVault]);
 
   if (!authReady && mode === 'unauthenticated') {
@@ -364,21 +350,6 @@ const DashboardShell: React.FC = () => {
   const handleOpenDevice = (deviceId: string) => {
     setSelectedDeviceId(deviceId);
     dismissExitToast();
-  };
-
-  const handleSendVerification = async () => {
-    setVerifSending(true);
-    setVerifSentMsg(null);
-    try {
-      await sendVerificationEmail();
-      setVerifSentMsg(
-        'تم إرسال رابط التأكيد إلى بريدك الإلكتروني — افتحه ثم أعد الدخول لتفعيل المزامنة السحابية الكاملة.'
-      );
-    } catch {
-      setVerifSentMsg('تعذر إرسال الرابط الآن — تأكد من الاتصال بالإنترنت وحاول مجدداً.');
-    } finally {
-      setVerifSending(false);
-    }
   };
 
   const currentTitle = selectedDeviceId
@@ -561,48 +532,6 @@ const DashboardShell: React.FC = () => {
           </div>
         </header>
 
-        {/* Optional Email Verification Notice for Cloud Sync */}
-        {mode === 'firebase' && isAdmin && !emailVerified && (
-          <div className="bg-amber-500/15 border-b border-amber-500/30 text-amber-900 dark:text-amber-200 px-4 lg:px-6 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <MailCheck className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
-              <span>
-                {verifSentMsg ||
-                  'بريد الإدارة غير مؤكد بعد — كل الأزرار تعمل محلياً، ولتفعيل المزامنة السحابية للعملاء عبر جميع الهواتف اضغط تأكيد البريد.'}
-              </span>
-            </div>
-            <button
-              type="button"
-              disabled={verifSending}
-              onClick={handleSendVerification}
-              className="px-3 py-1 rounded-md bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white font-semibold cursor-pointer"
-            >
-              {verifSending ? 'جاري الإرسال...' : 'إرسال رابط تأكيد البريد'}
-            </button>
-          </div>
-        )}
-
-        {/* Red Agent Heartbeat Warning Banner (> 2 minutes stale) */}
-        {agentStale && (
-          <div
-            role="alert"
-            data-testid="agent-offline-banner"
-            className="bg-rose-600 text-white px-4 lg:px-6 py-2.5 text-xs sm:text-sm font-semibold flex flex-wrap items-center justify-between gap-2"
-          >
-            <div className="flex items-center gap-2">
-              <AlertOctagon className="w-4 h-4 shrink-0" />
-              <span>
-                تنبيه حرج: الوكيل المحلي (Local Agent) متوقف أو لم يُرسل نبضة حياة منذ أكثر من دقيقتين — المراقبة الفعلية متوقفة حالياً!
-              </span>
-            </div>
-            {agentHeartbeat?.lastHeartbeat && (
-              <span className="tabular-nums text-xs opacity-90">
-                آخر اتصال: {formatRelativeArabic(agentHeartbeat.lastHeartbeat)}
-              </span>
-            )}
-          </div>
-        )}
-
         {/* Viewport Content */}
         <main className="flex-1 p-4 pb-20 lg:p-6 max-w-[1440px] w-full mx-auto">
           {selectedDeviceId ? (
@@ -685,8 +614,6 @@ const DashboardShell: React.FC = () => {
         toastKey={exitToastKey}
         onDismiss={dismissExitToast}
       />
-
-      <OfflineIndicator />
     </div>
   );
 };
