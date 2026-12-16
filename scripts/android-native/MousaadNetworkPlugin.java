@@ -10,11 +10,21 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageInfo;
+import android.net.Uri;
+import android.os.Build;
+import android.provider.Settings;
+import androidx.core.content.FileProvider;
+
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -911,6 +921,186 @@ public class MousaadNetworkPlugin extends Plugin {
                     call.reject(ex.getMessage() != null ? ex.getMessage() : "فشل مسح الشبكة المحلية.");
                 } finally {
                     scanPool.shutdownNow();
+                }
+            }
+        });
+    }
+
+    @PluginMethod
+    public void getAppInfo(PluginCall call) {
+        try {
+            Context ctx = getContext();
+            PackageInfo pkg = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+            long versionCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ? pkg.getLongVersionCode()
+                    : pkg.versionCode;
+            JSObject ret = new JSObject();
+            ret.put("packageName", ctx.getPackageName());
+            ret.put("versionName", pkg.versionName != null ? pkg.versionName : "1.0.0");
+            ret.put("versionCode", versionCode);
+            call.resolve(ret);
+        } catch (Exception ex) {
+            JSObject ret = new JSObject();
+            ret.put("packageName", "com.mousaad.networkapp");
+            ret.put("versionName", "1.0.0");
+            ret.put("versionCode", 1000);
+            call.resolve(ret);
+        }
+    }
+
+    @PluginMethod
+    public void downloadAndInstallApk(final PluginCall call) {
+        final String rawUrl = safeStr(call.getString("url", ""), "").trim();
+        if (!rawUrl.toLowerCase(Locale.US).startsWith("https://")) {
+            call.reject("رابط التحديث يجب أن يبدأ بـ https:// فقط.");
+            return;
+        }
+
+        IO_POOL.execute(new Runnable() {
+            @Override
+            public void run() {
+                HttpURLConnection conn = null;
+                InputStream in = null;
+                FileOutputStream fos = null;
+                try {
+                    Context ctx = getContext();
+                    String currentUrl = rawUrl;
+                    int redirects = 0;
+                    int status = 0;
+
+                    while (redirects < 7) {
+                        URL urlObj = new URL(currentUrl);
+                        conn = (HttpURLConnection) urlObj.openConnection();
+                        conn.setConnectTimeout(15000);
+                        conn.setReadTimeout(30000);
+                        conn.setInstanceFollowRedirects(false);
+                        conn.setRequestMethod("GET");
+                        conn.setRequestProperty("User-Agent", "MossadNet-Android-Updater");
+                        conn.setRequestProperty("Accept", "application/vnd.android.package-archive,application/octet-stream,*/*");
+                        status = conn.getResponseCode();
+                        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                            String nextLoc = conn.getHeaderField("Location");
+                            conn.disconnect();
+                            if (nextLoc == null || nextLoc.trim().isEmpty()) {
+                                throw new IOException("رابط إعادة التوجيه فارغ.");
+                            }
+                            if (!nextLoc.toLowerCase(Locale.US).startsWith("https://")) {
+                                throw new IOException("تم رفض إعادة توجيه غير آمنة.");
+                            }
+                            currentUrl = nextLoc.trim();
+                            redirects++;
+                            continue;
+                        }
+                        break;
+                    }
+
+                    if (status < 200 || status >= 300) {
+                        throw new IOException("تعذر تنزيل التحديث من GitHub (HTTP " + status + ").");
+                    }
+
+                    long totalBytes = conn.getContentLengthLong();
+                    File updatesDir = new File(ctx.getCacheDir(), "updates");
+                    if (!updatesDir.exists()) {
+                        updatesDir.mkdirs();
+                    }
+                    File apkFile = new File(updatesDir, "Mossad-Net-update.apk");
+                    if (apkFile.exists()) {
+                        apkFile.delete();
+                    }
+
+                    in = new BufferedInputStream(conn.getInputStream());
+                    fos = new FileOutputStream(apkFile);
+                    byte[] buf = new byte[16384];
+                    long downloaded = 0;
+                    long lastEmitMs = 0;
+                    int lastPercent = -1;
+                    boolean checkedHeader = false;
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        if (!checkedHeader && n >= 4) {
+                            // APK files are ZIP archives starting with PK\x03\x04
+                            if (buf[0] != 0x50 || buf[1] != 0x4B || buf[2] != 0x03 || buf[3] != 0x04) {
+                                throw new IOException("الملف الذي تم تنزيله ليس ملف APK صالحاً.");
+                            }
+                            checkedHeader = true;
+                        }
+                        fos.write(buf, 0, n);
+                        downloaded += n;
+                        long now = System.currentTimeMillis();
+                        int percent = totalBytes > 0
+                                ? (int) Math.min(100, Math.round((downloaded * 100.0) / totalBytes))
+                                : -1;
+                        if (percent != lastPercent && (now - lastEmitMs >= 150 || percent == 100)) {
+                            lastEmitMs = now;
+                            lastPercent = percent;
+                            JSObject prog = new JSObject();
+                            prog.put("percent", percent);
+                            prog.put("downloadedBytes", downloaded);
+                            prog.put("totalBytes", totalBytes);
+                            notifyListeners("updateDownloadProgress", prog);
+                        }
+                    }
+                    fos.flush();
+                    fos.close();
+                    fos = null;
+                    in.close();
+                    in = null;
+
+                    if (apkFile.length() < 65536) {
+                        throw new IOException("حجم ملف التحديث غير مكتمل.");
+                    }
+
+                    JSObject doneProg = new JSObject();
+                    doneProg.put("percent", 100);
+                    doneProg.put("downloadedBytes", downloaded);
+                    doneProg.put("totalBytes", downloaded);
+                    notifyListeners("updateDownloadProgress", doneProg);
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                            && !ctx.getPackageManager().canRequestPackageInstalls()) {
+                        Intent permIntent = new Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:" + ctx.getPackageName())
+                        );
+                        permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        ctx.startActivity(permIntent);
+
+                        JSObject ret = new JSObject();
+                        ret.put("ok", true);
+                        ret.put("status", "needs_permission");
+                        ret.put("message", "تم تنزيل التحديث بنجاح. فعّل السماح بتثبيت التطبيقات من Mossad Net ثم اضغط «تثبيت التحديث» مرة أخرى.");
+                        call.resolve(ret);
+                        return;
+                    }
+
+                    Uri apkUri = FileProvider.getUriForFile(
+                            ctx,
+                            ctx.getPackageName() + ".fileprovider",
+                            apkFile
+                    );
+                    Intent installIntent = new Intent(Intent.ACTION_VIEW);
+                    installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive");
+                    installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(installIntent);
+
+                    JSObject ret = new JSObject();
+                    ret.put("ok", true);
+                    ret.put("status", "installer_opened");
+                    ret.put("message", "تم تنزيل النسخة الجديدة وفتح شاشة التثبيت المباشر.");
+                    call.resolve(ret);
+                } catch (Exception ex) {
+                    String msg = ex.getMessage();
+                    call.reject(msg != null && !msg.isEmpty() ? msg : "تعذر تنزيل وتثبيت التحديث.");
+                } finally {
+                    if (fos != null) {
+                        try { fos.close(); } catch (Exception ignored) {}
+                    }
+                    if (in != null) {
+                        try { in.close(); } catch (Exception ignored) {}
+                    }
+                    if (conn != null) {
+                        conn.disconnect();
+                    }
                 }
             }
         });

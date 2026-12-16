@@ -6,7 +6,16 @@ import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const rawAppVersion = (process.env.APP_VERSION || '1.0.0').trim().replace(/^v/i, '');
+  const rawVersionCode = Number.parseInt(process.env.ANDROID_VERSION_CODE || '1000', 10);
+  const rawGithubRepo = (process.env.VITE_GITHUB_REPO || process.env.GITHUB_REPOSITORY || '').trim();
+
   return {
+    define: {
+      __APP_VERSION__: JSON.stringify(rawAppVersion || '1.0.0'),
+      __APP_VERSION_CODE__: JSON.stringify(Number.isFinite(rawVersionCode) ? rawVersionCode : 1000),
+      __APP_GITHUB_REPO__: JSON.stringify(rawGithubRepo),
+    },
     plugins: [
       react(),
       tailwindcss(),

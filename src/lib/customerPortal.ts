@@ -228,6 +228,7 @@ export function buildPortalProfileFromUserMan(
     phone: phone.slice(0, 32),
     fullName: fullName.slice(0, 120),
     location: (user.location || '').slice(0, 160),
+    comment: (user.comment || '').slice(0, 200),
     umUsername: user.name.slice(0, 80),
     umPassword: (user.password || '').slice(0, 80),
     portalUrl: sanitizePortalUrl(config.customerPortalUrl),

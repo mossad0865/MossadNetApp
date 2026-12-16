@@ -5,6 +5,12 @@ import {
 } from './mikrotikClient.ts';
 import { parseRosBool, parseRosNumber } from './mikrotikProtocol.ts';
 import { generateVoucherCodes, sanitizeText } from './security.ts';
+import {
+  formatV7UserComment,
+  parseV7UserComment,
+  splitFullNameForUserMan,
+  type UserManUpsertSubscriberInput,
+} from '../src/lib/usermanMeta.ts';
 
 export type UserManVersion = 'auto' | 'v7' | 'v6';
 
@@ -333,12 +339,22 @@ export async function fetchUserManagerSnapshot(
     const profObj = profileByName.get(assignedProfile);
     const firstName = String(u['first-name'] ?? '').trim();
     const lastName = String(u['last-name'] ?? '').trim();
-    const comment = String(u.comment ?? '').trim();
+    const rawComment = String(u.comment ?? '').trim();
+    const parsedMeta = parseV7UserComment(rawComment);
+    const nativePhone = String(u.phone ?? '').trim();
+    const nativeLocation = String(u.location ?? '').trim();
     const fullName =
       [firstName, lastName].filter(Boolean).join(' ').trim() ||
       String(u['full-name'] ?? '').trim() ||
-      comment ||
+      parsedMeta.fullName ||
+      rawComment ||
       '';
+    const phone = nativePhone || parsedMeta.phone;
+    const location = nativeLocation || parsedMeta.location;
+    const comment =
+      rawComment.includes('TEL:') || rawComment.includes('LOC:') || rawComment.includes('NOTE:')
+        ? parsedMeta.comment
+        : rawComment;
     const endTime = v7Up?.endTime || String(u['till-time'] ?? u['end-time'] ?? u['valid-until'] ?? '');
     const stateRaw = (v7Up?.state || '').toLowerCase();
     const state: 'active' | 'disabled' | 'expired' = disabled
@@ -354,9 +370,9 @@ export async function fetchUserManagerSnapshot(
       firstName,
       lastName,
       fullName,
-      phone: String(u.phone ?? '').trim(),
+      phone,
       email: String(u.email ?? '').trim(),
-      location: String(u.location ?? '').trim(),
+      location,
       group: String(u.group ?? u.customer ?? 'default'),
       profile: assignedProfile,
       sharedUsers: parseRosNumber(u['shared-users'], 1),
@@ -411,6 +427,112 @@ export async function fetchUserManagerSnapshot(
   };
 }
 
+/**
+ * Executes a RouterOS v6 User Manager command that accepts `=numbers=<id|username>`.
+ * Tries `.id` first (if present), and falls back to `username` if RouterOS rejects `.id`.
+ */
+async function runV6UserNumbersCommand(
+  mkCfg: MikrotikConnectionConfig,
+  path: string,
+  id: string,
+  username: string
+): Promise<void> {
+  const primary = id || username;
+  if (!primary) throw new Error('معرّف أو اسم المشترك مطلوب.');
+  try {
+    await runMikrotikCommand(mkCfg, path, { numbers: primary });
+  } catch (err) {
+    if (username && primary !== username) {
+      await runMikrotikCommand(mkCfg, path, { numbers: username });
+    } else {
+      throw err;
+    }
+  }
+}
+
+/**
+ * Best-effort disconnect of active PPPoE, Hotspot, and User Manager sessions for a subscriber
+ * so MikroTik immediately starts metering the fresh/renewed package from 0 bytes.
+ */
+async function disconnectActiveSubscriberSessions(
+  mkCfg: MikrotikConnectionConfig,
+  version: 'v7' | 'v6',
+  username: string
+): Promise<{ pppDisconnected: number; hotspotDisconnected: number; umClosed: number }> {
+  const cleanUser = sanitizeText(username, 64).toLowerCase();
+  if (!cleanUser) return { pppDisconnected: 0, hotspotDisconnected: 0, umClosed: 0 };
+
+  const isRest = mkCfg.protocol === 'rest-http' || mkCfg.protocol === 'rest-https';
+  let pppDisconnected = 0;
+  let hotspotDisconnected = 0;
+  let umClosed = 0;
+
+  // 1. Disconnect PPPoE active sessions
+  try {
+    const pppRows = isRest
+      ? await runMikrotikCommand(mkCfg, '/ppp/active', undefined, 'GET')
+      : await runMikrotikCommand(mkCfg, '/ppp/active/print');
+    for (const row of pppRows) {
+      const sid = String(row['.id'] ?? '');
+      if (sid && String(row.name ?? '').trim().toLowerCase() === cleanUser) {
+        if (isRest) {
+          await runMikrotikCommand(mkCfg, `/ppp/active/${encodeURIComponent(sid)}`, undefined, 'DELETE').catch(() => undefined);
+        } else {
+          await runMikrotikCommand(mkCfg, '/ppp/active/remove', { '.id': sid }).catch(() => undefined);
+        }
+        pppDisconnected += 1;
+      }
+    }
+  } catch {
+    // Non-fatal: router may not run PPPoE or user may be offline
+  }
+
+  // 2. Disconnect Hotspot active sessions
+  try {
+    const hsRows = isRest
+      ? await runMikrotikCommand(mkCfg, '/ip/hotspot/active', undefined, 'GET')
+      : await runMikrotikCommand(mkCfg, '/ip/hotspot/active/print');
+    for (const row of hsRows) {
+      const sid = String(row['.id'] ?? '');
+      if (sid && String(row.user ?? '').trim().toLowerCase() === cleanUser) {
+        if (isRest) {
+          await runMikrotikCommand(mkCfg, `/ip/hotspot/active/${encodeURIComponent(sid)}`, undefined, 'DELETE').catch(() => undefined);
+        } else {
+          await runMikrotikCommand(mkCfg, '/ip/hotspot/active/remove', { '.id': sid }).catch(() => undefined);
+        }
+        hotspotDisconnected += 1;
+      }
+    }
+  } catch {
+    // Non-fatal: router may not run Hotspot or user may be offline
+  }
+
+  // 3. Close any open User Manager session rows
+  try {
+    const sessPath = version === 'v7' ? '/user-manager/session/print' : '/tool/user-manager/session/print';
+    const closePath = version === 'v7' ? '/user-manager/session/close-session' : '/tool/user-manager/session/close-session';
+    const umRows = isRest && version === 'v7'
+      ? await runMikrotikCommand(mkCfg, '/user-manager/session', undefined, 'GET')
+      : await runMikrotikCommand(mkCfg, sessPath);
+    for (const row of umRows) {
+      const sid = String(row['.id'] ?? '');
+      const isActive = parseRosBool(row.active) || !row.ended;
+      if (sid && isActive && String(row.user ?? '').trim().toLowerCase() === cleanUser) {
+        if (isRest && version === 'v7') {
+          await runMikrotikCommand(mkCfg, closePath, { '.id': sid }, 'POST').catch(() => undefined);
+        } else {
+          await runMikrotikCommand(mkCfg, closePath, { '.id': sid }).catch(() => undefined);
+        }
+        umClosed += 1;
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  return { pppDisconnected, hotspotDisconnected, umClosed };
+}
+
 export async function executeUserManagerAction(
   cfg: UserManConnectionConfig,
   version: 'v7' | 'v6',
@@ -440,8 +562,13 @@ export async function executeUserManagerAction(
       const profile = sanitizeText(params.profile || '', 64);
       const sharedUsers = String(Math.max(1, Math.min(50, Number(params.sharedUsers || 1))));
       const ownerCombined = [firstName, lastName].filter(Boolean).join(' ').trim();
-      const rawComment = sanitizeText(params.comment || '', 120);
-      const v7Comment = rawComment || [ownerCombined, phone].filter(Boolean).join(' - ').slice(0, 120);
+      const rawComment = sanitizeText(params.comment || '', 180);
+      const v7Comment = formatV7UserComment({
+        fullName: ownerCombined,
+        phone,
+        location,
+        comment: rawComment,
+      });
       if (!name || !password) throw new Error('اسم المشترك وكلمة المرور مطلوبان.');
 
       if (version === 'v7') {
@@ -492,9 +619,8 @@ export async function executeUserManagerAction(
       if (!id) throw new Error('معرّف المشترك مطلوب.');
       const payload: Record<string, string> = {};
       if (params.password) payload.password = sanitizeText(params.password, 64);
-      if (params.group) {
-        if (version === 'v7') payload.group = sanitizeText(params.group, 64);
-        else payload.customer = sanitizeText(params.group, 64);
+      if (params.group && version === 'v7') {
+        payload.group = sanitizeText(params.group, 64);
       }
       if (params.sharedUsers !== undefined) {
         payload['shared-users'] = String(Math.max(1, Math.min(50, Number(params.sharedUsers))));
@@ -508,13 +634,23 @@ export async function executeUserManagerAction(
         if (lastName !== undefined) payload['last-name'] = lastName;
         if (phone !== undefined) payload.phone = phone;
         if (location !== undefined) payload.location = location;
-        if (params.comment !== undefined) payload.comment = sanitizeText(params.comment, 120);
+        if (params.comment !== undefined) payload.comment = sanitizeText(params.comment, 180);
       } else {
         const ownerCombined = [firstName, lastName].filter(Boolean).join(' ').trim();
-        const rawComment = params.comment !== undefined ? sanitizeText(params.comment, 120) : undefined;
-        if (rawComment) payload.comment = rawComment;
-        else if (ownerCombined) payload.comment = [ownerCombined, phone].filter(Boolean).join(' - ').slice(0, 120);
-        else if (rawComment !== undefined) payload.comment = rawComment;
+        const rawComment = params.comment !== undefined ? sanitizeText(params.comment, 180) : undefined;
+        if (
+          ownerCombined ||
+          phone !== undefined ||
+          location !== undefined ||
+          rawComment !== undefined
+        ) {
+          payload.comment = formatV7UserComment({
+            fullName: ownerCombined,
+            phone,
+            location,
+            comment: rawComment,
+          });
+        }
       }
       if (params.disabled !== undefined) {
         payload.disabled = isRest
@@ -530,31 +666,82 @@ export async function executeUserManagerAction(
         if (isRest) {
           await runMikrotikCommand(mkCfg, `/user-manager/user/${encodeURIComponent(id)}`, payload, 'PATCH');
           if (params.profile && params.name) {
+            const targetUser = sanitizeText(params.name, 64);
+            const targetProfile = sanitizeText(params.profile, 64);
+            if (params.renewOnProfileChange) {
+              const existingUps = await runMikrotikCommand(mkCfg, '/user-manager/user-profile', undefined, 'GET').catch(() => []);
+              for (const up of existingUps) {
+                const upId = String(up['.id'] ?? '');
+                if (upId && String(up.user ?? '').toLowerCase() === targetUser.toLowerCase()) {
+                  await runMikrotikCommand(mkCfg, `/user-manager/user-profile/${encodeURIComponent(upId)}`, undefined, 'DELETE').catch(() => undefined);
+                }
+              }
+              await runMikrotikCommand(mkCfg, '/user-manager/user/reset-counters', { '.id': id }, 'POST').catch(() => undefined);
+            }
             await runMikrotikCommand(
               mkCfg,
               '/user-manager/user-profile',
-              { user: sanitizeText(params.name, 64), profile: sanitizeText(params.profile, 64) },
+              { user: targetUser, profile: targetProfile },
               'PUT'
             );
+            if (params.renewOnProfileChange) {
+              await disconnectActiveSubscriberSessions(mkCfg, 'v7', targetUser);
+            }
           }
         } else {
           await runMikrotikCommand(mkCfg, '/user-manager/user/set', { '.id': id, ...payload });
           if (params.profile && params.name) {
+            const targetUser = sanitizeText(params.name, 64);
+            const targetProfile = sanitizeText(params.profile, 64);
+            if (params.renewOnProfileChange) {
+              const existingUps = await runMikrotikCommand(mkCfg, '/user-manager/user-profile/print').catch(() => []);
+              for (const up of existingUps) {
+                const upId = String(up['.id'] ?? '');
+                if (upId && String(up.user ?? '').toLowerCase() === targetUser.toLowerCase()) {
+                  await runMikrotikCommand(mkCfg, '/user-manager/user-profile/remove', { '.id': upId }).catch(() => undefined);
+                }
+              }
+              await runMikrotikCommand(mkCfg, '/user-manager/user/reset-counters', { '.id': id }).catch(() => undefined);
+            }
             await runMikrotikCommand(mkCfg, '/user-manager/user-profile/add', {
-              user: sanitizeText(params.name, 64),
-              profile: sanitizeText(params.profile, 64),
+              user: targetUser,
+              profile: targetProfile,
             });
+            if (params.renewOnProfileChange) {
+              await disconnectActiveSubscriberSessions(mkCfg, 'v7', targetUser);
+            }
           }
         }
       } else {
-        await runMikrotikCommand(mkCfg, '/tool/user-manager/user/set', { '.id': id, ...payload });
+        const targetUserForFallback = sanitizeText(params.name || '', 64);
+        try {
+          await runMikrotikCommand(mkCfg, '/tool/user-manager/user/set', { '.id': id, ...payload });
+        } catch (err) {
+          if (targetUserForFallback) {
+            await runMikrotikCommand(mkCfg, '/tool/user-manager/user/set', {
+              numbers: targetUserForFallback,
+              ...payload,
+            });
+          } else {
+            throw err;
+          }
+        }
         if (params.profile && params.name) {
           const customer = sanitizeText(params.group || cfg.username || 'admin', 64);
+          const targetUser = sanitizeText(params.name, 64);
+          const targetProfile = sanitizeText(params.profile, 64);
+          if (params.renewOnProfileChange) {
+            await runV6UserNumbersCommand(mkCfg, '/tool/user-manager/user/clear-profiles', id, targetUser).catch(() => undefined);
+            await runV6UserNumbersCommand(mkCfg, '/tool/user-manager/user/reset-counters', id, targetUser).catch(() => undefined);
+          }
           await runMikrotikCommand(mkCfg, '/tool/user-manager/user/create-and-activate-profile', {
             customer,
-            numbers: sanitizeText(params.name, 64),
-            profile: sanitizeText(params.profile, 64),
+            numbers: targetUser,
+            profile: targetProfile,
           });
+          if (params.renewOnProfileChange) {
+            await disconnectActiveSubscriberSessions(mkCfg, 'v6', targetUser);
+          }
         }
       }
       return { message: 'تم تعديل بيانات المشترك بنجاح.' };
@@ -587,7 +774,8 @@ export async function executeUserManagerAction(
     }
 
     case 'reset_counters': {
-      if (!id) throw new Error('معرّف المشترك مطلوب.');
+      const username = sanitizeText(params.name || params.username || '', 64);
+      if (!id && !username) throw new Error('معرّف المشترك مطلوب.');
       if (version === 'v7') {
         if (isRest) {
           await runMikrotikCommand(mkCfg, '/user-manager/user/reset-counters', { '.id': id }, 'POST');
@@ -595,9 +783,105 @@ export async function executeUserManagerAction(
           await runMikrotikCommand(mkCfg, '/user-manager/user/reset-counters', { '.id': id });
         }
       } else {
-        await runMikrotikCommand(mkCfg, '/tool/user-manager/user/clear-profiles', { numbers: id });
+        // RouterOS v6 User Manager: real counter reset command is /tool/user-manager/user/reset-counters (=numbers=...)
+        await runV6UserNumbersCommand(mkCfg, '/tool/user-manager/user/reset-counters', id, username);
       }
-      return { message: 'تم تصفير استهلاك المشترك بنجاح.' };
+
+      let kicked = 0;
+      if (username && params.disconnectSession !== false) {
+        const res = await disconnectActiveSubscriberSessions(mkCfg, version, username);
+        kicked = res.pppDisconnected + res.hotspotDisconnected;
+      }
+      return {
+        message:
+          kicked > 0
+            ? `تم تصفير استهلاك المشترك بنجاح وفصل ${kicked} جلسة نشطة ليبدأ العد من الصفر.`
+            : 'تم تصفير عدادات التحميل والرفع والوقت بنجاح.',
+      };
+    }
+
+    case 'renew_package': {
+      const username = sanitizeText(params.name || params.username || '', 64);
+      const profile = sanitizeText(params.profile || '', 64);
+      const customer = sanitizeText(params.group || cfg.username || 'admin', 64);
+      const shouldDisconnect = params.disconnectSession !== false;
+      if (!id && !username) throw new Error('معرّف أو اسم المشترك مطلوب للتجديد.');
+      if (!profile) throw new Error('يرجى اختيار الباقة المطلوب تفعيلها.');
+
+      if (version === 'v7') {
+        if (isRest) {
+          if (username) {
+            const existingUps = await runMikrotikCommand(mkCfg, '/user-manager/user-profile', undefined, 'GET').catch(() => []);
+            for (const up of existingUps) {
+              const upId = String(up['.id'] ?? '');
+              if (upId && String(up.user ?? '').toLowerCase() === username.toLowerCase()) {
+                await runMikrotikCommand(mkCfg, `/user-manager/user-profile/${encodeURIComponent(upId)}`, undefined, 'DELETE').catch(() => undefined);
+              }
+            }
+          }
+          if (id) {
+            await runMikrotikCommand(mkCfg, '/user-manager/user/reset-counters', { '.id': id }, 'POST');
+            await runMikrotikCommand(mkCfg, `/user-manager/user/${encodeURIComponent(id)}`, { disabled: 'false' }, 'PATCH').catch(() => undefined);
+          }
+          await runMikrotikCommand(
+            mkCfg,
+            '/user-manager/user-profile',
+            { user: username || id, profile },
+            'PUT'
+          );
+        } else {
+          if (username) {
+            const existingUps = await runMikrotikCommand(mkCfg, '/user-manager/user-profile/print').catch(() => []);
+            for (const up of existingUps) {
+              const upId = String(up['.id'] ?? '');
+              if (upId && String(up.user ?? '').toLowerCase() === username.toLowerCase()) {
+                await runMikrotikCommand(mkCfg, '/user-manager/user-profile/remove', { '.id': upId }).catch(() => undefined);
+              }
+            }
+          }
+          if (id) {
+            await runMikrotikCommand(mkCfg, '/user-manager/user/reset-counters', { '.id': id });
+            await runMikrotikCommand(mkCfg, '/user-manager/user/set', { '.id': id, disabled: 'no' }).catch(() => undefined);
+          }
+          await runMikrotikCommand(mkCfg, '/user-manager/user-profile/add', {
+            user: username || id,
+            profile,
+          });
+        }
+      } else {
+        // RouterOS v6 User Manager atomic renewal:
+        // 1. Clear old/expired profiles so they don't block activation
+        await runV6UserNumbersCommand(mkCfg, '/tool/user-manager/user/clear-profiles', id, username).catch(() => undefined);
+        // 2. Reset real consumption counters (download-used, upload-used, uptime-used -> 0)
+        await runV6UserNumbersCommand(mkCfg, '/tool/user-manager/user/reset-counters', id, username);
+        // 3. Ensure user account is enabled
+        if (id) {
+          await runMikrotikCommand(mkCfg, '/tool/user-manager/user/set', {
+            '.id': id,
+            disabled: 'no',
+          }).catch(() => undefined);
+        }
+        // 4. Create & activate the selected package immediately
+        await runMikrotikCommand(mkCfg, '/tool/user-manager/user/create-and-activate-profile', {
+          customer,
+          numbers: username || id,
+          profile,
+        });
+      }
+
+      // 5. Disconnect active PPPoE / Hotspot / UM sessions so metering starts at 0 right away
+      let kicked = 0;
+      if (shouldDisconnect && username) {
+        const res = await disconnectActiveSubscriberSessions(mkCfg, version, username);
+        kicked = res.pppDisconnected + res.hotspotDisconnected;
+      }
+
+      return {
+        message:
+          kicked > 0
+            ? `تم تجديد الباقة (${profile}) وتصفير العدادات وفصل الجلسة النشطة ليبدأ العد فوراً.`
+            : `تم تجديد الباقة (${profile}) وتصفير العدادات وتفعيلها بنجاح.`,
+      };
     }
 
     case 'delete_user': {
@@ -696,3 +980,232 @@ export async function executeUserManagerAction(
       throw new Error(`إجراء غير مدعوم في اليوزر مانجر: ${action}`);
   }
 }
+
+export interface SyncSubscribersToUserManResult {
+  updated: number;
+  created: number;
+  failed: number;
+  errors: string[];
+  message: string;
+}
+
+/**
+ * Persists subscriber metadata (phone, fullName/first-name/last-name, location, comment/note,
+ * password, enabled state, and optional profile) directly into MikroTik User Manager (v6 or v7)
+ * so edits survive app reinstalls and remain authoritative on the router itself.
+ */
+export async function syncSubscribersToUserManager(
+  cfg: UserManConnectionConfig,
+  version: 'v7' | 'v6',
+  subscribers: UserManUpsertSubscriberInput[]
+): Promise<SyncSubscribersToUserManResult> {
+  const mkCfg =
+    version === 'v6'
+      ? {
+          ...toMikrotikConfig(cfg),
+          protocol: (cfg.useApiTls ? 'api-ssl' : 'api') as MikrotikProtocolMode,
+          port: cfg.apiPort,
+        }
+      : toMikrotikConfig(cfg);
+  const isRest = mkCfg.protocol === 'rest-http' || mkCfg.protocol === 'rest-https';
+
+  const [existingRows, profileRows] = await Promise.all([
+    version === 'v7'
+      ? runMikrotikCommand(mkCfg, isRest ? '/user-manager/user' : '/user-manager/user/print').catch(() => [])
+      : runMikrotikCommand(mkCfg, '/tool/user-manager/user/print').catch(() => []),
+    version === 'v7'
+      ? runMikrotikCommand(mkCfg, isRest ? '/user-manager/profile' : '/user-manager/profile/print').catch(() => [])
+      : runMikrotikCommand(mkCfg, '/tool/user-manager/profile/print').catch(() => []),
+  ]);
+
+  const byUsername = new Map<string, Record<string, unknown>>();
+  let detectedCustomer = cfg.username || 'admin';
+  for (const row of existingRows) {
+    const uname = String(row.username ?? row.name ?? '').trim();
+    if (uname) byUsername.set(uname.toLowerCase(), row);
+    if (version === 'v6' && row.customer && String(row.customer).trim()) {
+      detectedCustomer = String(row.customer).trim();
+    }
+  }
+
+  const validProfiles = new Set(
+    profileRows.map((p) => String(p.name ?? '').trim()).filter(Boolean)
+  );
+
+  let updated = 0;
+  let created = 0;
+  let failed = 0;
+  const errors: string[] = [];
+
+  for (const sub of subscribers) {
+    const targetName = sanitizeText(sub.umUsername, 64);
+    if (!targetName) continue;
+
+    const prevName = sanitizeText(sub.previousUsername || '', 64);
+    const existing =
+      byUsername.get(targetName.toLowerCase()) ||
+      (prevName ? byUsername.get(prevName.toLowerCase()) : undefined);
+
+    const split =
+      sub.firstName !== undefined || sub.lastName !== undefined
+        ? {
+            firstName: sanitizeText(sub.firstName || '', 64),
+            lastName: sanitizeText(sub.lastName || '', 64),
+          }
+        : splitFullNameForUserMan(sub.fullName);
+    const phone = sanitizeText(sub.phone || '', 40);
+    const location = sanitizeText(sub.location || '', 80);
+    const comment = sanitizeText(sub.comment || '', 180);
+    const password = sanitizeText(sub.umPassword || '', 64);
+    const profileName = sanitizeText(sub.profile || '', 64);
+    const hasValidProfile = Boolean(profileName && validProfiles.has(profileName));
+
+    try {
+      if (existing) {
+        const foundId = String(existing['.id'] ?? '');
+        const existingUsername = String(existing.username ?? existing.name ?? targetName);
+        if (version === 'v6') {
+          const payload: Record<string, string> = {
+            'first-name': split.firstName,
+            'last-name': split.lastName,
+            phone,
+            location,
+            comment,
+          };
+          if (password && password !== String(existing.password ?? '')) {
+            payload.password = password;
+          }
+          if (sub.enabled !== undefined) {
+            payload.disabled = sub.enabled ? 'no' : 'yes';
+          }
+          if (existingUsername.toLowerCase() !== targetName.toLowerCase()) {
+            payload.username = targetName;
+          }
+          try {
+            await runMikrotikCommand(
+              mkCfg,
+              '/tool/user-manager/user/set',
+              foundId ? { '.id': foundId, ...payload } : { numbers: existingUsername, ...payload }
+            );
+          } catch {
+            await runMikrotikCommand(mkCfg, '/tool/user-manager/user/set', {
+              numbers: existingUsername,
+              ...payload,
+            });
+          }
+        } else {
+          const v7Comment = formatV7UserComment({
+            fullName: sub.fullName || [split.firstName, split.lastName].filter(Boolean).join(' '),
+            phone,
+            location,
+            comment,
+          });
+          const payload: Record<string, string> = { comment: v7Comment };
+          if (password && password !== String(existing.password ?? '')) {
+            payload.password = password;
+          }
+          if (sub.enabled !== undefined) {
+            payload.disabled = isRest
+              ? sub.enabled
+                ? 'false'
+                : 'true'
+              : sub.enabled
+                ? 'no'
+                : 'yes';
+          }
+          if (existingUsername.toLowerCase() !== targetName.toLowerCase()) {
+            payload.name = targetName;
+          }
+          if (isRest) {
+            await runMikrotikCommand(
+              mkCfg,
+              `/user-manager/user/${encodeURIComponent(foundId)}`,
+              payload,
+              'PATCH'
+            );
+          } else {
+            await runMikrotikCommand(mkCfg, '/user-manager/user/set', {
+              '.id': foundId,
+              ...payload,
+            });
+          }
+        }
+        updated += 1;
+      } else {
+        const finalPass = password || targetName;
+        if (version === 'v6') {
+          const payload: Record<string, string> = {
+            customer: detectedCustomer,
+            username: targetName,
+            password: finalPass,
+            'shared-users': String(Math.max(1, Math.min(50, Number(sub.sharedUsers || 1)))),
+          };
+          if (split.firstName) payload['first-name'] = split.firstName;
+          if (split.lastName) payload['last-name'] = split.lastName;
+          if (phone) payload.phone = phone;
+          if (location) payload.location = location;
+          if (comment) payload.comment = comment;
+          if (sub.enabled === false) payload.disabled = 'yes';
+          await runMikrotikCommand(mkCfg, '/tool/user-manager/user/add', payload);
+          if (hasValidProfile) {
+            await runMikrotikCommand(mkCfg, '/tool/user-manager/user/create-and-activate-profile', {
+              customer: detectedCustomer,
+              numbers: targetName,
+              profile: profileName,
+            }).catch(() => undefined);
+          }
+        } else {
+          const v7Comment = formatV7UserComment({
+            fullName: sub.fullName || [split.firstName, split.lastName].filter(Boolean).join(' '),
+            phone,
+            location,
+            comment,
+          });
+          const payload: Record<string, string> = {
+            name: targetName,
+            password: finalPass,
+            group: 'default',
+            'shared-users': String(Math.max(1, Math.min(50, Number(sub.sharedUsers || 1)))),
+          };
+          if (v7Comment) payload.comment = v7Comment;
+          if (sub.enabled === false) payload.disabled = isRest ? 'true' : 'yes';
+          if (isRest) {
+            await runMikrotikCommand(mkCfg, '/user-manager/user', payload, 'PUT');
+            if (hasValidProfile) {
+              await runMikrotikCommand(
+                mkCfg,
+                '/user-manager/user-profile',
+                { user: targetName, profile: profileName },
+                'PUT'
+              ).catch(() => undefined);
+            }
+          } else {
+            await runMikrotikCommand(mkCfg, '/user-manager/user/add', payload);
+            if (hasValidProfile) {
+              await runMikrotikCommand(mkCfg, '/user-manager/user-profile/add', {
+                user: targetName,
+                profile: profileName,
+              }).catch(() => undefined);
+            }
+          }
+        }
+        created += 1;
+      }
+    } catch (err) {
+      failed += 1;
+      errors.push(`${targetName}: ${err instanceof Error ? err.message : 'خطأ غير معروف'}`);
+    }
+  }
+
+  const parts: string[] = [];
+  if (updated > 0) parts.push(`تحديث ${updated}`);
+  if (created > 0) parts.push(`إضافة ${created}`);
+  if (failed > 0) parts.push(`فشل ${failed}`);
+  const message =
+    parts.length > 0
+      ? `تم حفظ البيانات في اليوزر مانجر بالميكروتيك (${parts.join(' · ')}).`
+      : 'لا توجد تعديلات لحفظها في اليوزر مانجر.';
+
+  return { updated, created, failed, errors, message };
+}
+

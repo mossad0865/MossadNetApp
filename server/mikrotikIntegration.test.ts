@@ -16,6 +16,7 @@ import {
   detectAndTestUserManager,
   executeUserManagerAction,
   fetchUserManagerSnapshot,
+  syncSubscribersToUserManager,
   type UserManConnectionConfig,
 } from './usermanClient.ts';
 
@@ -31,6 +32,10 @@ interface MockRouterOptions {
 async function startMockRouterOSServer(opts: MockRouterOptions = {}) {
   const challenge = 'aabbccddeeff00112233445566778899';
   const expectedPass = 'routerpass123';
+  const commandLog: string[] = [];
+  const pppActive: Array<Record<string, string>> = [
+    { '.id': '*A1', name: 'ali.fiber', service: 'pppoe', 'caller-id': 'AA:11:22:33:44:55', address: '172.16.10.5', uptime: '2h15m' },
+  ];
   const pppSecrets: Array<Record<string, string>> = [
     { '.id': '*S1', name: 'ali.fiber', service: 'pppoe', profile: '10M', disabled: 'false', comment: 'عميل 1' },
   ];
@@ -114,7 +119,12 @@ async function startMockRouterOSServer(opts: MockRouterOptions = {}) {
         } else if (cmd === '/ip/address/print') {
           writeRows(sock, [{ '.id': '*IP1', address: '197.50.10.22/30', network: '197.50.10.20', interface: 'ether1-WAN', disabled: 'false' }]);
         } else if (cmd === '/ppp/active/print') {
-          writeRows(sock, [{ '.id': '*A1', name: 'ali.fiber', service: 'pppoe', 'caller-id': 'AA:11:22:33:44:55', address: '172.16.10.5', uptime: '2h15m' }]);
+          writeRows(sock, pppActive);
+        } else if (cmd === '/ppp/active/remove') {
+          const idx = pppActive.findIndex((p) => p['.id'] === s.attrs['.id']);
+          if (idx >= 0) pppActive.splice(idx, 1);
+          commandLog.push(`${cmd}:${s.attrs['.id']}`);
+          sock.write(encodeSentence(['!done']));
         } else if (cmd === '/ppp/secret/print') {
           writeRows(sock, pppSecrets);
         } else if (cmd === '/ppp/secret/add') {
@@ -170,7 +180,53 @@ async function startMockRouterOSServer(opts: MockRouterOptions = {}) {
             comment: s.attrs.comment || '',
           });
           sock.write(encodeSentence(['!done']));
+        } else if (cmd === '/tool/user-manager/user/clear-profiles') {
+          commandLog.push(`${cmd}:${s.attrs.numbers}`);
+          const target = umUsers.find((u) => u['.id'] === s.attrs.numbers || u.username === s.attrs.numbers);
+          if (target) target['actual-profile'] = '';
+          sock.write(encodeSentence(['!done']));
+        } else if (cmd === '/tool/user-manager/user/reset-counters') {
+          commandLog.push(`${cmd}:${s.attrs.numbers}`);
+          const target = umUsers.find((u) => u['.id'] === s.attrs.numbers || u.username === s.attrs.numbers);
+          if (target) {
+            target['download-used'] = '0';
+            target['upload-used'] = '0';
+            target['uptime-used'] = '0s';
+          }
+          sock.write(encodeSentence(['!done']));
+        } else if (cmd === '/tool/user-manager/user/set') {
+          if (s.attrs.customer !== undefined) {
+            sock.write(encodeSentence(['!trap', '=message=input does not match any value of customer']));
+            sock.write(encodeSentence(['!done']));
+            return;
+          }
+          const refKey = s.attrs['.id'] || s.attrs.numbers;
+          commandLog.push(`${cmd}:${refKey}`);
+          const target = umUsers.find((u) => u['.id'] === refKey || u.username === refKey);
+          if (target) {
+            if (s.attrs.disabled !== undefined) {
+              target.disabled = s.attrs.disabled === 'yes' ? 'true' : 'false';
+            }
+            if (s.attrs['first-name'] !== undefined) target['first-name'] = s.attrs['first-name'];
+            if (s.attrs['last-name'] !== undefined) target['last-name'] = s.attrs['last-name'];
+            if (s.attrs.phone !== undefined) target.phone = s.attrs.phone;
+            if (s.attrs.location !== undefined) target.location = s.attrs.location;
+            if (s.attrs.comment !== undefined) target.comment = s.attrs.comment;
+            if (s.attrs.password !== undefined) target.password = s.attrs.password;
+            if (s.attrs.username !== undefined) {
+              target.username = s.attrs.username;
+              target.name = s.attrs.username;
+            }
+          }
+          sock.write(encodeSentence(['!done']));
         } else if (cmd === '/user-manager/user-profile/add' || cmd === '/tool/user-manager/user/create-and-activate-profile') {
+          commandLog.push(`${cmd}:${s.attrs.numbers || s.attrs.user}:${s.attrs.profile}`);
+          const target = umUsers.find(
+            (u) => u.username === s.attrs.numbers || u['.id'] === s.attrs.numbers || u.name === s.attrs.user
+          );
+          if (target && s.attrs.profile) {
+            target['actual-profile'] = s.attrs.profile;
+          }
           sock.write(encodeSentence(['!done']));
         } else if (cmd === '/tool/user-manager/user/print') {
           writeRows(sock, umUsers);
@@ -183,7 +239,7 @@ async function startMockRouterOSServer(opts: MockRouterOptions = {}) {
 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
   const addr = server.address() as net.AddressInfo;
-  return { server, port: addr.port };
+  return { server, port: addr.port, commandLog, pppActive };
 }
 
 test('End-to-end TCP RouterOS v7 Binary API reads full snapshot (including live rates, LEDs, leases) and executes actions', async () => {
@@ -284,3 +340,138 @@ test('End-to-end TCP RouterOS legacy pre-6.43 MD5 login & v6 User Manager auto-d
     server.close();
   }
 });
+
+test('RouterOS v6 User Manager renew_package clears old profiles, resets real counters, activates package, and disconnects active PPPoE session', async () => {
+  const { server, port, commandLog, pppActive } = await startMockRouterOSServer({
+    legacyMd5: true,
+    usermanVersion: 'v6',
+  });
+  try {
+    const umCfg: UserManConnectionConfig = {
+      url: `http://127.0.0.1:${port}/userman`,
+      host: '127.0.0.1',
+      resolvedIp: '127.0.0.1',
+      webPort: port,
+      apiPort: port,
+      basePath: '/userman',
+      useHttps: false,
+      useApiTls: false,
+      username: 'admin',
+      password: 'routerpass123',
+      preferredVersion: 'v6',
+      transport: 'api',
+    };
+
+    // Simulate active PPPoE session for card101
+    pppActive.push({
+      '.id': '*A_U101',
+      name: 'card101',
+      service: 'pppoe',
+      'caller-id': 'BB:22:33:44:55:66',
+      address: '172.16.10.101',
+      uptime: '5h',
+    });
+
+    const before = await fetchUserManagerSnapshot(umCfg, 'v6');
+    assert.equal(before.users[0].name, 'card101');
+    assert.ok(before.users[0].downloadUsed > 0);
+    assert.ok(before.users[0].uploadUsed > 0);
+
+    const renewRes = await executeUserManagerAction(umCfg, 'v6', 'renew_package', {
+      id: before.users[0].id,
+      name: 'card101',
+      profile: '10M-Month',
+      group: 'admin',
+      disconnectSession: true,
+    });
+    assert.match(renewRes.message, /تجديد الباقة/);
+    assert.match(renewRes.message, /فصل الجلسة/);
+
+    // Verify exact v6 command order: clear-profiles -> reset-counters -> set enabled -> create-and-activate-profile -> ppp/active/remove
+    assert.deepEqual(commandLog, [
+      '/tool/user-manager/user/clear-profiles:*U1',
+      '/tool/user-manager/user/reset-counters:*U1',
+      '/tool/user-manager/user/set:*U1',
+      '/tool/user-manager/user/create-and-activate-profile:card101:10M-Month',
+      '/ppp/active/remove:*A_U101',
+    ]);
+
+    const after = await fetchUserManagerSnapshot(umCfg, 'v6');
+    assert.equal(after.users[0].downloadUsed, 0);
+    assert.equal(after.users[0].uploadUsed, 0);
+    assert.equal(after.users[0].uptimeUsed, '0s');
+    assert.equal(after.users[0].profile, '10M-Month');
+    assert.equal(pppActive.some((s) => s.name === 'card101'), false);
+  } finally {
+    server.close();
+  }
+});
+
+test('RouterOS v6 syncSubscribersToUserManager persists phone, owner name, location, and comment on existing and new users', async () => {
+  const { server, port } = await startMockRouterOSServer({
+    legacyMd5: true,
+    usermanVersion: 'v6',
+  });
+  try {
+    const umCfg: UserManConnectionConfig = {
+      url: `http://127.0.0.1:${port}/userman`,
+      host: '127.0.0.1',
+      resolvedIp: '127.0.0.1',
+      webPort: port,
+      apiPort: port,
+      basePath: '/userman',
+      useHttps: false,
+      useApiTls: false,
+      username: 'admin',
+      password: 'routerpass123',
+      preferredVersion: 'v6',
+      transport: 'api',
+    };
+
+    const syncRes = await syncSubscribersToUserManager(umCfg, 'v6', [
+      {
+        umUsername: 'card101',
+        fullName: 'أحمد سعد محمد',
+        phone: '01099887766',
+        location: 'برج النيل — الدور 5',
+        comment: 'دفع يوم 10 — عميل ملتزم',
+        enabled: true,
+      },
+      {
+        umUsername: 'omar.new',
+        umPassword: 'pass2026',
+        fullName: 'عمر حسن علي',
+        phone: '01233445566',
+        location: 'شارع النصر',
+        comment: 'اشتراك جديد',
+        profile: '10M-Month',
+        enabled: true,
+      },
+    ]);
+
+    assert.equal(syncRes.updated, 1);
+    assert.equal(syncRes.created, 1);
+    assert.equal(syncRes.failed, 0);
+
+    // Simulate a fresh app install reading back from MikroTik User Manager
+    const freshRead = await fetchUserManagerSnapshot(umCfg, 'v6');
+    const updatedExisting = freshRead.users.find((u) => u.name === 'card101');
+    const createdNew = freshRead.users.find((u) => u.name === 'omar.new');
+
+    assert.ok(updatedExisting);
+    assert.equal(updatedExisting.fullName, 'أحمد سعد محمد');
+    assert.equal(updatedExisting.phone, '01099887766');
+    assert.equal(updatedExisting.location, 'برج النيل — الدور 5');
+    assert.equal(updatedExisting.comment, 'دفع يوم 10 — عميل ملتزم');
+
+    assert.ok(createdNew);
+    assert.equal(createdNew.fullName, 'عمر حسن علي');
+    assert.equal(createdNew.phone, '01233445566');
+    assert.equal(createdNew.location, 'شارع النصر');
+    assert.equal(createdNew.comment, 'اشتراك جديد');
+    assert.equal(createdNew.profile, '10M-Month');
+  } finally {
+    server.close();
+  }
+});
+

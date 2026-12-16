@@ -225,6 +225,7 @@
         "phone": { "type": "string", "maxLength": 32 },
         "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
         "location": { "type": "string", "maxLength": 160 },
+        "comment": { "type": "string", "maxLength": 200 },
         "umUsername": { "type": "string", "minLength": 1, "maxLength": 80 },
         "umPassword": { "type": "string", "maxLength": 80 },
         "portalUrl": { "type": "string", "minLength": 1, "maxLength": 200 },
@@ -263,12 +264,49 @@
         "note": { "type": "string", "maxLength": 200 }
       },
       "required": ["accessKey", "umUsername", "status", "requestedAt"]
+    },
+    "AdminInvite": {
+      "title": "AdminInvite",
+      "description": "Pre-authorized admin email allowlist managed exclusively by existing admins so multiple Firebase accounts share the same WISP network without duplication.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "minLength": 3, "maxLength": 160 },
+        "invitedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "note": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "invitedBy", "createdAt"]
+    },
+    "AppUpdatePolicy": {
+      "title": "AppUpdatePolicy",
+      "description": "Publicly readable, admin-controlled app release and version enforcement policy (GitHub repo, latest version, minimum required version, auto-download and force-update switches).",
+      "type": "object",
+      "properties": {
+        "githubRepo": { "type": "string", "maxLength": 120 },
+        "latestVersion": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "minSupportedVersion": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "forceUpdate": { "type": "boolean" },
+        "autoCheckGithub": { "type": "boolean" },
+        "autoDownload": { "type": "boolean" },
+        "enforceGithubLatest": { "type": "boolean" },
+        "releaseNotes": { "type": "string", "maxLength": 1500 },
+        "apkUrl": { "type": "string", "maxLength": 300 },
+        "exeUrl": { "type": "string", "maxLength": 300 },
+        "portableExeUrl": { "type": "string", "maxLength": 300 },
+        "updatedBy": { "type": "string", "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["latestVersion", "minSupportedVersion", "forceUpdate", "autoCheckGithub", "autoDownload", "enforceGithubLatest"]
     }
   },
   "firestore": {
     "/users/{uid}": {
       "schema": { "$ref": "#/entities/User" },
       "description": "Dashboard user profiles with RBAC role (admin or viewer)."
+    },
+    "/adminInvites/{email}": {
+      "schema": { "$ref": "#/entities/AdminInvite" },
+      "description": "Admin-managed allowlist of additional Firebase admin emails sharing the same network."
     },
     "/devices/{deviceId}": {
       "schema": { "$ref": "#/entities/Device" },
@@ -325,6 +363,10 @@
     "/portalRefreshRequests/{accessKey}": {
       "schema": { "$ref": "#/entities/PortalRefreshRequest" },
       "description": "Customer on-demand live refresh orders fulfilled from MikroTik User Manager."
+    },
+    "/appConfig/{docId}": {
+      "schema": { "$ref": "#/entities/AppUpdatePolicy" },
+      "description": "App auto-update and minimum version enforcement policy (document ID: updates)."
     }
   }
 }

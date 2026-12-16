@@ -23,6 +23,13 @@ export interface UserProfile {
   createdAt?: string;
 }
 
+export interface AdminInvite {
+  email: string;
+  invitedBy: string;
+  note?: string;
+  createdAt?: string;
+}
+
 export interface Device {
   id: string;
   name: string;
@@ -180,6 +187,7 @@ export interface PortalProfile {
   phone: string;
   fullName: string;
   location?: string;
+  comment?: string;
   umUsername: string;
   umPassword: string;
   portalUrl: string;
@@ -204,6 +212,22 @@ export interface PortalProfile {
   updatedAt?: string;
 }
 
+export interface AppUpdatePolicy {
+  githubRepo: string;
+  latestVersion: string;
+  minSupportedVersion: string;
+  forceUpdate: boolean;
+  autoCheckGithub: boolean;
+  autoDownload: boolean;
+  enforceGithubLatest: boolean;
+  releaseNotes?: string;
+  apkUrl?: string;
+  exeUrl?: string;
+  portableExeUrl?: string;
+  updatedBy?: string;
+  updatedAt?: string;
+}
+
 export type ActiveTab =
   | 'setup'
   | 'overview'
@@ -214,6 +238,7 @@ export type ActiveTab =
   | 'clients'
   | 'topology'
   | 'backups'
+  | 'updates'
   | 'settings';
 
 export const DEVICE_TYPE_LABELS: Record<DeviceType, string> = {

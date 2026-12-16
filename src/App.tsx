@@ -10,6 +10,7 @@ import {
   Moon,
   Network,
   Radio,
+  RefreshCw,
   Router,
   Settings,
   Sliders,
@@ -20,6 +21,8 @@ import {
 } from 'lucide-react';
 import { AdminSetupHubPage } from './components/AdminSetupHubPage';
 import { AlertsPage } from './components/AlertsPage';
+import { AppUpdateGate } from './components/AppUpdateGate';
+import { AppUpdatesPage } from './components/AppUpdatesPage';
 import { BackupsPage } from './components/BackupsPage';
 import { ClientsPage } from './components/ClientsPage';
 import { CustomerPortalAdminPage } from './components/CustomerPortalAdminPage';
@@ -57,6 +60,7 @@ const NAV_ITEMS: Array<{
   { id: 'clients', label: 'العملاء', icon: Users },
   { id: 'topology', label: 'خريطة الشبكة', icon: Network },
   { id: 'backups', label: 'النسخ الاحتياطي', icon: HardDrive },
+  { id: 'updates', label: 'تحديث التطبيق', shortLabel: 'التحديثات', icon: RefreshCw },
   { id: 'settings', label: 'الإعدادات', icon: Settings },
 ];
 
@@ -143,6 +147,7 @@ const DashboardShell: React.FC = () => {
   const [tabHistory, setTabHistory] = useState<ActiveTab[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [previewForceUpdate, setPreviewForceUpdate] = useState(false);
 
   // Double-swipe / double-back exit guard state
   const [exitToastVisible, setExitToastVisible] = useState(false);
@@ -308,6 +313,7 @@ const DashboardShell: React.FC = () => {
     return (
       <>
         <LoginScreen />
+        <AppUpdateGate />
         <ExitGuardToast
           visible={exitToastVisible}
           toastKey={exitToastKey}
@@ -325,6 +331,7 @@ const DashboardShell: React.FC = () => {
           darkMode={darkMode}
           onToggleDarkMode={() => setDarkMode((d) => !d)}
         />
+        <AppUpdateGate />
         <ExitGuardToast
           visible={exitToastVisible}
           toastKey={exitToastKey}
@@ -557,6 +564,8 @@ const DashboardShell: React.FC = () => {
             <TopologyPage onSelectDevice={handleOpenDevice} />
           ) : activeTab === 'backups' ? (
             <BackupsPage />
+          ) : activeTab === 'updates' ? (
+            <AppUpdatesPage onPreviewForceGate={() => setPreviewForceUpdate(true)} />
           ) : (
             <SettingsPage />
           )}
@@ -608,6 +617,12 @@ const DashboardShell: React.FC = () => {
           <span>المزيد</span>
         </button>
       </nav>
+
+      <AppUpdateGate
+        previewBlocked={previewForceUpdate}
+        onClosePreview={() => setPreviewForceUpdate(false)}
+        onOpenAdminUpdates={() => handleNavClick('updates')}
+      />
 
       <ExitGuardToast
         visible={exitToastVisible}

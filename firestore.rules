@@ -32,8 +32,18 @@ service cloud.firestore {
       return key is string && key.size() == 48 && key.matches('^[a-f0-9]{48}$');
     }
 
+    function isValidEmailId(email) {
+      return email is string && email.size() >= 3 && email.size() <= 160 && email.matches('^[^/\\s@]+@[^/\\s@]+\\.[^/\\s@]+$');
+    }
+
     function isBootstrappedAdmin() {
       return isVerified() && request.auth.token.email == 'mohs76766@gmail.com';
+    }
+
+    function isInvitedAdmin() {
+      return isVerified()
+        && request.auth.token.email is string
+        && exists(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower()));
     }
 
     function hasUserDoc() {
@@ -45,11 +55,11 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isBootstrappedAdmin() || (isVerified() && hasUserDoc() && userRole() == 'admin');
+      return isBootstrappedAdmin() || (isVerified() && hasUserDoc() && userRole() == 'admin') || isInvitedAdmin();
     }
 
     function isAuthorizedReader() {
-      return isBootstrappedAdmin() || (isSignedIn() && hasUserDoc() && userRole() in ['admin', 'viewer']);
+      return isBootstrappedAdmin() || isInvitedAdmin() || (isSignedIn() && hasUserDoc() && userRole() in ['admin', 'viewer']);
     }
 
     // --- Entity Validation Blueprints ---
@@ -143,12 +153,13 @@ service cloud.firestore {
 
     function isValidPortalProfile(data, accessKey) {
       return data.keys().hasAll(['accessKey', 'customerId', 'fullName', 'umUsername', 'portalUrl', 'status', 'online', 'enabled', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'lastSyncedAt'])
-        && data.keys().hasOnly(['accessKey', 'customerId', 'phone', 'fullName', 'location', 'umUsername', 'umPassword', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'lastSyncedAt', 'updatedAt'])
+        && data.keys().hasOnly(['accessKey', 'customerId', 'phone', 'fullName', 'location', 'comment', 'umUsername', 'umPassword', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'lastSyncedAt', 'updatedAt'])
         && data.accessKey is string && data.accessKey == accessKey && isValidPortalKey(data.accessKey)
         && data.customerId is string && isValidId(data.customerId)
         && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
         && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
         && (!('location' in data) || (data.location is string && data.location.size() <= 160))
+        && (!('comment' in data) || (data.comment is string && data.comment.size() <= 200))
         && data.umUsername is string && data.umUsername.size() >= 1 && data.umUsername.size() <= 80
         && (!('umPassword' in data) || (data.umPassword is string && data.umPassword.size() <= 80))
         && data.portalUrl is string && data.portalUrl.size() >= 1 && data.portalUrl.size() <= 200
@@ -184,7 +195,46 @@ service cloud.firestore {
         && (!('note' in data) || (data.note is string && data.note.size() <= 200));
     }
 
+    function isValidAdminInvite(data, email) {
+      return data.keys().hasAll(['email', 'invitedBy', 'createdAt'])
+        && data.keys().hasOnly(['email', 'invitedBy', 'note', 'createdAt'])
+        && data.email is string && data.email == email && isValidEmailId(data.email)
+        && data.invitedBy is string && data.invitedBy == request.auth.uid && isValidId(data.invitedBy)
+        && (!('note' in data) || (data.note is string && data.note.size() <= 120))
+        && data.createdAt == request.time;
+    }
+
+    function isValidAppUpdatePolicy(data) {
+      return data.keys().hasAll(['latestVersion', 'minSupportedVersion', 'forceUpdate', 'autoCheckGithub', 'autoDownload', 'enforceGithubLatest'])
+        && data.keys().hasOnly(['githubRepo', 'latestVersion', 'minSupportedVersion', 'forceUpdate', 'autoCheckGithub', 'autoDownload', 'enforceGithubLatest', 'releaseNotes', 'apkUrl', 'exeUrl', 'portableExeUrl', 'updatedBy', 'updatedAt'])
+        && (!('githubRepo' in data) || (data.githubRepo is string && data.githubRepo.size() <= 120))
+        && data.latestVersion is string && data.latestVersion.size() >= 1 && data.latestVersion.size() <= 32
+        && data.minSupportedVersion is string && data.minSupportedVersion.size() >= 1 && data.minSupportedVersion.size() <= 32
+        && data.forceUpdate is bool
+        && data.autoCheckGithub is bool
+        && data.autoDownload is bool
+        && data.enforceGithubLatest is bool
+        && (!('releaseNotes' in data) || (data.releaseNotes is string && data.releaseNotes.size() <= 1500))
+        && (!('apkUrl' in data) || (data.apkUrl is string && data.apkUrl.size() <= 300))
+        && (!('exeUrl' in data) || (data.exeUrl is string && data.exeUrl.size() <= 300))
+        && (!('portableExeUrl' in data) || (data.portableExeUrl is string && data.portableExeUrl.size() <= 300))
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 160))
+        && (!('updatedAt' in data) || data.updatedAt == request.time);
+    }
+
     // --- Collection Rules ---
+
+    // Admin Invites (Admin-managed allowlist for additional Firebase admin accounts sharing the same network)
+    match /adminInvites/{email} {
+      allow get: if isValidEmailId(email) && (
+        isAdmin() ||
+        (isVerified() && request.auth.token.email is string && request.auth.token.email.lower() == email)
+      );
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && isValidEmailId(email) && isValidAdminInvite(incoming(), email) && isAdmin();
+      allow update: if false;
+      allow delete: if isValidEmailId(email) && isAdmin();
+    }
 
     // Users (PII isolated: owner or admin only; no role self-escalation)
     match /users/{uid} {
@@ -318,7 +368,7 @@ service cloud.firestore {
       allow create: if isSignedIn() && isValidPortalKey(accessKey) && isValidPortalProfile(incoming(), accessKey) && isAdmin();
       allow update: if isSignedIn() && isValidPortalKey(accessKey) && isValidPortalProfile(incoming(), accessKey) && isAdmin()
         && incoming().accessKey == existing().accessKey
-        && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'phone', 'fullName', 'location', 'umUsername', 'umPassword', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'lastSyncedAt', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'phone', 'fullName', 'location', 'comment', 'umUsername', 'umPassword', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'lastSyncedAt', 'updatedAt']);
       allow delete: if isValidPortalKey(accessKey) && isAdmin();
     }
 
@@ -359,6 +409,16 @@ service cloud.firestore {
           )
         );
       allow delete: if isValidPortalKey(accessKey) && isAdmin();
+    }
+
+    // App Auto-Update & Minimum Version Enforcement Policy (public get for pre-login version gate; admin-only write)
+    match /appConfig/{docId} {
+      allow get: if docId == 'updates';
+      allow list: if false;
+      allow create: if isSignedIn() && docId == 'updates' && isValidAppUpdatePolicy(incoming()) && isAdmin();
+      allow update: if isSignedIn() && docId == 'updates' && isValidAppUpdatePolicy(incoming()) && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['githubRepo', 'latestVersion', 'minSupportedVersion', 'forceUpdate', 'autoCheckGithub', 'autoDownload', 'enforceGithubLatest', 'releaseNotes', 'apkUrl', 'exeUrl', 'portableExeUrl', 'updatedBy', 'updatedAt']);
+      allow delete: if false;
     }
   }
 }

@@ -11,6 +11,7 @@ import {
   MapPin,
   Phone,
   Power,
+  RefreshCw,
   RotateCcw,
   User,
   Wifi,
@@ -32,6 +33,7 @@ interface Props {
   busyKey: string | null;
   onClose: () => void;
   onEdit: (user: UserManUser) => void;
+  onRenewPackage?: (user: UserManUser) => void;
   onToggle: (user: UserManUser) => void;
   onResetCounters: (user: UserManUser) => void;
   onCloseSession: (sessionId: string) => void;
@@ -46,6 +48,7 @@ export const UserManSubscriberModal: React.FC<Props> = ({
   busyKey,
   onClose,
   onEdit,
+  onRenewPackage,
   onToggle,
   onResetCounters,
   onCloseSession,
@@ -464,6 +467,20 @@ export const UserManSubscriberModal: React.FC<Props> = ({
         {/* Footer Quick Actions */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60">
           <div className="flex flex-wrap items-center gap-2">
+            {onRenewPackage && (
+              <button
+                type="button"
+                disabled={busyKey === `ren-${user.id}`}
+                onClick={() => {
+                  onClose();
+                  onRenewPackage(user);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                تجديد الباقة
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {

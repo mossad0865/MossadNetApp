@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ChevronLeft,
   ChevronRight,
   Edit3,
@@ -9,6 +10,7 @@ import {
   Radar,
   RefreshCw,
   Search,
+  Sparkles,
   Trash2,
   Wifi,
   Wrench,
@@ -43,7 +45,16 @@ interface Props {
 const PAGE_SIZE = 12;
 
 export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
-  const { devices, deviceStates, isAdmin, saveDevice, deleteDevice, applyLiveDeviceStates } = useNetWatch();
+  const {
+    devices,
+    deviceStates,
+    isAdmin,
+    duplicateDeviceCount,
+    saveDevice,
+    deleteDevice,
+    cleanupDuplicateDevices,
+    applyLiveDeviceStates,
+  } = useNetWatch();
 
   const [search, setSearch] = useState('');
   const [siteFilter, setSiteFilter] = useState('all');
@@ -59,6 +70,7 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
   const [editingDevice, setEditingDevice] = useState<Device | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<Device | null>(null);
   const [pollingAll, setPollingAll] = useState(false);
+  const [cleaningDups, setCleaningDups] = useState(false);
   const [pollStatusMsg, setPollStatusMsg] = useState<string | null>(null);
 
   const stats = useMemo(() => computeOverviewStats(devices, deviceStates), [devices, deviceStates]);
@@ -289,6 +301,35 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
           </div>
         </div>
       </div>
+
+      {/* Duplicate Devices Cleanup Banner */}
+      {isAdmin && duplicateDeviceCount > 0 && (
+        <div className="rounded-xl border border-amber-400/50 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span>
+              تم اكتشاف <strong className="font-mono-num">{duplicateDeviceCount}</strong> جهاز مكرر بنفس عنوان IP. يمكنك تنظيف القائمة بضغطة واحدة.
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={cleaningDups}
+            onClick={async () => {
+              setCleaningDups(true);
+              try {
+                const res = await cleanupDuplicateDevices();
+                setPollStatusMsg(`تم تنظيف وحذف ${res.removed} جهاز مكرر بنجاح.`);
+              } finally {
+                setCleaningDups(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            {cleaningDups ? 'جاري التنظيف...' : `تنظيف المكرر (${duplicateDeviceCount})`}
+          </button>
+        </div>
+      )}
 
       {/* Filters & Action Toolbar */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-4">

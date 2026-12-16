@@ -1,0 +1,17 @@
+'use strict';
+
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('mossadDesktop', {
+  isDesktop: true,
+  platform: process.platform,
+  getAppInfo: () => ipcRenderer.invoke('mossad:get-app-info'),
+  downloadAndInstallUpdate: (payload) =>
+    ipcRenderer.invoke('mossad:download-and-install-update', payload),
+  onUpdateProgress: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on('mossad:update-progress', handler);
+    return () => ipcRenderer.removeListener('mossad:update-progress', handler);
+  },
+});

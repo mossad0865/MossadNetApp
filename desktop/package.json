@@ -23,6 +23,7 @@
     },
     "files": [
       "main.cjs",
+      "preload.cjs",
       "fetchPolyfill.cjs",
       "build/**/*",
       "build-resources/icon.ico"

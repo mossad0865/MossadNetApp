@@ -11,6 +11,12 @@ import type {
   UserManUserProfile,
 } from '../data/mikrotikDemo';
 import type { DeviceType } from '../types/netwatch';
+import {
+  formatV7UserComment,
+  parseV7UserComment,
+  splitFullNameForUserMan,
+  type UserManUpsertSubscriberInput,
+} from './usermanMeta';
 
 export interface NativeCommandSpec {
   path: string;
@@ -79,10 +85,21 @@ interface MousaadNetworkPluginInterface {
     timeoutMs?: number;
   }): Promise<{ ok: boolean; subnetPrefix: string; devices: NativeDeviceProbe[] }>;
 
+  getAppInfo(): Promise<{ packageName: string; versionName: string; versionCode: number }>;
+
+  downloadAndInstallApk(options: {
+    url: string;
+  }): Promise<{ ok: boolean; status: 'installer_opened' | 'needs_permission'; message: string }>;
+
+  addListener(
+    eventName: 'updateDownloadProgress',
+    listenerFunc: (data: { percent: number; downloadedBytes: number; totalBytes: number }) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+
   exitApp(): Promise<void>;
 }
 
-const MousaadNetwork = registerPlugin<MousaadNetworkPluginInterface>('MousaadNetwork');
+export const MousaadNetwork = registerPlugin<MousaadNetworkPluginInterface>('MousaadNetwork');
 
 export function isNativeAndroidNetworkAvailable(): boolean {
   try {
@@ -783,12 +800,22 @@ export async function nativeFetchUserManagerSnapshot(
     const profObj = profileByName.get(assignedProfile);
     const firstName = (u['first-name'] || '').trim();
     const lastName = (u['last-name'] || '').trim();
-    const comment = (u.comment || '').trim();
+    const rawComment = (u.comment || '').trim();
+    const parsedMeta = parseV7UserComment(rawComment);
+    const nativePhone = (u.phone || '').trim();
+    const nativeLocation = (u.location || '').trim();
     const fullName =
       [firstName, lastName].filter(Boolean).join(' ').trim() ||
       (u['full-name'] || '').trim() ||
-      comment ||
+      parsedMeta.fullName ||
+      rawComment ||
       '';
+    const phone = nativePhone || parsedMeta.phone;
+    const location = nativeLocation || parsedMeta.location;
+    const comment =
+      rawComment.includes('TEL:') || rawComment.includes('LOC:') || rawComment.includes('NOTE:')
+        ? parsedMeta.comment
+        : rawComment;
     const endTime = up?.endTime || u['till-time'] || u['end-time'] || u['valid-until'] || '';
     const stateRaw = (up?.state || '').toLowerCase();
     const state: 'active' | 'disabled' | 'expired' = disabled
@@ -804,9 +831,9 @@ export async function nativeFetchUserManagerSnapshot(
       firstName,
       lastName,
       fullName,
-      phone: (u.phone || '').trim(),
+      phone,
       email: (u.email || '').trim(),
-      location: (u.location || '').trim(),
+      location,
       group: u.group || u.customer || 'default',
       profile: assignedProfile,
       sharedUsers: parseNum(u['shared-users'], 1),
@@ -906,9 +933,14 @@ export async function nativeExecuteUserManagerAction(
     const profile = sanitizeParam(params.profile, 64);
     const group = sanitizeParam(params.group || (version === 'v6' ? cfg.username : 'default'), 64);
     const shared = String(Math.max(1, Math.min(50, Number(params.sharedUsers || 1))));
-    const rawComment = sanitizeParam(params.comment, 128);
+    const rawComment = sanitizeParam(params.comment, 180);
     const ownerCombined = [firstName, lastName].filter(Boolean).join(' ').trim();
-    const v7Comment = rawComment || [ownerCombined, phone].filter(Boolean).join(' - ').slice(0, 120);
+    const v7Comment = formatV7UserComment({
+      fullName: ownerCombined,
+      phone,
+      location,
+      comment: rawComment,
+    });
     if (version === 'v7') {
       cmds.push({
         path: '/user-manager/user/add',
@@ -955,15 +987,20 @@ export async function nativeExecuteUserManagerAction(
     const location = params.location !== undefined ? sanitizeParam(params.location, 80) : undefined;
     const profile = sanitizeParam(params.profile, 64);
     const group = sanitizeParam(params.group, 64);
-    const rawComment = params.comment !== undefined ? sanitizeParam(params.comment, 128) : undefined;
+    const rawComment = params.comment !== undefined ? sanitizeParam(params.comment, 180) : undefined;
     const setArgs: string[] = [`=.id=${id}`];
     if (password) setArgs.push(`=password=${password}`);
     if (params.sharedUsers) setArgs.push(`=shared-users=${Number(params.sharedUsers)}`);
     if (version === 'v7') {
       if (group) setArgs.push(`=group=${group}`);
       const ownerCombined = [firstName, lastName].filter(Boolean).join(' ').trim();
-      const v7Comment = rawComment || [ownerCombined, phone].filter(Boolean).join(' - ').slice(0, 120);
-      if (v7Comment) setArgs.push(`=comment=${v7Comment}`);
+      const v7Comment = formatV7UserComment({
+        fullName: ownerCombined,
+        phone,
+        location,
+        comment: rawComment,
+      });
+      if (v7Comment || rawComment !== undefined) setArgs.push(`=comment=${v7Comment}`);
     } else {
       if (firstName !== undefined) setArgs.push(`=first-name=${firstName}`);
       if (lastName !== undefined) setArgs.push(`=last-name=${lastName}`);
@@ -978,8 +1015,21 @@ export async function nativeExecuteUserManagerAction(
     });
     if (profile && name) {
       if (version === 'v7') {
+        if (params.renewOnProfileChange && id) {
+          cmds.push({ path: '/user-manager/user/reset-counters', args: [`=.id=${id}`] });
+        }
         cmds.push({ path: '/user-manager/user-profile/add', args: [`=user=${name}`, `=profile=${profile}`] });
       } else {
+        if (params.renewOnProfileChange) {
+          cmds.push({
+            path: '/tool/user-manager/user/clear-profiles',
+            args: [`=numbers=${id || name}`],
+          });
+          cmds.push({
+            path: '/tool/user-manager/user/reset-counters',
+            args: [`=numbers=${id || name}`],
+          });
+        }
         cmds.push({
           path: '/tool/user-manager/user/create-and-activate-profile',
           args: [`=numbers=${name}`, `=customer=${group || cfg.username}`, `=profile=${profile}`],
@@ -1001,11 +1051,77 @@ export async function nativeExecuteUserManagerAction(
     });
     message = 'تم حذف الحساب نهائياً.';
   } else if (action === 'reset_counters') {
-    cmds.push({
-      path: version === 'v7' ? '/user-manager/user/reset-counters' : '/tool/user-manager/user/clear-profiles',
-      args: [`=.id=${id}`],
-    });
-    message = 'تم تصفير عدادات المشترك.';
+    const username = sanitizeParam(params.name || params.username, 64);
+    const targetRef = id || username;
+    if (version === 'v7') {
+      cmds.push({
+        path: '/user-manager/user/reset-counters',
+        args: [`=.id=${id}`],
+      });
+    } else {
+      cmds.push({
+        path: '/tool/user-manager/user/reset-counters',
+        args: [`=numbers=${targetRef}`],
+      });
+    }
+    message = 'تم تصفير عدادات التحميل والرفع والوقت بنجاح.';
+  } else if (action === 'renew_package') {
+    const username = sanitizeParam(params.name || params.username, 64);
+    const profile = sanitizeParam(params.profile, 64);
+    const group = sanitizeParam(params.group || (version === 'v6' ? cfg.username : 'default'), 64);
+    if (!id && !username) throw new Error('معرّف أو اسم المشترك مطلوب للتجديد.');
+    if (!profile) throw new Error('يرجى اختيار الباقة المطلوب تفعيلها.');
+
+    if (version === 'v7') {
+      // Remove existing user-profile rows before re-adding
+      if (username) {
+        const upRes = await runNativeBatch(mkCfg, [{ path: '/user-manager/user-profile/print' }]).catch(() => []);
+        const upRows = upRes[0]?.rows ?? [];
+        for (const row of upRows) {
+          const upId = row['.id'];
+          if (upId && String(row.user || '').toLowerCase() === username.toLowerCase()) {
+            cmds.push({ path: '/user-manager/user-profile/remove', args: [`=.id=${upId}`] });
+          }
+        }
+      }
+      if (id) {
+        cmds.push({ path: '/user-manager/user/reset-counters', args: [`=.id=${id}`] });
+        cmds.push({ path: '/user-manager/user/set', args: [`=.id=${id}`, '=disabled=no'] });
+      }
+      cmds.push({
+        path: '/user-manager/user-profile/add',
+        args: [`=user=${username || id}`, `=profile=${profile}`],
+      });
+    } else {
+      // RouterOS v6 User Manager atomic renewal:
+      // 1. Clear old/expired profiles
+      cmds.push({
+        path: '/tool/user-manager/user/clear-profiles',
+        args: [`=numbers=${id || username}`],
+      });
+      // 2. Reset real consumption counters (download-used, upload-used, uptime-used -> 0)
+      cmds.push({
+        path: '/tool/user-manager/user/reset-counters',
+        args: [`=numbers=${id || username}`],
+      });
+      // 3. Ensure account is enabled
+      if (id) {
+        cmds.push({
+          path: '/tool/user-manager/user/set',
+          args: [`=.id=${id}`, '=disabled=no'],
+        });
+      }
+      // 4. Create & activate new/renewed profile immediately
+      cmds.push({
+        path: '/tool/user-manager/user/create-and-activate-profile',
+        args: [
+          `=customer=${group || cfg.username}`,
+          `=numbers=${username || id}`,
+          `=profile=${profile}`,
+        ],
+      });
+    }
+    message = `تم تجديد الباقة (${profile}) وتصفير العدادات وتفعيلها بنجاح.`;
   } else if (action === 'generate_vouchers') {
     const count = Math.max(1, Math.min(50, Number(params.count || 5)));
     const prefix = sanitizeParam(params.prefix || 'MNA-', 12);
@@ -1076,11 +1192,309 @@ export async function nativeExecuteUserManagerAction(
   }
 
   const results = await runNativeBatch(mkCfg, cmds);
-  if (!results[0]?.ok) {
-    throw new Error(results[0]?.error || 'رفض اليوزر مانجر تنفيذ التعديل.');
+  // For renew_package on v6, clear-profiles (index 0) is non-fatal if user had no previous profile;
+  // check the critical activation/reset step instead.
+  const criticalResult =
+    action === 'renew_package' ? results[results.length - 1] : results[0];
+  if (!criticalResult?.ok) {
+    // Fallback for v6 reset_counters using username if .id was rejected
+    const fallbackUser = sanitizeParam(params.name || params.username, 64);
+    if (version === 'v6' && action === 'reset_counters' && fallbackUser && fallbackUser !== id) {
+      const retry = await runNativeBatch(mkCfg, [
+        { path: '/tool/user-manager/user/reset-counters', args: [`=numbers=${fallbackUser}`] },
+      ]);
+      if (!retry[0]?.ok) {
+        throw new Error(retry[0]?.error || criticalResult?.error || 'رفض اليوزر مانجر تصفير العدادات.');
+      }
+    } else {
+      throw new Error(criticalResult?.error || 'رفض اليوزر مانجر تنفيذ التعديل.');
+    }
   }
+
+  // Disconnect active PPPoE / Hotspot / UM sessions on renew, reset_counters, or profile renewal
+  const targetUsername = sanitizeParam(params.name || params.username, 64);
+  const shouldKick =
+    Boolean(targetUsername) &&
+    ((action === 'renew_package' && params.disconnectSession !== false) ||
+      (action === 'reset_counters' && params.disconnectSession !== false) ||
+      ((action === 'edit_user' || action === 'update_user') && Boolean(params.renewOnProfileChange)));
+
+  if (shouldKick) {
+    try {
+      const sessionScan = await runNativeBatch(mkCfg, [
+        { path: '/ppp/active/print' },
+        { path: '/ip/hotspot/active/print' },
+        { path: version === 'v7' ? '/user-manager/session/print' : '/tool/user-manager/session/print' },
+      ]);
+      const lowerUser = targetUsername.toLowerCase();
+      const kickCmds: NativeCommandSpec[] = [];
+      let kickedCount = 0;
+
+      for (const row of sessionScan[0]?.rows ?? []) {
+        const sid = row['.id'];
+        if (sid && String(row.name || '').trim().toLowerCase() === lowerUser) {
+          kickCmds.push({ path: '/ppp/active/remove', args: [`=.id=${sid}`] });
+          kickedCount += 1;
+        }
+      }
+      for (const row of sessionScan[1]?.rows ?? []) {
+        const sid = row['.id'];
+        if (sid && String(row.user || '').trim().toLowerCase() === lowerUser) {
+          kickCmds.push({ path: '/ip/hotspot/active/remove', args: [`=.id=${sid}`] });
+          kickedCount += 1;
+        }
+      }
+      for (const row of sessionScan[2]?.rows ?? []) {
+        const sid = row['.id'];
+        const isActive = parseBool(row.active) || !row.ended;
+        if (sid && isActive && String(row.user || '').trim().toLowerCase() === lowerUser) {
+          kickCmds.push({
+            path: version === 'v7' ? '/user-manager/session/close-session' : '/tool/user-manager/session/close-session',
+            args: [`=.id=${sid}`],
+          });
+        }
+      }
+
+      if (kickCmds.length > 0) {
+        await runNativeBatch(mkCfg, kickCmds).catch(() => undefined);
+      }
+      if (kickedCount > 0 && action === 'renew_package') {
+        const profName = sanitizeParam(params.profile, 64);
+        message = `تم تجديد الباقة (${profName}) وتصفير العدادات وفصل ${kickedCount} جلسة نشطة ليبدأ العد فوراً.`;
+      } else if (kickedCount > 0 && action === 'reset_counters') {
+        message = `تم تصفير العدادات وفصل ${kickedCount} جلسة نشطة ليبدأ العد من الصفر.`;
+      }
+    } catch {
+      // Non-fatal: user may not have an active session right now
+    }
+  }
+
   const snapshot = await nativeFetchUserManagerSnapshot(cfg, version);
   return { message, generated, snapshot };
+}
+
+/**
+ * Persists one or more subscribers (phone, owner name, location, comment, password, enabled)
+ * directly to MikroTik User Manager (v6 or v7) over native Android TCP sockets.
+ */
+export async function nativeSyncSubscribersToUserManager(
+  cfg: NativeUserManConfig,
+  subscribers: UserManUpsertSubscriberInput[]
+): Promise<{
+  version: 'v6' | 'v7';
+  updated: number;
+  created: number;
+  failed: number;
+  errors: string[];
+  message: string;
+}> {
+  let version: 'v6' | 'v7' = cfg.preferredVersion === 'v7' ? 'v7' : 'v6';
+  let mkCfg = toUserManMkConfig(cfg, version);
+
+  if (cfg.preferredVersion === 'auto') {
+    const probe = await runNativeBatch(toUserManMkConfig(cfg, 'v7'), [
+      { path: '/user-manager/user/print' },
+      { path: '/tool/user-manager/user/print' },
+    ]);
+    if (probe[0]?.ok) {
+      version = 'v7';
+    } else if (probe[1]?.ok) {
+      version = 'v6';
+    } else {
+      throw new Error(probe[1]?.error || probe[0]?.error || 'تعذر الاتصال باليوزر مانجر على الميكروتيك.');
+    }
+    mkCfg = toUserManMkConfig(cfg, version);
+  }
+
+  const readBatch = await runNativeBatch(mkCfg, [
+    { path: version === 'v7' ? '/user-manager/user/print' : '/tool/user-manager/user/print' },
+    { path: version === 'v7' ? '/user-manager/profile/print' : '/tool/user-manager/profile/print' },
+  ]);
+
+  if (!readBatch[0]?.ok) {
+    throw new Error(readBatch[0]?.error || 'تعذر قراءة قائمة المشتركين من اليوزر مانجر.');
+  }
+
+  const existingRows = readBatch[0].rows ?? [];
+  const profileRows = readBatch[1]?.rows ?? [];
+
+  const byUsername = new Map<string, Record<string, string>>();
+  let detectedCustomer = cfg.username || 'admin';
+  for (const row of existingRows) {
+    const uname = String(row.username || row.name || '').trim();
+    if (uname) byUsername.set(uname.toLowerCase(), row);
+    if (version === 'v6' && row.customer && String(row.customer).trim()) {
+      detectedCustomer = String(row.customer).trim();
+    }
+  }
+
+  const validProfiles = new Set(
+    profileRows.map((p) => String(p.name || '').trim()).filter(Boolean)
+  );
+
+  let updated = 0;
+  let created = 0;
+  let failed = 0;
+  const errors: string[] = [];
+
+  for (const sub of subscribers) {
+    const targetName = sanitizeParam(sub.umUsername, 64);
+    if (!targetName) continue;
+
+    const prevName = sanitizeParam(sub.previousUsername, 64);
+    const existing =
+      byUsername.get(targetName.toLowerCase()) ||
+      (prevName ? byUsername.get(prevName.toLowerCase()) : undefined);
+
+    const split =
+      sub.firstName !== undefined || sub.lastName !== undefined
+        ? {
+            firstName: sanitizeParam(sub.firstName, 64),
+            lastName: sanitizeParam(sub.lastName, 64),
+          }
+        : splitFullNameForUserMan(sub.fullName);
+    const phone = sanitizeParam(sub.phone, 40);
+    const location = sanitizeParam(sub.location, 80);
+    const comment = sanitizeParam(sub.comment, 180);
+    const password = sanitizeParam(sub.umPassword, 64);
+    const profileName = sanitizeParam(sub.profile, 64);
+    const hasValidProfile = Boolean(profileName && validProfiles.has(profileName));
+
+    try {
+      if (existing) {
+        const foundId = String(existing['.id'] || '');
+        const existingUsername = String(existing.username || existing.name || targetName);
+        if (version === 'v6') {
+          const baseArgs = [
+            `=first-name=${split.firstName}`,
+            `=last-name=${split.lastName}`,
+            `=phone=${phone}`,
+            `=location=${location}`,
+            `=comment=${comment}`,
+          ];
+          if (password && password !== String(existing.password || '')) {
+            baseArgs.push(`=password=${password}`);
+          }
+          if (sub.enabled !== undefined) {
+            baseArgs.push(`=disabled=${sub.enabled ? 'no' : 'yes'}`);
+          }
+          if (existingUsername.toLowerCase() !== targetName.toLowerCase()) {
+            baseArgs.push(`=username=${targetName}`);
+          }
+          const primaryRef = foundId ? `=.id=${foundId}` : `=numbers=${existingUsername}`;
+          const res = await runNativeBatch(mkCfg, [
+            { path: '/tool/user-manager/user/set', args: [primaryRef, ...baseArgs] },
+          ]);
+          if (!res[0]?.ok) {
+            const retry = await runNativeBatch(mkCfg, [
+              { path: '/tool/user-manager/user/set', args: [`=numbers=${existingUsername}`, ...baseArgs] },
+            ]);
+            if (!retry[0]?.ok) {
+              throw new Error(retry[0]?.error || res[0]?.error || 'تعذر تحديث المشترك.');
+            }
+          }
+        } else {
+          const v7Comment = formatV7UserComment({
+            fullName: sub.fullName || [split.firstName, split.lastName].filter(Boolean).join(' '),
+            phone,
+            location,
+            comment,
+          });
+          const args = [`=.id=${foundId}`, `=comment=${v7Comment}`];
+          if (password && password !== String(existing.password || '')) {
+            args.push(`=password=${password}`);
+          }
+          if (sub.enabled !== undefined) {
+            args.push(`=disabled=${sub.enabled ? 'no' : 'yes'}`);
+          }
+          if (existingUsername.toLowerCase() !== targetName.toLowerCase()) {
+            args.push(`=name=${targetName}`);
+          }
+          const res = await runNativeBatch(mkCfg, [{ path: '/user-manager/user/set', args }]);
+          if (!res[0]?.ok) {
+            throw new Error(res[0]?.error || 'تعذر تحديث المشترك.');
+          }
+        }
+        updated += 1;
+      } else {
+        const finalPass = password || targetName;
+        if (version === 'v6') {
+          const addArgs = [
+            `=customer=${detectedCustomer}`,
+            `=username=${targetName}`,
+            `=password=${finalPass}`,
+            `=shared-users=${Math.max(1, Math.min(50, Number(sub.sharedUsers || 1)))}`,
+            ...(split.firstName ? [`=first-name=${split.firstName}`] : []),
+            ...(split.lastName ? [`=last-name=${split.lastName}`] : []),
+            ...(phone ? [`=phone=${phone}`] : []),
+            ...(location ? [`=location=${location}`] : []),
+            ...(comment ? [`=comment=${comment}`] : []),
+            ...(sub.enabled === false ? ['=disabled=yes'] : []),
+          ];
+          const addCmds: NativeCommandSpec[] = [
+            { path: '/tool/user-manager/user/add', args: addArgs },
+          ];
+          if (hasValidProfile) {
+            addCmds.push({
+              path: '/tool/user-manager/user/create-and-activate-profile',
+              args: [
+                `=customer=${detectedCustomer}`,
+                `=numbers=${targetName}`,
+                `=profile=${profileName}`,
+              ],
+            });
+          }
+          const res = await runNativeBatch(mkCfg, addCmds);
+          if (!res[0]?.ok) {
+            throw new Error(res[0]?.error || 'تعذر إضافة المشترك.');
+          }
+        } else {
+          const v7Comment = formatV7UserComment({
+            fullName: sub.fullName || [split.firstName, split.lastName].filter(Boolean).join(' '),
+            phone,
+            location,
+            comment,
+          });
+          const addArgs = [
+            `=name=${targetName}`,
+            `=password=${finalPass}`,
+            '=group=default',
+            `=shared-users=${Math.max(1, Math.min(50, Number(sub.sharedUsers || 1)))}`,
+            ...(v7Comment ? [`=comment=${v7Comment}`] : []),
+            ...(sub.enabled === false ? ['=disabled=yes'] : []),
+          ];
+          const addCmds: NativeCommandSpec[] = [
+            { path: '/user-manager/user/add', args: addArgs },
+          ];
+          if (hasValidProfile) {
+            addCmds.push({
+              path: '/user-manager/user-profile/add',
+              args: [`=user=${targetName}`, `=profile=${profileName}`],
+            });
+          }
+          const res = await runNativeBatch(mkCfg, addCmds);
+          if (!res[0]?.ok) {
+            throw new Error(res[0]?.error || 'تعذر إضافة المشترك.');
+          }
+        }
+        created += 1;
+      }
+    } catch (err) {
+      failed += 1;
+      errors.push(`${targetName}: ${err instanceof Error ? err.message : 'خطأ غير معروف'}`);
+    }
+  }
+
+  const parts: string[] = [];
+  if (updated > 0) parts.push(`تحديث ${updated}`);
+  if (created > 0) parts.push(`إضافة ${created}`);
+  if (failed > 0) parts.push(`فشل ${failed}`);
+  const message =
+    parts.length > 0
+      ? `تم حفظ البيانات مباشرة في اليوزر مانجر بالميكروتيك (${parts.join(' · ')}).`
+      : 'لا توجد تعديلات لحفظها في اليوزر مانجر.';
+
+  return { version, updated, created, failed, errors, message };
 }
 
 // =========================================================================

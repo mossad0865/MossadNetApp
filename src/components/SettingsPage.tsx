@@ -1,20 +1,30 @@
 import React, { useEffect, useState } from 'react';
-import { Save, ShieldCheck, Wrench } from 'lucide-react';
+import { MailPlus, Save, ShieldCheck, Trash2, UserCheck, Users, Wrench } from 'lucide-react';
 import { useNetWatch } from '../context/NetWatchContext';
 import type { NetworkSettings } from '../types/netwatch';
 
 export const SettingsPage: React.FC = () => {
   const {
+    user,
     settings,
     devices,
     isAdmin,
+    teamUsers,
+    adminInvites,
     saveSettings,
     toggleMaintenance,
+    inviteAdminEmail,
+    revokeAdminInvite,
+    setTeamUserRole,
   } = useNetWatch();
 
   const [form, setForm] = useState<NetworkSettings>(settings);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteNote, setInviteNote] = useState('');
+  const [inviting, setInviting] = useState(false);
+  const [teamErr, setTeamErr] = useState<string | null>(null);
 
   useEffect(() => {
     setForm(settings);
@@ -279,6 +289,192 @@ export const SettingsPage: React.FC = () => {
           </div>
         )}
       </form>
+
+      {/* Shared Admin Team Management (Multi-Account Shared Network) */}
+      {isAdmin && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
+            <div className="flex items-center gap-2">
+              <Users className="w-4 h-4 text-sky-500" />
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  حسابات الإدارة المشتركة (نفس الشبكة بدون تكرار)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  أضف بريد أي حساب Firebase آخر ليشاركك إدارة نفس الأجهزة وبوابة العملاء والإعدادات تلقائياً.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {teamErr && (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+            >
+              {teamErr}
+            </div>
+          )}
+
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setTeamErr(null);
+              if (!inviteEmail.trim()) return;
+              setInviting(true);
+              try {
+                await inviteAdminEmail(inviteEmail, inviteNote);
+                setInviteEmail('');
+                setInviteNote('');
+                setNotice('تم اعتماد حساب الإدارة المشترك بنجاح. سيحصل على صلاحية الإدارة الكاملة فور تسجيل الدخول وتأكيد بريده.');
+              } catch (err) {
+                setTeamErr(err instanceof Error ? err.message : 'تعذر إضافة البريد.');
+              } finally {
+                setInviting(false);
+              }
+            }}
+            className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
+          >
+            <div className="md:col-span-5 space-y-1">
+              <label htmlFor="admin-invite-email" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                البريد الإلكتروني لحساب Firebase الثاني
+              </label>
+              <input
+                id="admin-invite-email"
+                type="email"
+                dir="ltr"
+                required
+                value={inviteEmail}
+                onChange={(e) => setInviteEmail(e.target.value)}
+                placeholder="partner@gmail.com"
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
+              />
+            </div>
+            <div className="md:col-span-4 space-y-1">
+              <label htmlFor="admin-invite-note" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                ملاحظة (اختياري)
+              </label>
+              <input
+                id="admin-invite-note"
+                type="text"
+                value={inviteNote}
+                onChange={(e) => setInviteNote(e.target.value)}
+                placeholder="مثال: أدمن الفترة المسائية"
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="md:col-span-3">
+              <button
+                type="submit"
+                disabled={inviting}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+              >
+                <MailPlus className="w-4 h-4" />
+                {inviting ? 'جاري الاعتماد...' : 'اعتماد كمدير شبكة'}
+              </button>
+            </div>
+          </form>
+
+          {/* Approved Admin Email Allowlist */}
+          {adminInvites.length > 0 && (
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                البريد المعتمد للإدارة المشتركة ({adminInvites.length})
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {adminInvites.map((inv) => (
+                  <div
+                    key={inv.email}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20 px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-mono-num font-bold text-slate-900 dark:text-white truncate" dir="ltr">
+                        {inv.email}
+                      </div>
+                      {inv.note && (
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {inv.note}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      aria-label={`إزالة ${inv.email}`}
+                      onClick={() => revokeAdminInvite(inv.email)}
+                      className="p-1.5 rounded text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Registered Dashboard Accounts */}
+          {teamUsers.length > 0 && (
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                الحسابات المسجّلة في النظام ({teamUsers.length})
+              </div>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden">
+                {teamUsers.map((member) => {
+                  const isSelf = member.uid === user?.uid;
+                  return (
+                    <div
+                      key={member.uid}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs bg-white dark:bg-slate-900"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                          <span>{member.displayName || member.email}</span>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                              member.role === 'admin'
+                                ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {member.role === 'admin' ? 'مدير (Admin)' : 'مشاهد (Viewer)'}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono-num text-slate-500" dir="ltr">
+                          {member.email}
+                        </div>
+                      </div>
+                      {!isSelf && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const nextRole = member.role === 'admin' ? 'viewer' : 'admin';
+                            await setTeamUserRole(member.uid, nextRole);
+                            setNotice(
+                              nextRole === 'admin'
+                                ? `تمت ترقية ${member.email} إلى مدير شبكة مشترك.`
+                                : `تم تحويل ${member.email} إلى صلاحية مشاهد فقط.`
+                            );
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold cursor-pointer"
+                        >
+                          <UserCheck className="w-3.5 h-3.5 text-sky-500" />
+                          {member.role === 'admin' ? 'تحويل لمشاهد' : 'ترقية لمدير'}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3 flex items-start gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <ShieldCheck className="w-4 h-4 text-sky-500 shrink-0 mt-0.5" />
+            <span>
+              عند دخول أي حساب إدارة جديد، تُسحب عناوين الميكروتيك واليوزر مانجر وقاعدة الأجهزة والمشتركين تلقائياً من السحابة بدون أي تكرار، بينما تبقى كلمة مرور الراوتر محلية على كل جهاز فقط للأمان.
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Per-device Maintenance Mode */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">

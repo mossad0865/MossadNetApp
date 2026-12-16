@@ -106,6 +106,9 @@ jobs:
 
       - name: Build web bundle (Vite)
         env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          ANDROID_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          VITE_GITHUB_REPO: ${{ github.repository }}
           VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || 'https://ais-pre-ttwff3gpl6fmdaxupeuvh2-132102761216.europe-west1.run.app' }}
         run: npm run build
 
@@ -189,6 +192,8 @@ jobs:
         shell: bash
         env:
           APP_VERSION: ${{ steps.meta.outputs.version }}
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
+          VITE_GITHUB_REPO: ${{ github.repository }}
         run: |
           npm run build
           node scripts/prepare-desktop.mjs
@@ -239,8 +244,31 @@ jobs:
           name: Mossad-Net-Windows-EXE
           path: release-assets
 
-      - name: List release assets
-        run: ls -lh release-assets/
+      - name: Generate latest-update.json manifest for automatic in-app updates
+        shell: bash
+        env:
+          REL_TAG: ${{ needs.build-android-apk.outputs.tag }}
+          REL_VERSION: ${{ needs.build-android-apk.outputs.version }}
+          REL_VERSION_CODE: ${{ needs.build-android-apk.outputs.version_code }}
+          REL_SHA256: ${{ needs.build-android-apk.outputs.apk_sha256 }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cat > release-assets/latest-update.json <<EOF
+          {
+            "app": "Mossad Net",
+            "repo": "${GH_REPO}",
+            "tag": "${REL_TAG}",
+            "version": "${REL_VERSION}",
+            "versionCode": ${REL_VERSION_CODE},
+            "apkSha256": "${REL_SHA256}",
+            "apkUrl": "https://github.com/${GH_REPO}/releases/download/${REL_TAG}/Mossad-Net.apk",
+            "exeUrl": "https://github.com/${GH_REPO}/releases/download/${REL_TAG}/Mossad-Net-Win7-32bit-Setup.exe",
+            "portableExeUrl": "https://github.com/${GH_REPO}/releases/download/${REL_TAG}/Mossad-Net-Win7-32bit-Portable.exe",
+            "publishedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+          cat release-assets/latest-update.json
+          ls -lh release-assets/
 
       - name: Publish unified GitHub Release (Android APK + Windows 7 32-bit/64-bit EXE)
         uses: softprops/action-gh-release@v2

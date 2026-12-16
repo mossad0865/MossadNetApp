@@ -14,13 +14,14 @@ if (!fs.existsSync(androidDir)) {
   process.exit(1);
 }
 
-// 1. Patch AndroidManifest.xml with network permissions and cleartext LAN support
+// 1. Patch AndroidManifest.xml with network + in-app APK install permissions and cleartext LAN support
 if (fs.existsSync(manifestPath)) {
   let manifest = fs.readFileSync(manifestPath, 'utf8');
   const requiredPerms = [
     'android.permission.INTERNET',
     'android.permission.ACCESS_NETWORK_STATE',
     'android.permission.ACCESS_WIFI_STATE',
+    'android.permission.REQUEST_INSTALL_PACKAGES',
   ];
   for (const perm of requiredPerms) {
     if (!manifest.includes(perm)) {
@@ -37,7 +38,32 @@ if (fs.existsSync(manifestPath)) {
     );
   }
   fs.writeFileSync(manifestPath, manifest, 'utf8');
-  console.log('Patched AndroidManifest.xml');
+  console.log('Patched AndroidManifest.xml (network + REQUEST_INSTALL_PACKAGES)');
+}
+
+// 1b. Ensure FileProvider file_paths.xml exposes cache/updates/ for in-app APK self-update
+const xmlDir = path.join(resDir, 'xml');
+const filePathsXml = path.join(xmlDir, 'file_paths.xml');
+fs.mkdirSync(xmlDir, { recursive: true });
+if (fs.existsSync(filePathsXml)) {
+  let xml = fs.readFileSync(filePathsXml, 'utf8');
+  if (!xml.includes('name="updates"')) {
+    xml = xml.replace(
+      '</paths>',
+      '    <cache-path name="updates" path="updates/" />\n</paths>'
+    );
+    fs.writeFileSync(filePathsXml, xml, 'utf8');
+    console.log('Added updates cache-path to res/xml/file_paths.xml');
+  }
+} else {
+  const defaultXml = `<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <external-path name="my_images" path="." />
+    <cache-path name="updates" path="updates/" />
+</paths>
+`;
+  fs.writeFileSync(filePathsXml, defaultXml, 'utf8');
+  console.log('Created res/xml/file_paths.xml with updates cache-path');
 }
 
 // 2. Ensure Android app display name is Mossad Net

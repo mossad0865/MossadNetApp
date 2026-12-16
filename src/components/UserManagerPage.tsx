@@ -77,7 +77,7 @@ function generateLocalDemoVouchers(
 }
 
 export const UserManagerPage: React.FC = () => {
-  const { portalConfig, syncPortalProfilesBatch, adminVault, saveAdminVault } = useNetWatch();
+  const { portalConfig, syncPortalProfilesBatch, savePortalProfile, adminVault, saveAdminVault } = useNetWatch();
 
   // Connection form state (pre-filled automatically from local device vault)
   const [url, setUrl] = useState(
@@ -141,6 +141,12 @@ export const UserManagerPage: React.FC = () => {
   const [uProfile, setUProfile] = useState('');
   const [uShared, setUShared] = useState('1');
   const [uComment, setUComment] = useState('');
+  const [uRenewOnProfileChange, setURenewOnProfileChange] = useState(true);
+
+  // Quick Renew Package Modal
+  const [renewTarget, setRenewTarget] = useState<UserManUser | null>(null);
+  const [renewProfile, setRenewProfile] = useState('');
+  const [renewDisconnect, setRenewDisconnect] = useState(true);
 
   // Batch Voucher Modal
   const [voucherModalOpen, setVoucherModalOpen] = useState(false);
@@ -445,34 +451,49 @@ export const UserManagerPage: React.FC = () => {
             return { ...prev, users: [nextUser, ...prev.users] };
           }
           if (action === 'update_user') {
+            let targetUsername = String(params.name || '').trim();
+            let shouldDisconnect = false;
+            const nextUsers = prev.users.map((u) => {
+              if (u.id !== params.id) return u;
+              targetUsername = u.name;
+              const fn = params.firstName !== undefined ? String(params.firstName).trim() : u.firstName || '';
+              const ln = params.lastName !== undefined ? String(params.lastName).trim() : u.lastName || '';
+              const cm = params.comment !== undefined ? String(params.comment).trim() : u.comment;
+              const full = [fn, ln].filter(Boolean).join(' ').trim() || cm || u.fullName || '';
+              const nextProfile = params.profile ? String(params.profile) : u.profile;
+              const profObj = prev.profiles.find((p) => p.name === nextProfile);
+              const didRenew = Boolean(params.renewOnProfileChange && nextProfile && nextProfile !== u.profile);
+              if (didRenew) shouldDisconnect = true;
+              return {
+                ...u,
+                password: params.password ? String(params.password) : u.password,
+                firstName: fn,
+                lastName: ln,
+                fullName: full,
+                phone: params.phone !== undefined ? String(params.phone) : u.phone,
+                location: params.location !== undefined ? String(params.location) : u.location,
+                group: params.group ? String(params.group) : u.group,
+                profile: nextProfile,
+                sharedUsers: params.sharedUsers !== undefined ? Number(params.sharedUsers) : u.sharedUsers,
+                comment: cm,
+                disabled: didRenew ? false : u.disabled,
+                state: didRenew ? 'active' : u.state,
+                uptimeUsed: didRenew ? '0s' : u.uptimeUsed,
+                downloadUsed: didRenew ? 0 : u.downloadUsed,
+                uploadUsed: didRenew ? 0 : u.uploadUsed,
+                rateLimit: profObj?.rateLimit || u.rateLimit,
+                transferLimit: profObj?.transferLimit ?? u.transferLimit,
+                downloadLimit: profObj?.downloadLimit ?? u.downloadLimit,
+                uploadLimit: profObj?.uploadLimit ?? u.uploadLimit,
+                uptimeLimit: profObj?.uptimeLimit || profObj?.validity || u.uptimeLimit,
+              };
+            });
             return {
               ...prev,
-              users: prev.users.map((u) => {
-                if (u.id !== params.id) return u;
-                const fn = params.firstName !== undefined ? String(params.firstName).trim() : u.firstName || '';
-                const ln = params.lastName !== undefined ? String(params.lastName).trim() : u.lastName || '';
-                const cm = params.comment !== undefined ? String(params.comment).trim() : u.comment;
-                const full = [fn, ln].filter(Boolean).join(' ').trim() || cm || u.fullName || '';
-                const nextProfile = params.profile ? String(params.profile) : u.profile;
-                const profObj = prev.profiles.find((p) => p.name === nextProfile);
-                return {
-                  ...u,
-                  password: params.password ? String(params.password) : u.password,
-                  firstName: fn,
-                  lastName: ln,
-                  fullName: full,
-                  phone: params.phone !== undefined ? String(params.phone) : u.phone,
-                  location: params.location !== undefined ? String(params.location) : u.location,
-                  group: params.group ? String(params.group) : u.group,
-                  profile: nextProfile,
-                  sharedUsers: params.sharedUsers !== undefined ? Number(params.sharedUsers) : u.sharedUsers,
-                  comment: cm,
-                  rateLimit: profObj?.rateLimit || u.rateLimit,
-                  transferLimit: profObj?.transferLimit ?? u.transferLimit,
-                  downloadLimit: profObj?.downloadLimit ?? u.downloadLimit,
-                  uploadLimit: profObj?.uploadLimit ?? u.uploadLimit,
-                };
-              }),
+              users: nextUsers,
+              sessions: shouldDisconnect && targetUsername
+                ? prev.sessions.filter((s) => s.user.toLowerCase() !== targetUsername.toLowerCase())
+                : prev.sessions,
             };
           }
           if (action === 'toggle_user') {
@@ -485,11 +506,49 @@ export const UserManagerPage: React.FC = () => {
             };
           }
           if (action === 'reset_counters') {
+            const targetUser = prev.users.find((u) => u.id === params.id || (params.name && u.name === params.name));
+            const disconnect = params.disconnectSession !== false;
             return {
               ...prev,
               users: prev.users.map((u) =>
-                u.id === params.id ? { ...u, uptimeUsed: '0s', downloadUsed: 0, uploadUsed: 0 } : u
+                u.id === params.id || (params.name && u.name === params.name)
+                  ? { ...u, uptimeUsed: '0s', downloadUsed: 0, uploadUsed: 0 }
+                  : u
               ),
+              sessions:
+                disconnect && targetUser
+                  ? prev.sessions.filter((s) => s.user.toLowerCase() !== targetUser.name.toLowerCase())
+                  : prev.sessions,
+            };
+          }
+          if (action === 'renew_package') {
+            const targetUser = prev.users.find((u) => u.id === params.id || (params.name && u.name === params.name));
+            const nextProfile = String(params.profile || targetUser?.profile || '').trim();
+            const profObj = prev.profiles.find((p) => p.name === nextProfile);
+            const disconnect = params.disconnectSession !== false;
+            return {
+              ...prev,
+              users: prev.users.map((u) => {
+                if (u.id !== params.id && !(params.name && u.name === params.name)) return u;
+                return {
+                  ...u,
+                  profile: nextProfile || u.profile,
+                  disabled: false,
+                  state: 'active',
+                  uptimeUsed: '0s',
+                  downloadUsed: 0,
+                  uploadUsed: 0,
+                  rateLimit: profObj?.rateLimit || u.rateLimit,
+                  transferLimit: profObj?.transferLimit ?? u.transferLimit,
+                  downloadLimit: profObj?.downloadLimit ?? u.downloadLimit,
+                  uploadLimit: profObj?.uploadLimit ?? u.uploadLimit,
+                  uptimeLimit: profObj?.uptimeLimit || profObj?.validity || u.uptimeLimit,
+                };
+              }),
+              sessions:
+                disconnect && targetUser
+                  ? prev.sessions.filter((s) => s.user.toLowerCase() !== targetUser.name.toLowerCase())
+                  : prev.sessions,
             };
           }
           if (action === 'delete_user') {
@@ -538,9 +597,28 @@ export const UserManagerPage: React.FC = () => {
           }
           return prev;
         });
-        showToast('تم تنفيذ التعديل في اليوزر مانجر بنجاح.');
+        if (action === 'renew_package') {
+          showToast('تم تجديد الباقة وتصفير عدادات التحميل والرفع وفصل الجلسة بنجاح.');
+        } else if (action === 'reset_counters') {
+          showToast('تم تصفير عدادات التحميل والرفع وفصل الجلسة النشطة.');
+        } else {
+          showToast('تم تنفيذ التعديل في اليوزر مانجر بنجاح.');
+        }
         return { generated };
       }
+
+      const syncAffectedSubscriberToPortal = (nextSnap: UserManSnapshot | undefined) => {
+        if (!nextSnap) return;
+        if (action !== 'renew_package' && action !== 'reset_counters' && action !== 'update_user' && action !== 'add_user') return;
+        const targetId = String(params.id || '').trim();
+        const targetName = String(params.name || '').trim().toLowerCase();
+        const freshUser = nextSnap.users.find(
+          (u) => (targetId && u.id === targetId) || (targetName && u.name.toLowerCase() === targetName)
+        );
+        if (freshUser) {
+          void savePortalProfile(buildPortalProfileFromUserMan(freshUser, nextSnap, portalConfig));
+        }
+      };
 
       if (nativeSession) {
         const res = await nativeExecuteUserManagerAction(
@@ -550,6 +628,7 @@ export const UserManagerPage: React.FC = () => {
           params
         );
         setSnapshot(res.snapshot);
+        syncAffectedSubscriberToPortal(res.snapshot);
         showToast(res.message);
         return { generated: res.generated };
       }
@@ -567,6 +646,7 @@ export const UserManagerPage: React.FC = () => {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'تعذر تنفيذ الإجراء في اليوزر مانجر.');
       setSnapshot(data.snapshot);
+      syncAffectedSubscriberToPortal(data.snapshot);
       showToast(data.message || 'تم تنفيذ التعديل بنجاح.');
       return { generated: data.generated };
     } catch (err) {
@@ -604,7 +684,14 @@ export const UserManagerPage: React.FC = () => {
     setUProfile(user.profile);
     setUShared(String(user.sharedUsers));
     setUComment(user.comment);
+    setURenewOnProfileChange(true);
     setUserModalOpen(true);
+  };
+
+  const openRenewModal = (user: UserManUser) => {
+    setRenewTarget(user);
+    setRenewProfile(user.profile || snapshot?.profiles[0]?.name || '');
+    setRenewDisconnect(true);
   };
 
   const exportCsv = (rows: Array<Array<string | number>>, filename: string) => {
@@ -1152,6 +1239,16 @@ export const UserManagerPage: React.FC = () => {
                             <div className="flex items-center gap-1.5">
                               <button
                                 type="button"
+                                aria-label={`تجديد باقة ${u.name}`}
+                                disabled={busyKey === `ren-${u.id}`}
+                                onClick={() => openRenewModal(u)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-emerald-300 dark:border-emerald-800 bg-emerald-50/80 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 font-semibold cursor-pointer"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                                تجديد الباقة
+                              </button>
+                              <button
+                                type="button"
                                 aria-label={`تفاصيل ${u.name}`}
                                 onClick={() => setSelectedUserId(u.id)}
                                 className="inline-flex items-center gap-1 px-2 py-1 rounded border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50 font-semibold cursor-pointer"
@@ -1181,7 +1278,13 @@ export const UserManagerPage: React.FC = () => {
                                 aria-label={`تصفير استهلاك ${u.name}`}
                                 title="تصفير العداد"
                                 disabled={busyKey === `rst-${u.id}`}
-                                onClick={() => runAction('reset_counters', { id: u.id }, `rst-${u.id}`)}
+                                onClick={() =>
+                                  runAction(
+                                    'reset_counters',
+                                    { id: u.id, name: u.name, disconnectSession: true },
+                                    `rst-${u.id}`
+                                  )
+                                }
                                 className="p-1.5 rounded border border-slate-200 dark:border-slate-700 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40 cursor-pointer"
                               >
                                 <RotateCcw className="w-3.5 h-3.5" />
@@ -1479,6 +1582,7 @@ export const UserManagerPage: React.FC = () => {
                       location: uLocation.trim(),
                       group: uGroup.trim(),
                       profile: uProfile,
+                      renewOnProfileChange: Boolean(uProfile && uProfile !== editingUser.profile && uRenewOnProfileChange),
                       sharedUsers: Number(uShared) || 1,
                       comment: uComment.trim(),
                     },
@@ -1624,12 +1728,157 @@ export const UserManagerPage: React.FC = () => {
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 />
               </div>
+              {editingUser && uProfile && uProfile !== editingUser.profile && (
+                <label className="flex items-start gap-2 rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50/60 dark:bg-emerald-950/30 p-2.5 text-xs text-emerald-900 dark:text-emerald-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={uRenewOnProfileChange}
+                    onChange={(e) => setURenewOnProfileChange(e.target.checked)}
+                    className="mt-0.5 rounded border-emerald-400 text-emerald-600"
+                  />
+                  <span>
+                    تصفير الاستهلاك ومسح الباقة القديمة وفصل الجلسة لتفعيل الباقة الجديدة (<strong dir="ltr">{uProfile}</strong>) فوراً
+                  </span>
+                </label>
+              )}
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" onClick={() => setUserModalOpen(false)} className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold">
                   إلغاء
                 </button>
                 <button type="submit" className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold cursor-pointer">
                   {editingUser ? 'حفظ التعديلات' : 'إضافة المشترك'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Quick Renew Package Modal (MikroTik v6 & v7 Atomic Renewal) */}
+      {renewTarget && snapshot && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65"
+          role="dialog"
+          aria-modal="true"
+          aria-label="تجديد باقة المشترك"
+          dir="rtl"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <RefreshCw className="w-4 h-4 text-emerald-500" />
+                تجديد الباقة وتصفير العدادات
+              </h3>
+              <button
+                type="button"
+                onClick={() => setRenewTarget(null)}
+                aria-label="إغلاق نافذة التجديد"
+                className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Subscriber Current Snapshot */}
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5 space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500">المشترك:</span>
+                <span className="font-bold text-slate-900 dark:text-white">
+                  {renewTarget.fullName || renewTarget.name}
+                  <span className="font-mono-num text-slate-400 mr-1.5" dir="ltr">
+                    @{renewTarget.name}
+                  </span>
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500">الاستهلاك الحالي:</span>
+                <span className="font-mono-num font-bold text-amber-600 dark:text-amber-400" dir="ltr">
+                  ↓ {formatBytes(renewTarget.downloadUsed)} / ↑ {formatBytes(renewTarget.uploadUsed)} · {renewTarget.uptimeUsed || '0s'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500">الباقة الحالية:</span>
+                <span className="font-mono-num font-semibold text-sky-600 dark:text-sky-400" dir="ltr">
+                  {renewTarget.profile || 'غير معينة'}
+                </span>
+              </div>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!renewProfile) return;
+                const target = renewTarget;
+                await runAction(
+                  'renew_package',
+                  {
+                    id: target.id,
+                    name: target.name,
+                    profile: renewProfile,
+                    group: target.group,
+                    disconnectSession: renewDisconnect,
+                  },
+                  `ren-${target.id}`
+                );
+                setRenewTarget(null);
+              }}
+              className="space-y-4"
+            >
+              <div>
+                <label htmlFor="um-renew-profile" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                  اختر الباقة المراد تجديدها / تفعيلها
+                </label>
+                <select
+                  id="um-renew-profile"
+                  required
+                  value={renewProfile}
+                  onChange={(e) => setRenewProfile(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                >
+                  {snapshot.profiles.map((p) => (
+                    <option key={p.id} value={p.name}>
+                      {p.name}
+                      {p.rateLimit ? ` (${p.rateLimit})` : ''}
+                      {p.validity ? ` · ${p.validity}` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={renewDisconnect}
+                  onChange={(e) => setRenewDisconnect(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-emerald-600"
+                />
+                <span>
+                  فصل الجلسة النشطة (PPPoE / Hotspot) فوراً ليُعيد الجهاز الاتصال ويبدأ العداد من الصفر مباشرة
+                </span>
+              </label>
+
+              <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/25 p-3 text-[11px] text-emerald-900 dark:text-emerald-200 space-y-1">
+                <div className="font-bold">سيتم تنفيذ الخطوات التالية على الميكروتيك:</div>
+                <div>1. مسح الباقة القديمة/المنتهية وتصفير عدادات التحميل والرفع والوقت إلى 0.</div>
+                <div>2. إنشاء وتفعيل الباقة المختارة وتنشيط الحساب تلقائياً.</div>
+                <div>3. فصل الجلسة النشطة وتحديث صفحة استهلاك العميل في بوابة المشتركين.</div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setRenewTarget(null)}
+                  className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  disabled={!renewProfile || busyKey === `ren-${renewTarget.id}`}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  {busyKey === `ren-${renewTarget.id}` ? 'جاري التجديد...' : 'تأكيد التجديد الآن'}
                 </button>
               </div>
             </form>
@@ -1647,8 +1896,11 @@ export const UserManagerPage: React.FC = () => {
           busyKey={busyKey}
           onClose={() => setSelectedUserId(null)}
           onEdit={(u) => openEditUserModal(u)}
+          onRenewPackage={(u) => openRenewModal(u)}
           onToggle={(u) => runAction('toggle_user', { id: u.id, disabled: !u.disabled }, `tog-${u.id}`)}
-          onResetCounters={(u) => runAction('reset_counters', { id: u.id }, `rst-${u.id}`)}
+          onResetCounters={(u) =>
+            runAction('reset_counters', { id: u.id, name: u.name, disconnectSession: true }, `rst-${u.id}`)
+          }
           onCloseSession={(sid) => runAction('close_session', { id: sid }, `cls-${sid}`)}
           onOpenCpe={(ip, label) => setCpeTarget({ ip, label })}
         />

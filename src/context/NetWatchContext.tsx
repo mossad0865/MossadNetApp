@@ -61,6 +61,7 @@ import {
   type LocalAdminVault,
 } from '../lib/adminVault';
 import { shouldThrottleRefreshOrder } from '../lib/customerSync';
+import { preservePortalMetadataOnPull } from '../lib/usermanMeta';
 import { createDemoUserManSnapshot } from '../data/mikrotikDemo';
 import {
   isNativeAndroidNetworkAvailable,
@@ -69,9 +70,27 @@ import {
   parseUserManUrlClient,
   type NativeUserManConfig,
 } from '../lib/nativeBridge';
+import {
+  canonicalSubscriberKey,
+  deduplicateDevicesByIp,
+  findDuplicatePortalProfiles,
+  findExistingDeviceByIp,
+  normalizeAdminInviteEmail,
+  planPortalBatchSync,
+} from '../lib/dedup';
+import {
+  BUILD_APP_VERSION,
+  BUILD_GITHUB_REPO,
+  DEFAULT_APP_UPDATE_POLICY,
+  normalizeGithubRepo,
+  normalizeSemver,
+  sanitizeReleaseUrl,
+} from '../lib/appUpdates';
 import type {
+  AdminInvite,
   AgentCommand,
   AgentHeartbeat,
+  AppUpdatePolicy,
   AuditEntry,
   BackupRecord,
   CommandType,
@@ -92,6 +111,7 @@ import { validateDeviceInput, type DeviceFormInput } from '../utils/metrics';
 const LOCAL_DEVICES_KEY = 'mousaad_local_devices_v1';
 const LOCAL_PORTAL_CONFIG_KEY = 'mousaad_portal_config_v1';
 const LOCAL_PORTAL_PROFILES_KEY = 'mousaad_portal_profiles_v1';
+const LOCAL_APP_UPDATE_POLICY_KEY = 'mousaad_app_update_policy_v1';
 
 function readLocalJson<T>(key: string, fallback: T): T {
   try {
@@ -148,6 +168,7 @@ function mapPortalProfileDoc(id: string, data: Record<string, unknown>): PortalP
     phone: String(data.phone ?? ''),
     fullName: String(data.fullName ?? data.umUsername ?? 'مشترك'),
     location: data.location ? String(data.location) : undefined,
+    comment: data.comment ? String(data.comment) : undefined,
     umUsername: String(data.umUsername ?? ''),
     umPassword: String(data.umPassword ?? ''),
     portalUrl: sanitizePortalUrl(String(data.portalUrl ?? DEFAULT_PORTAL_CONFIG.customerPortalUrl)),
@@ -195,6 +216,7 @@ function serializePortalProfileForFirestore(p: PortalProfile): Record<string, un
     updatedAt: serverTimestamp(),
   };
   if (p.location) payload.location = p.location.slice(0, 160);
+  if (p.comment) payload.comment = p.comment.slice(0, 200);
   if (p.wispName) payload.wispName = p.wispName.slice(0, 80);
   if (p.supportPhone) payload.supportPhone = p.supportPhone.slice(0, 32);
   if (p.price) payload.price = p.price.slice(0, 32);
@@ -257,8 +279,16 @@ export interface NetWatchContextValue {
   }>;
   logout: () => Promise<void>;
 
+  // Shared Admin Team & Deduplication state
+  teamUsers: UserProfile[];
+  adminInvites: AdminInvite[];
+  duplicatePortalCount: number;
+  duplicateDeviceCount: number;
+
   saveDevice: (input: DeviceFormInput, existingId?: string) => Promise<string>;
   deleteDevice: (deviceId: string) => Promise<void>;
+  deleteDevicesBulk: (deviceIds: string[]) => Promise<{ removed: number }>;
+  cleanupDuplicateDevices: () => Promise<{ removed: number }>;
   toggleMaintenance: (deviceId: string, enabled: boolean) => Promise<void>;
   dispatchCommand: (
     deviceId: string,
@@ -272,6 +302,11 @@ export interface NetWatchContextValue {
   applyLiveDeviceStates: (updates: Record<string, DeviceState>) => void;
   simulateAgentOfflineToggle: () => void;
 
+  // Shared Admin Team management
+  inviteAdminEmail: (email: string, note?: string) => Promise<void>;
+  revokeAdminInvite: (email: string) => Promise<void>;
+  setTeamUserRole: (uid: string, role: 'admin' | 'viewer') => Promise<void>;
+
   // Customer Portal admin operations
   savePortalConfig: (next: PortalConfig) => Promise<{ cloudSynced: boolean }>;
   savePortalProfile: (
@@ -280,8 +315,13 @@ export interface NetWatchContextValue {
   ) => Promise<{ cloudSynced: boolean }>;
   syncPortalProfilesBatch: (
     profiles: PortalProfile[]
-  ) => Promise<{ synced: number; cloudSynced: boolean }>;
+  ) => Promise<{ synced: number; added: number; updated: number; cleanedDuplicates: number; cloudSynced: boolean }>;
+  cleanupDuplicatePortalProfiles: () => Promise<{ removed: number; cloudSynced: boolean }>;
   deletePortalProfile: (accessKey: string) => Promise<void>;
+
+  // App Auto-Update & Version Gate Policy
+  appUpdatePolicy: AppUpdatePolicy;
+  saveAppUpdatePolicy: (next: AppUpdatePolicy) => Promise<{ cloudSynced: boolean }>;
 }
 
 const NetWatchContext = createContext<NetWatchContextValue | null>(null);
@@ -364,6 +404,29 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const fulfillingOrdersRef = useRef<Set<string>>(new Set());
 
   const [adminVault, setAdminVault] = useState<LocalAdminVault>(() => loadLocalAdminVault());
+  const [teamUsers, setTeamUsers] = useState<UserProfile[]>(() =>
+    mode === 'demo'
+      ? [
+          {
+            uid: 'demo-admin',
+            email: 'admin@netwatch.local',
+            displayName: 'مدير الشبكة (تجريبي)',
+            role: 'admin',
+          },
+        ]
+      : []
+  );
+  const [adminInvites, setAdminInvites] = useState<AdminInvite[]>([]);
+  const [appUpdatePolicy, setAppUpdatePolicy] = useState<AppUpdatePolicy>(() => {
+    const cached = readLocalJson<Partial<AppUpdatePolicy>>(LOCAL_APP_UPDATE_POLICY_KEY, {});
+    return {
+      ...DEFAULT_APP_UPDATE_POLICY,
+      ...cached,
+      githubRepo: (cached.githubRepo || BUILD_GITHUB_REPO || '').trim(),
+      latestVersion: normalizeSemver(cached.latestVersion) || BUILD_APP_VERSION,
+      minSupportedVersion: normalizeSemver(cached.minSupportedVersion) || '1.0.0',
+    };
+  });
 
   // Startup Firestore reachability check
   useEffect(() => {
@@ -375,6 +438,40 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       active = false;
     };
   }, []);
+
+  // Subscribe to public /appConfig/updates policy even before login so old app versions are gated immediately
+  useEffect(() => {
+    if (mode === 'demo') return;
+    const ref = doc(db, 'appConfig', 'updates');
+    const unsub = onSnapshot(
+      ref,
+      (snap) => {
+        if (!snap.exists()) return;
+        const d = snap.data() as Record<string, unknown>;
+        const next: AppUpdatePolicy = {
+          githubRepo: normalizeGithubRepo(d.githubRepo) || BUILD_GITHUB_REPO,
+          latestVersion: normalizeSemver(d.latestVersion) || BUILD_APP_VERSION,
+          minSupportedVersion: normalizeSemver(d.minSupportedVersion) || '1.0.0',
+          forceUpdate: Boolean(d.forceUpdate),
+          autoCheckGithub: d.autoCheckGithub !== false,
+          autoDownload: d.autoDownload !== false,
+          enforceGithubLatest: Boolean(d.enforceGithubLatest),
+          releaseNotes: d.releaseNotes ? String(d.releaseNotes).slice(0, 1500) : '',
+          apkUrl: sanitizeReleaseUrl(d.apkUrl),
+          exeUrl: sanitizeReleaseUrl(d.exeUrl),
+          portableExeUrl: sanitizeReleaseUrl(d.portableExeUrl),
+          updatedBy: d.updatedBy ? String(d.updatedBy) : undefined,
+          updatedAt: d.updatedAt ? toIso(d.updatedAt) : undefined,
+        };
+        setAppUpdatePolicy(next);
+        writeLocalJson(LOCAL_APP_UPDATE_POLICY_KEY, next);
+      },
+      () => {
+        // Ignore offline/network errors; cached policy or GitHub check continues gracefully
+      }
+    );
+    return () => unsub();
+  }, [mode]);
 
   // Keep demo heartbeat fresh unless manually simulated offline
   useEffect(() => {
@@ -395,17 +492,27 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       setFbUser(nextUser);
       if (nextUser) {
-        const isBootEmail =
-          (nextUser.email || '').trim().toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL;
+        const lowerEmail = (nextUser.email || '').trim().toLowerCase();
+        const isBootEmail = lowerEmail === BOOTSTRAPPED_ADMIN_EMAIL;
+        let isInvited = false;
+        if (!isBootEmail && nextUser.emailVerified && lowerEmail) {
+          try {
+            const invSnap = await getDoc(doc(db, 'adminInvites', lowerEmail));
+            isInvited = invSnap.exists();
+          } catch {
+            isInvited = false;
+          }
+        }
+        const shouldBeAdmin = isBootEmail || isInvited;
         try {
           const userRef = doc(db, 'users', nextUser.uid);
           const snap = await getDoc(userRef);
           if (snap.exists()) {
             const data = snap.data();
             const resolvedRole: 'admin' | 'viewer' =
-              data.role === 'admin' || isBootEmail ? 'admin' : 'viewer';
-            // If bootstrapped admin verified email later, upgrade Firestore user doc too
-            if (isBootEmail && nextUser.emailVerified && data.role !== 'admin') {
+              data.role === 'admin' || shouldBeAdmin ? 'admin' : 'viewer';
+            // If bootstrapped or invited admin verified email later, upgrade Firestore user doc too
+            if (shouldBeAdmin && nextUser.emailVerified && data.role !== 'admin') {
               try {
                 await updateDoc(userRef, { role: 'admin' });
               } catch {
@@ -419,8 +526,8 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               role: resolvedRole,
             });
           } else {
-            const firestoreRole = isBootEmail && nextUser.emailVerified ? 'admin' : 'viewer';
-            const uiRole: 'admin' | 'viewer' = isBootEmail ? 'admin' : 'viewer';
+            const firestoreRole = shouldBeAdmin && nextUser.emailVerified ? 'admin' : 'viewer';
+            const uiRole: 'admin' | 'viewer' = shouldBeAdmin ? 'admin' : 'viewer';
             const profilePayload = {
               uid: nextUser.uid,
               email: nextUser.email || 'user@netwatch.local',
@@ -443,7 +550,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           setMode('firebase');
         } catch (err) {
           console.error('Failed loading user profile:', err);
-          if (isBootEmail) {
+          if (shouldBeAdmin) {
             setUserProfile({
               uid: nextUser.uid,
               email: nextUser.email || BOOTSTRAPPED_ADMIN_EMAIL,
@@ -495,11 +602,10 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               updatedAt: data.updatedAt ? toIso(data.updatedAt) : undefined,
             };
           });
-          // Merge any local-only devices (created before email verification) with cloud list
-          const localOnly = readLocalJson<Device[]>(LOCAL_DEVICES_KEY, []).filter(
-            (ld) => !cloudList.some((cd) => cd.id === ld.id || cd.ip === ld.ip)
-          );
-          setDevices([...cloudList, ...localOnly]);
+          // Firestore is the authoritative shared source of truth across all admin accounts;
+          // do NOT concatenate stale localStorage caches from other sessions or demo mode.
+          setDevices(cloudList);
+          writeLocalJson(LOCAL_DEVICES_KEY, cloudList);
           setLoadingData(false);
         },
         (error) => {
@@ -762,6 +868,25 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               };
               setPortalConfig(merged);
               writeLocalJson(LOCAL_PORTAL_CONFIG_KEY, merged);
+
+              // Auto-prefill non-secret network addresses (host/port/usermanUrl) on fresh devices
+              // so secondary admin accounts don't have to re-type them manually.
+              setAdminVault((prevVault) => {
+                if (isAdminVaultConfigured(prevVault)) return prevVault;
+                if (
+                  prevVault.mikrotikHost === merged.routerHost &&
+                  prevVault.mikrotikPort === merged.routerApiPort &&
+                  prevVault.usermanUrl === merged.usermanUrl
+                ) {
+                  return prevVault;
+                }
+                return {
+                  ...prevVault,
+                  mikrotikHost: merged.routerHost || prevVault.mikrotikHost,
+                  mikrotikPort: merged.routerApiPort || prevVault.mikrotikPort,
+                  usermanUrl: merged.usermanUrl || prevVault.usermanUrl,
+                };
+              });
             }
           },
           (error) => console.warn('portalConfig/main warning (using local config):', error)
@@ -770,22 +895,57 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'portalProfiles'), limit(300)),
+          query(collection(db, 'portalProfiles'), limit(500)),
           (snap) => {
             const cloudProfiles = snap.docs.map((d) =>
               mapPortalProfileDoc(d.id, d.data() as Record<string, unknown>)
             );
-            const localCached = readLocalJson<PortalProfile[]>(LOCAL_PORTAL_PROFILES_KEY, []);
-            const merged = [
-              ...cloudProfiles,
-              ...localCached.filter(
-                (lp) => !cloudProfiles.some((cp) => cp.accessKey === lp.accessKey)
-              ),
-            ];
-            setPortalProfiles(merged);
-            writeLocalJson(LOCAL_PORTAL_PROFILES_KEY, merged);
+            // Firestore is the single authoritative source of truth across all admin accounts;
+            // never concatenate stale localCached entries that could double the subscriber count.
+            setPortalProfiles(cloudProfiles);
+            writeLocalJson(LOCAL_PORTAL_PROFILES_KEY, cloudProfiles);
           },
           (error) => console.warn('portalProfiles warning (using local profiles):', error)
+        )
+      );
+
+      // 12. Shared Admin Team roster & invites
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'users'), limit(100)),
+          (snap) => {
+            const list: UserProfile[] = snap.docs.map((d) => {
+              const data = d.data();
+              return {
+                uid: d.id,
+                email: String(data.email ?? ''),
+                displayName: data.displayName ? String(data.displayName) : undefined,
+                role: data.role === 'admin' ? 'admin' : 'viewer',
+                createdAt: data.createdAt ? toIso(data.createdAt) : undefined,
+              };
+            });
+            setTeamUsers(list);
+          },
+          (error) => console.warn('users subscription warning:', error)
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'adminInvites'), limit(50)),
+          (snap) => {
+            const list: AdminInvite[] = snap.docs.map((d) => {
+              const data = d.data();
+              return {
+                email: String(data.email ?? d.id),
+                invitedBy: String(data.invitedBy ?? ''),
+                note: data.note ? String(data.note) : undefined,
+                createdAt: data.createdAt ? toIso(data.createdAt) : undefined,
+              };
+            });
+            setAdminInvites(list);
+          },
+          (error) => console.warn('adminInvites subscription warning:', error)
         )
       );
       // Auto-fulfill pending customer refresh orders when Admin is online on LAN with saved MikroTik vault
@@ -1292,6 +1452,17 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
     setUserProfile(null);
     setCustomerProfile(null);
+    // Clear transient session state so demo or previous account data never leaks across sign-ins
+    setDevices([]);
+    setDeviceStates({});
+    setClients([]);
+    setAlerts([]);
+    setCommands([]);
+    setBackups([]);
+    setAuditLogs([]);
+    setPortalProfiles([]);
+    setTeamUsers([]);
+    setAdminInvites([]);
     setMode('unauthenticated');
   }, [mode]);
 
@@ -1345,15 +1516,18 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ...(input.notes?.trim() ? { notes: input.notes.trim().slice(0, 300) } : {}),
       };
 
-      const id = existingId || slugId('dev');
+      // Prevent duplicate devices for the exact same IP address: update existing record instead
+      const matchedByIp = !existingId ? findExistingDeviceByIp(devices, cleanPayload.ip) : undefined;
+      const targetId = existingId || matchedByIp?.id;
+      const id = targetId || slugId('dev');
       const nowIso = new Date().toISOString();
       const savedLocal: Device = { id, ...cleanPayload, updatedAt: nowIso };
 
       if (mode === 'demo') {
         setDevices((prev) =>
-          existingId ? prev.map((d) => (d.id === existingId ? savedLocal : d)) : [savedLocal, ...prev]
+          targetId ? prev.map((d) => (d.id === targetId ? savedLocal : d)) : [savedLocal, ...prev]
         );
-        if (!existingId) {
+        if (!targetId) {
           setDeviceStates((prev) => ({
             ...prev,
             [id]: {
@@ -1381,7 +1555,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       try {
-        if (existingId) {
+        if (targetId) {
           await updateDoc(doc(db, 'devices', id), {
             ...cleanPayload,
             updatedAt: serverTimestamp(),
@@ -1393,15 +1567,15 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           });
         }
         await appendAudit(
-          existingId ? 'edit_device' : 'add_device',
-          `${existingId ? 'تعديل' : 'إضافة'} الجهاز ${cleanPayload.name} (${cleanPayload.ip})`
+          targetId ? 'edit_device' : 'add_device',
+          `${targetId ? 'تعديل' : 'إضافة'} الجهاز ${cleanPayload.name} (${cleanPayload.ip})`
         );
         return id;
       } catch {
         // Fallback: save locally so admin never loses discovered devices even if email verification is pending
         setDevices((prev) => {
-          const next = existingId
-            ? prev.map((d) => (d.id === existingId ? savedLocal : d))
+          const next = targetId
+            ? prev.map((d) => (d.id === targetId ? savedLocal : d))
             : [savedLocal, ...prev];
           writeLocalJson(LOCAL_DEVICES_KEY, next);
           return next;
@@ -1409,8 +1583,42 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return id;
       }
     },
+    [mode, devices, appendAudit]
+  );
+
+  const deleteDevicesBulk = useCallback(
+    async (deviceIds: string[]): Promise<{ removed: number }> => {
+      const uniqueIds = Array.from(new Set(deviceIds.filter(Boolean)));
+      if (uniqueIds.length === 0) return { removed: 0 };
+
+      if (mode !== 'demo') {
+        for (let i = 0; i < uniqueIds.length; i += 350) {
+          const chunk = uniqueIds.slice(i, i + 350);
+          const batch = writeBatch(db);
+          for (const id of chunk) {
+            batch.delete(doc(db, 'devices', id));
+          }
+          await batch.commit().catch(() => undefined);
+        }
+      }
+
+      const idSet = new Set(uniqueIds);
+      setDevices((prev) => {
+        const next = prev.filter((d) => !idSet.has(d.id));
+        if (mode !== 'demo') writeLocalJson(LOCAL_DEVICES_KEY, next);
+        return next;
+      });
+      await appendAudit('delete_devices_bulk', `حذف ${uniqueIds.length} جهاز من القائمة`);
+      return { removed: uniqueIds.length };
+    },
     [mode, appendAudit]
   );
+
+  const cleanupDuplicateDevices = useCallback(async (): Promise<{ removed: number }> => {
+    const { duplicateIds } = deduplicateDevicesByIp(devices);
+    if (duplicateIds.length === 0) return { removed: 0 };
+    return deleteDevicesBulk(duplicateIds);
+  }, [devices, deleteDevicesBulk]);
 
   const deleteDevice = useCallback(
     async (deviceId: string) => {
@@ -1722,9 +1930,26 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         lastSyncedAt: new Date().toISOString(),
       };
 
+      const targetCanonical = canonicalSubscriberKey(updatedProfile);
+      const staleKeys = new Set<string>();
+      if (previousAccessKey && previousAccessKey !== updatedProfile.accessKey) {
+        staleKeys.add(previousAccessKey);
+      }
+      for (const existingItem of portalProfiles) {
+        if (
+          existingItem.accessKey !== updatedProfile.accessKey &&
+          canonicalSubscriberKey(existingItem) === targetCanonical
+        ) {
+          staleKeys.add(existingItem.accessKey);
+        }
+      }
+
       setPortalProfiles((prev) => {
         const filtered = prev.filter(
-          (p) => p.accessKey !== updatedProfile.accessKey && p.accessKey !== previousAccessKey
+          (p) =>
+            p.accessKey !== updatedProfile.accessKey &&
+            !staleKeys.has(p.accessKey) &&
+            canonicalSubscriberKey(p) !== targetCanonical
         );
         const next = [updatedProfile, ...filtered];
         writeLocalJson(LOCAL_PORTAL_PROFILES_KEY, next);
@@ -1737,65 +1962,216 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       try {
-        if (previousAccessKey && previousAccessKey !== updatedProfile.accessKey) {
-          await deleteDoc(doc(db, 'portalProfiles', previousAccessKey)).catch(() => undefined);
+        const batch = writeBatch(db);
+        for (const oldKey of staleKeys) {
+          batch.delete(doc(db, 'portalProfiles', oldKey));
         }
-        await setDoc(
+        batch.set(
           doc(db, 'portalProfiles', updatedProfile.accessKey),
           serializePortalProfileForFirestore(updatedProfile)
         );
+        await batch.commit();
         await appendAudit('save_portal_profile', `حفظ بوابة العميل ${updatedProfile.fullName}`);
         return { cloudSynced: true };
       } catch {
         return { cloudSynced: false };
       }
     },
-    [mode, appendAudit]
+    [mode, portalProfiles, appendAudit]
   );
 
   const syncPortalProfilesBatch = useCallback(
-    async (profiles: PortalProfile[]): Promise<{ synced: number; cloudSynced: boolean }> => {
-      if (profiles.length === 0) return { synced: 0, cloudSynced: false };
+    async (
+      profiles: PortalProfile[]
+    ): Promise<{
+      synced: number;
+      added: number;
+      updated: number;
+      cleanedDuplicates: number;
+      cloudSynced: boolean;
+    }> => {
+      if (profiles.length === 0) {
+        return { synced: 0, added: 0, updated: 0, cleanedDuplicates: 0, cloudSynced: false };
+      }
 
       const nowIso = new Date().toISOString();
-      const stamped = profiles.map((p) => ({
-        ...p,
-        portalUrl: sanitizePortalUrl(p.portalUrl),
-        lastSyncedAt: nowIso,
-      }));
-
-      setPortalProfiles((prev) => {
-        const byKey = new Map<string, PortalProfile>();
-        for (const item of prev) byKey.set(item.accessKey, item);
-        for (const item of stamped) byKey.set(item.accessKey, item);
-        const merged = Array.from(byKey.values());
-        writeLocalJson(LOCAL_PORTAL_PROFILES_KEY, merged);
-        return merged;
+      const existingByUsername = new Map<string, PortalProfile>();
+      for (const ex of portalProfiles) {
+        const key = ex.umUsername.trim().toLowerCase();
+        if (key) existingByUsername.set(key, ex);
+      }
+      const stamped = profiles.map((p) => {
+        const mergedMeta = preservePortalMetadataOnPull(p, existingByUsername);
+        const existingMatch = existingByUsername.get(p.umUsername.trim().toLowerCase());
+        // If MikroTik returned empty phone and we preserved existing phone, keep the existing phone-derived accessKey
+        const restoredPhone = !p.phone.trim() && Boolean(mergedMeta.phone.trim()) && Boolean(existingMatch?.accessKey);
+        return {
+          ...mergedMeta,
+          accessKey: restoredPhone && existingMatch ? existingMatch.accessKey : mergedMeta.accessKey,
+          portalUrl: sanitizePortalUrl(mergedMeta.portalUrl),
+          lastSyncedAt: nowIso,
+        };
       });
 
+      // Canonical deduplication: match by umUsername/phone and schedule superseded accessKeys for atomic deletion
+      const plan = planPortalBatchSync(portalProfiles, stamped);
+
+      setPortalProfiles(plan.merged);
+      writeLocalJson(LOCAL_PORTAL_PROFILES_KEY, plan.merged);
+
       if (mode === 'demo') {
-        await appendAudit('sync_portal_profiles', `مزامنة ${stamped.length} عميل إلى بوابة العملاء`);
-        return { synced: stamped.length, cloudSynced: false };
+        await appendAudit('sync_portal_profiles', `مزامنة ${plan.toUpsert.length} عميل إلى بوابة العملاء`);
+        return {
+          synced: plan.toUpsert.length,
+          added: plan.addedCount,
+          updated: plan.updatedCount,
+          cleanedDuplicates: plan.toDeleteAccessKeys.length,
+          cloudSynced: false,
+        };
       }
 
       try {
-        // Firestore batch limit is 500 writes per batch; chunk at 400
-        for (let i = 0; i < stamped.length; i += 400) {
-          const chunk = stamped.slice(i, i + 400);
+        // Build combined delete + set operations, chunked safely below Firestore's 500-op batch limit
+        type Op = { kind: 'delete'; key: string } | { kind: 'set'; profile: PortalProfile };
+        const ops: Op[] = [
+          ...plan.toDeleteAccessKeys.map((key) => ({ kind: 'delete' as const, key })),
+          ...plan.toUpsert.map((profile) => ({ kind: 'set' as const, profile })),
+        ];
+
+        for (let i = 0; i < ops.length; i += 380) {
+          const chunk = ops.slice(i, i + 380);
           const batch = writeBatch(db);
-          for (const p of chunk) {
-            batch.set(doc(db, 'portalProfiles', p.accessKey), serializePortalProfileForFirestore(p));
+          for (const op of chunk) {
+            if (op.kind === 'delete') {
+              batch.delete(doc(db, 'portalProfiles', op.key));
+            } else {
+              batch.set(
+                doc(db, 'portalProfiles', op.profile.accessKey),
+                serializePortalProfileForFirestore(op.profile)
+              );
+            }
           }
           await batch.commit();
         }
         await appendAudit(
           'sync_portal_profiles',
-          `مزامنة سحابية لعدد ${stamped.length} مشترك إلى بوابة العملاء`
+          `مزامنة سحابية لعدد ${plan.toUpsert.length} مشترك (تنظيف ${plan.toDeleteAccessKeys.length} مكرر)`
         );
-        return { synced: stamped.length, cloudSynced: true };
+        return {
+          synced: plan.toUpsert.length,
+          added: plan.addedCount,
+          updated: plan.updatedCount,
+          cleanedDuplicates: plan.toDeleteAccessKeys.length,
+          cloudSynced: true,
+        };
       } catch {
-        return { synced: stamped.length, cloudSynced: false };
+        return {
+          synced: plan.toUpsert.length,
+          added: plan.addedCount,
+          updated: plan.updatedCount,
+          cleanedDuplicates: plan.toDeleteAccessKeys.length,
+          cloudSynced: false,
+        };
       }
+    },
+    [mode, portalProfiles, appendAudit]
+  );
+
+  const cleanupDuplicatePortalProfiles = useCallback(async (): Promise<{
+    removed: number;
+    cloudSynced: boolean;
+  }> => {
+    const { unique, staleAccessKeys } = findDuplicatePortalProfiles(portalProfiles);
+    if (staleAccessKeys.length === 0) return { removed: 0, cloudSynced: true };
+
+    setPortalProfiles(unique);
+    writeLocalJson(LOCAL_PORTAL_PROFILES_KEY, unique);
+
+    if (mode === 'demo') {
+      await appendAudit('cleanup_portal_duplicates', `تنظيف ${staleAccessKeys.length} سجل مكرر في بوابة العملاء`);
+      return { removed: staleAccessKeys.length, cloudSynced: false };
+    }
+
+    try {
+      for (let i = 0; i < staleAccessKeys.length; i += 380) {
+        const chunk = staleAccessKeys.slice(i, i + 380);
+        const batch = writeBatch(db);
+        for (const key of chunk) {
+          batch.delete(doc(db, 'portalProfiles', key));
+        }
+        await batch.commit();
+      }
+      await appendAudit('cleanup_portal_duplicates', `تنظيف سحابي لعدد ${staleAccessKeys.length} سجل مكرر`);
+      return { removed: staleAccessKeys.length, cloudSynced: true };
+    } catch {
+      return { removed: staleAccessKeys.length, cloudSynced: false };
+    }
+  }, [mode, portalProfiles, appendAudit]);
+
+  const inviteAdminEmail = useCallback(
+    async (rawEmail: string, note?: string) => {
+      const email = normalizeAdminInviteEmail(rawEmail);
+      if (!email) {
+        throw new Error('يرجى إدخال بريد إلكتروني صحيح.');
+      }
+      const cleanNote = (note || '').trim().slice(0, 120);
+      if (mode === 'demo') {
+        setAdminInvites((prev) => [
+          {
+            email,
+            invitedBy: userProfile?.uid || 'demo-admin',
+            note: cleanNote || undefined,
+            createdAt: new Date().toISOString(),
+          },
+          ...prev.filter((i) => i.email !== email),
+        ]);
+        await appendAudit('invite_admin', `اعتماد حساب إدارة مشترك: ${email}`);
+        return;
+      }
+
+      const actorUid = fbUser?.uid || userProfile?.uid;
+      if (!actorUid) throw new Error('يجب تسجيل الدخول كمدير أولاً.');
+      const payload: Record<string, unknown> = {
+        email,
+        invitedBy: actorUid,
+        createdAt: serverTimestamp(),
+      };
+      if (cleanNote) payload.note = cleanNote;
+      await setDoc(doc(db, 'adminInvites', email), payload);
+
+      // If this email already registered in users/{uid}, promote them right away
+      const existingMember = teamUsers.find((u) => u.email.trim().toLowerCase() === email);
+      if (existingMember && existingMember.role !== 'admin') {
+        await updateDoc(doc(db, 'users', existingMember.uid), { role: 'admin' }).catch(() => undefined);
+      }
+      await appendAudit('invite_admin', `اعتماد حساب إدارة مشترك: ${email}`);
+    },
+    [mode, fbUser, userProfile, teamUsers, appendAudit]
+  );
+
+  const revokeAdminInvite = useCallback(
+    async (rawEmail: string) => {
+      const email = normalizeAdminInviteEmail(rawEmail);
+      if (!email) return;
+      if (mode === 'demo') {
+        setAdminInvites((prev) => prev.filter((i) => i.email !== email));
+        return;
+      }
+      await deleteDoc(doc(db, 'adminInvites', email));
+      await appendAudit('revoke_admin_invite', `إزالة بريد من قائمة المدراء: ${email}`);
+    },
+    [mode, appendAudit]
+  );
+
+  const setTeamUserRole = useCallback(
+    async (uid: string, role: 'admin' | 'viewer') => {
+      if (!uid) return;
+      if (mode === 'demo') {
+        setTeamUsers((prev) => prev.map((u) => (u.uid === uid ? { ...u, role } : u)));
+        return;
+      }
+      await updateDoc(doc(db, 'users', uid), { role });
+      await appendAudit('update_user_role', `تغيير صلاحية المستخدم ${uid} إلى ${role}`);
     },
     [mode, appendAudit]
   );
@@ -1842,6 +2218,79 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setAdminVault(fresh);
   }, []);
 
+  const saveAppUpdatePolicy = useCallback(
+    async (next: AppUpdatePolicy): Promise<{ cloudSynced: boolean }> => {
+      const cleanLatest = normalizeSemver(next.latestVersion) || BUILD_APP_VERSION;
+      const cleanMin = normalizeSemver(next.minSupportedVersion) || '1.0.0';
+      const cleanRepo = normalizeGithubRepo(next.githubRepo);
+      const cleanApk = sanitizeReleaseUrl(next.apkUrl);
+      const cleanExe = sanitizeReleaseUrl(next.exeUrl);
+      const cleanPortable = sanitizeReleaseUrl(next.portableExeUrl);
+      const cleanNotes = String(next.releaseNotes || '').trim().slice(0, 1500);
+      const updatedBy = String(userProfile?.email || userProfile?.displayName || 'admin').slice(0, 160);
+
+      const sanitized: AppUpdatePolicy = {
+        githubRepo: cleanRepo,
+        latestVersion: cleanLatest,
+        minSupportedVersion: cleanMin,
+        forceUpdate: Boolean(next.forceUpdate),
+        autoCheckGithub: Boolean(next.autoCheckGithub),
+        autoDownload: Boolean(next.autoDownload),
+        enforceGithubLatest: Boolean(next.enforceGithubLatest),
+        releaseNotes: cleanNotes,
+        apkUrl: cleanApk,
+        exeUrl: cleanExe,
+        portableExeUrl: cleanPortable,
+        updatedBy,
+        updatedAt: new Date().toISOString(),
+      };
+
+      setAppUpdatePolicy(sanitized);
+      writeLocalJson(LOCAL_APP_UPDATE_POLICY_KEY, sanitized);
+
+      if (mode === 'demo') {
+        return { cloudSynced: false };
+      }
+
+      try {
+        await setDoc(doc(db, 'appConfig', 'updates'), {
+          githubRepo: sanitized.githubRepo,
+          latestVersion: sanitized.latestVersion,
+          minSupportedVersion: sanitized.minSupportedVersion,
+          forceUpdate: sanitized.forceUpdate,
+          autoCheckGithub: sanitized.autoCheckGithub,
+          autoDownload: sanitized.autoDownload,
+          enforceGithubLatest: sanitized.enforceGithubLatest,
+          releaseNotes: sanitized.releaseNotes || '',
+          apkUrl: sanitized.apkUrl || '',
+          exeUrl: sanitized.exeUrl || '',
+          portableExeUrl: sanitized.portableExeUrl || '',
+          updatedBy,
+          updatedAt: serverTimestamp(),
+        });
+        await appendAudit(
+          'update_app_policy',
+          `تحديث سياسة الإصدارات: آخر نسخة v${sanitized.latestVersion}، أقل نسخة مسموحة v${sanitized.minSupportedVersion}`
+        );
+        return { cloudSynced: true };
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, 'appConfig/updates');
+        return { cloudSynced: false };
+      }
+    },
+    [mode, userProfile, appendAudit]
+  );
+
+  const duplicatePortalCount = useMemo(
+    () => findDuplicatePortalProfiles(portalProfiles).staleAccessKeys.length,
+    [portalProfiles]
+  );
+
+  const duplicateDeviceCount = useMemo(
+    () => deduplicateDevicesByIp(devices).duplicateIds.length,
+    [devices]
+  );
+
   const value = useMemo<NetWatchContextValue>(
     () => ({
       mode,
@@ -1869,6 +2318,10 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       adminVault,
       saveAdminVault,
       resetAdminVault,
+      teamUsers,
+      adminInvites,
+      duplicatePortalCount,
+      duplicateDeviceCount,
       loginWithEmail,
       loginWithGoogle,
       sendVerificationEmail,
@@ -1880,6 +2333,8 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       logout,
       saveDevice,
       deleteDevice,
+      deleteDevicesBulk,
+      cleanupDuplicateDevices,
       toggleMaintenance,
       dispatchCommand,
       saveSettings,
@@ -1887,10 +2342,16 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       loadDeviceMetrics,
       applyLiveDeviceStates,
       simulateAgentOfflineToggle,
+      inviteAdminEmail,
+      revokeAdminInvite,
+      setTeamUserRole,
       savePortalConfig,
       savePortalProfile,
       syncPortalProfilesBatch,
+      cleanupDuplicatePortalProfiles,
       deletePortalProfile,
+      appUpdatePolicy,
+      saveAppUpdatePolicy,
     }),
     [
       mode,
@@ -1918,6 +2379,10 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       adminVault,
       saveAdminVault,
       resetAdminVault,
+      teamUsers,
+      adminInvites,
+      duplicatePortalCount,
+      duplicateDeviceCount,
       loginWithEmail,
       loginWithGoogle,
       sendVerificationEmail,
@@ -1929,6 +2394,8 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       logout,
       saveDevice,
       deleteDevice,
+      deleteDevicesBulk,
+      cleanupDuplicateDevices,
       toggleMaintenance,
       dispatchCommand,
       saveSettings,
@@ -1936,10 +2403,16 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       loadDeviceMetrics,
       applyLiveDeviceStates,
       simulateAgentOfflineToggle,
+      inviteAdminEmail,
+      revokeAdminInvite,
+      setTeamUserRole,
       savePortalConfig,
       savePortalProfile,
       syncPortalProfilesBatch,
+      cleanupDuplicatePortalProfiles,
       deletePortalProfile,
+      appUpdatePolicy,
+      saveAppUpdatePolicy,
     ]
   );
 

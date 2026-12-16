@@ -23,9 +23,11 @@ import {
   detectAndTestUserManager,
   executeUserManagerAction,
   fetchUserManagerSnapshot,
+  syncSubscribersToUserManager,
   type UserManConnectionConfig,
   type UserManVersion,
 } from './server/usermanClient.ts';
+import type { UserManUpsertSubscriberInput } from './src/lib/usermanMeta.ts';
 
 const resolvedDirname =
   typeof __dirname !== 'undefined' ? __dirname : path.dirname(fileURLToPath(import.meta.url));
@@ -349,6 +351,85 @@ export async function createApp(options: CreateAppOptions = {}) {
     const token = extractBearerToken(req.headers.authorization);
     umSessions.delete(token);
     res.json({ ok: true });
+  });
+
+  app.post('/api/userman/sync-subscribers', requireApiHeader, async (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const parsed = parseUserManagerUrl(String(body.url ?? ''));
+      if (!parsed.ok || !parsed.host || !parsed.port || !parsed.normalizedUrl) {
+        res.status(400).json({ error: parsed.error || 'رابط اليوزر مانجر غير صالح.' });
+        return;
+      }
+
+      const hostCheck = await validateAndResolveHost(parsed.host, allowPrivateLanFromEnv());
+      if (!hostCheck.ok || !hostCheck.host) {
+        res.status(400).json({
+          error: hostCheck.error || 'عنوان اليوزر مانجر غير مسموح به.',
+          isPrivateLan: Boolean(hostCheck.isPrivateLan),
+        });
+        return;
+      }
+
+      const username = sanitizeText(body.username, 80);
+      const password = String(body.password ?? '').slice(0, 128);
+      if (!username) {
+        res.status(400).json({ error: 'اسم مستخدم اليوزر مانجر مطلوب.' });
+        return;
+      }
+
+      const apiPort = validatePort(body.apiPort, body.useApiTls ? 8729 : 8728);
+      if (!apiPort) {
+        res.status(400).json({ error: 'رقم منفذ API غير صالح.' });
+        return;
+      }
+
+      const subscribersRaw = Array.isArray(body.subscribers) ? body.subscribers : [];
+      if (subscribersRaw.length === 0 || subscribersRaw.length > 500) {
+        res.status(400).json({ error: 'قائمة المشتركين المطلوب حفظها غير صالحة.' });
+        return;
+      }
+
+      const preferredVersionRaw = String(body.version ?? 'auto');
+      const preferredVersion: UserManVersion =
+        preferredVersionRaw === 'v7' || preferredVersionRaw === 'v6' ? preferredVersionRaw : 'auto';
+      const transport = body.transport === 'rest' ? 'rest' : 'api';
+
+      const config: UserManConnectionConfig = {
+        url: parsed.normalizedUrl,
+        host: hostCheck.host,
+        resolvedIp: hostCheck.resolvedIp,
+        webPort: parsed.port,
+        apiPort,
+        basePath: parsed.basePath || '/userman',
+        useHttps: parsed.protocol === 'https:',
+        useApiTls: Boolean(body.useApiTls),
+        username,
+        password,
+        preferredVersion,
+        transport,
+        insecureTls: Boolean(body.insecureTls ?? true),
+      };
+
+      const detected = await detectAndTestUserManager(config);
+      const result = await syncSubscribersToUserManager(
+        config,
+        detected.version,
+        subscribersRaw as UserManUpsertSubscriberInput[]
+      );
+
+      res.json({
+        ok: result.failed < subscribersRaw.length,
+        version: detected.version,
+        ...result,
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'تعذر كتابة بيانات المشتركين في اليوزر مانجر بالميكروتيك.';
+      res.status(502).json({ error: message });
+    }
   });
 
   // --- Direct Device Probe & LAN Subnet Scanner (for Local / Self-Hosted Server) ---

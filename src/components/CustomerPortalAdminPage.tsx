@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Copy,
   Edit3,
@@ -14,7 +15,9 @@ import {
   Save,
   Search,
   ShieldCheck,
+  Sparkles,
   Trash2,
+  Upload,
   UserCheck,
   Users,
   X,
@@ -26,6 +29,7 @@ import {
   resolveCustomerPortalPassword,
   sanitizePortalUrl,
 } from '../lib/customerPortal';
+import { pushSubscribersToMikrotikUserManager } from '../lib/usermanSync';
 import type { PortalConfig, PortalPasswordMode, PortalProfile } from '../types/netwatch';
 import { formatBytes } from '../utils/metrics';
 
@@ -36,16 +40,22 @@ function safeCustomerId(seed: string): string {
 
 export const CustomerPortalAdminPage: React.FC = () => {
   const {
+    mode,
+    adminVault,
     portalConfig,
     portalProfiles,
+    duplicatePortalCount,
     savePortalConfig,
     savePortalProfile,
+    cleanupDuplicatePortalProfiles,
     deletePortalProfile,
   } = useNetWatch();
 
   // Config form state
   const [cfg, setCfg] = useState<PortalConfig>(portalConfig);
   const [savingCfg, setSavingCfg] = useState(false);
+  const [cleaningDups, setCleaningDups] = useState(false);
+  const [pushingAll, setPushingAll] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -60,6 +70,7 @@ export const CustomerPortalAdminPage: React.FC = () => {
   const [fFullName, setFFullName] = useState('');
   const [fPhone, setFPhone] = useState('');
   const [fLocation, setFLocation] = useState('');
+  const [fComment, setFComment] = useState('');
   const [fPortalPassword, setFPortalPassword] = useState('');
   const [fUmUsername, setFUmUsername] = useState('');
   const [fUmPassword, setFUmPassword] = useState('');
@@ -67,6 +78,7 @@ export const CustomerPortalAdminPage: React.FC = () => {
   const [fRateLimit, setFRateLimit] = useState('');
   const [fEndTime, setFEndTime] = useState('');
   const [fEnabled, setFEnabled] = useState(true);
+  const [fWriteBackToMikrotik, setFWriteBackToMikrotik] = useState(true);
 
   useEffect(() => {
     setCfg(portalConfig);
@@ -98,6 +110,7 @@ export const CustomerPortalAdminPage: React.FC = () => {
     setFFullName('');
     setFPhone('');
     setFLocation('');
+    setFComment('');
     setFPortalPassword(
       cfg.defaultPasswordMode === 'fixed' ? cfg.defaultFixedPassword || '0000' : ''
     );
@@ -107,6 +120,7 @@ export const CustomerPortalAdminPage: React.FC = () => {
     setFRateLimit('');
     setFEndTime('');
     setFEnabled(true);
+    setFWriteBackToMikrotik(true);
     setModalOpen(true);
   };
 
@@ -116,6 +130,7 @@ export const CustomerPortalAdminPage: React.FC = () => {
     setFFullName(p.fullName);
     setFPhone(p.phone || p.umUsername);
     setFLocation(p.location || '');
+    setFComment(p.comment || '');
     setFPortalPassword(
       cfg.defaultPasswordMode === 'fixed'
         ? cfg.defaultFixedPassword || '0000'
@@ -129,6 +144,7 @@ export const CustomerPortalAdminPage: React.FC = () => {
     setFRateLimit(p.rateLimit);
     setFEndTime(p.endTime || '');
     setFEnabled(p.enabled);
+    setFWriteBackToMikrotik(true);
     setModalOpen(true);
   };
 
@@ -167,6 +183,7 @@ export const CustomerPortalAdminPage: React.FC = () => {
       phone: fPhone.trim(),
       fullName: fFullName.trim() || umUser,
       location: fLocation.trim() || undefined,
+      comment: fComment.trim() || undefined,
       umUsername: umUser,
       umPassword: fUmPassword.trim() || umUser,
       portalUrl: sanitizePortalUrl(cfg.customerPortalUrl),
@@ -193,14 +210,49 @@ export const CustomerPortalAdminPage: React.FC = () => {
     setSavingProfile(true);
     try {
       const res = await savePortalProfile(profile, editing?.accessKey);
+      let mkStatusNote = '';
+      if (fWriteBackToMikrotik) {
+        const mkRes = await pushSubscribersToMikrotikUserManager(
+          adminVault,
+          cfg,
+          [{ profile, previousUsername: editing?.umUsername }],
+          { isDemo: mode === 'demo' }
+        );
+        if (mkRes.syncedToMikrotik) {
+          mkStatusNote = ' وتم تثبيت الهاتف والاسم والملاحظة مباشرة في اليوزر مانجر بالميكروتيك!';
+        } else if (mkRes.skippedReason === 'vault_unconfigured') {
+          mkStatusNote = ' (أكمل بيانات الميكروتيك في «الإعداد والربط» لتفعيل الكتابة التلقائية في اليوزر مانجر).';
+        } else if (mkRes.skippedReason === 'unreachable') {
+          mkStatusNote = ` (تعذر الوصول للميكروتيك الآن — اضغط «رفع لليوزر مانجر» عند الاتصال بالشبكة).`;
+        }
+      }
       setModalOpen(false);
       showToast(
-        res.cloudSynced
-          ? `تم حفظ بوابة العميل "${profile.fullName}" سحابياً بنجاح.`
-          : `تم حفظ بوابة العميل "${profile.fullName}" بنجاح.`
+        (res.cloudSynced
+          ? `تم حفظ بيانات "${profile.fullName}" سحابياً بنجاح.`
+          : `تم حفظ بيانات "${profile.fullName}" بنجاح.`) + mkStatusNote
       );
     } finally {
       setSavingProfile(false);
+    }
+  };
+
+  const handlePushAllToUserManager = async () => {
+    if (portalProfiles.length === 0) {
+      showToast('لا يوجد عملاء محفوظون لرفعهم إلى اليوزر مانجر.');
+      return;
+    }
+    setPushingAll(true);
+    try {
+      const mkRes = await pushSubscribersToMikrotikUserManager(
+        adminVault,
+        cfg,
+        portalProfiles.map((profile) => ({ profile })),
+        { isDemo: mode === 'demo' }
+      );
+      showToast(mkRes.message);
+    } finally {
+      setPushingAll(false);
     }
   };
 
@@ -212,7 +264,16 @@ export const CustomerPortalAdminPage: React.FC = () => {
       status: nextEnabled ? 'active' : 'disabled',
     };
     await savePortalProfile(next, p.accessKey);
-    showToast(nextEnabled ? `تم تفعيل حساب ${p.fullName}.` : `تم إيقاف دخول ${p.fullName} مؤقتاً.`);
+    const mkRes = await pushSubscribersToMikrotikUserManager(
+      adminVault,
+      cfg,
+      [{ profile: next }],
+      { isDemo: mode === 'demo' }
+    );
+    showToast(
+      (nextEnabled ? `تم تفعيل حساب ${p.fullName}.` : `تم إيقاف دخول ${p.fullName} مؤقتاً.`) +
+        (mkRes.syncedToMikrotik ? ' (تم التحديث في اليوزر مانجر بالميكروتيك).' : '')
+    );
   };
 
   const handleCopyInvite = async (p: PortalProfile) => {
@@ -272,20 +333,74 @@ export const CustomerPortalAdminPage: React.FC = () => {
             ضبط رابط الميكروتيك الثابت (<span dir="ltr" className="font-mono-num">10.10.10.1/user</span>) ومزامنة أرقام المشتركين للدخول المباشر لصفحة الاستهلاك
           </p>
         </div>
-        <button
-          type="button"
-          onClick={openAddModal}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold cursor-pointer"
-        >
-          <Plus className="w-4 h-4" />
-          إضافة عميل لبوابة المشتركين
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={pushingAll || portalProfiles.length === 0}
+            onClick={handlePushAllToUserManager}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-sm font-semibold cursor-pointer"
+          >
+            <Upload className={`w-4 h-4 ${pushingAll ? 'animate-pulse' : ''}`} />
+            {pushingAll ? 'جاري الرفع للميكروتيك...' : 'رفع كل البيانات لليوزر مانجر'}
+          </button>
+          <button
+            type="button"
+            onClick={openAddModal}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            إضافة عميل لبوابة المشتركين
+          </button>
+        </div>
       </div>
 
       {toast && (
-        <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-800 dark:text-emerald-200 flex items-center gap-2">
+        <div
+          role="status"
+          className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-800 dark:text-emerald-200 flex items-center gap-2"
+        >
           <Check className="w-4 h-4 shrink-0" />
           <span>{toast}</span>
+        </div>
+      )}
+
+      {/* Smart Duplicate Cleanup Banner */}
+      {duplicatePortalCount > 0 && (
+        <div className="rounded-xl border border-amber-400/50 bg-amber-50 dark:bg-amber-950/30 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-bold">
+                تم اكتشاف{' '}
+                <span className="font-mono-num">{duplicatePortalCount}</span>{' '}
+                سجل مكرر لنفس المشتركين في قاعدة البيانات
+              </div>
+              <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90 mt-0.5">
+                حدث التكرار سابقاً عند إعادة المزامنة أو تغيير كلمة مرور البوابة. اضغط للتنظيف الفوري مع الإبقاء على أحدث نسخة لكل مشترك فقط.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={cleaningDups}
+            onClick={async () => {
+              setCleaningDups(true);
+              try {
+                const res = await cleanupDuplicatePortalProfiles();
+                showToast(
+                  res.removed > 0
+                    ? `تم تنظيف وحذف ${res.removed} سجل مكرر بنجاح${res.cloudSynced ? ' من السحابة' : ''}.`
+                    : 'لا توجد سجلات مكررة حالياً.'
+                );
+              } finally {
+                setCleaningDups(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            {cleaningDups ? 'جاري التنظيف...' : `تنظيف المكرر الآن (${duplicatePortalCount})`}
+          </button>
         </div>
       )}
 
@@ -560,6 +675,11 @@ export const CustomerPortalAdminPage: React.FC = () => {
                         {p.location && (
                           <div className="text-[11px] text-slate-500 dark:text-slate-400">{p.location}</div>
                         )}
+                        {p.comment && (
+                          <div className="text-[11px] text-amber-700 dark:text-amber-300 mt-0.5 truncate max-w-[230px]" title={p.comment}>
+                            ملاحظة: {p.comment}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4">
                         <div className="font-mono-num font-bold text-sky-600 dark:text-sky-400 flex items-center gap-1" dir="ltr">
@@ -631,6 +751,7 @@ export const CustomerPortalAdminPage: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => openEditModal(p)}
+                            aria-label={`تعديل ${p.fullName}`}
                             title="تعديل"
                             className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-sky-600 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/40 cursor-pointer"
                           >
@@ -682,10 +803,11 @@ export const CustomerPortalAdminPage: React.FC = () => {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="cp-fullname" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     اسم العميل بالكامل
                   </label>
                   <input
+                    id="cp-fullname"
                     type="text"
                     required
                     value={fFullName}
@@ -695,10 +817,11 @@ export const CustomerPortalAdminPage: React.FC = () => {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    رقم التليفون (للدخول من التطبيق)
+                  <label htmlFor="cp-phone" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    رقم التليفون (للدخول ويُحفظ في اليوزر مانجر)
                   </label>
                   <input
+                    id="cp-phone"
                     type="text"
                     dir="ltr"
                     required
@@ -709,10 +832,11 @@ export const CustomerPortalAdminPage: React.FC = () => {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="cp-portal-pass" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     كلمة مرور دخول التطبيق
                   </label>
                   <input
+                    id="cp-portal-pass"
                     type="text"
                     dir="ltr"
                     value={fPortalPassword}
@@ -722,14 +846,28 @@ export const CustomerPortalAdminPage: React.FC = () => {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="cp-location" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     العنوان / البرج
                   </label>
                   <input
+                    id="cp-location"
                     type="text"
                     value={fLocation}
                     onChange={(e) => setFLocation(e.target.value)}
                     placeholder="شارع المحطة - عمارة 5"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label htmlFor="cp-comment" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    ملاحظات العميل (تُكتب مباشرة في اليوزر مانجر بالميكروتيك)
+                  </label>
+                  <input
+                    id="cp-comment"
+                    type="text"
+                    value={fComment}
+                    onChange={(e) => setFComment(e.target.value)}
+                    placeholder="مثال: ميعاد الدفع يوم 5 · خط مميز"
                     className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                   />
                 </div>
@@ -813,14 +951,24 @@ export const CustomerPortalAdminPage: React.FC = () => {
                 </div>
               </div>
 
-              <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={fEnabled}
-                  onChange={(e) => setFEnabled(e.target.checked)}
-                />
-                السماح لهذا العميل بالدخول إلى بوابة المشتركين
-              </label>
+              <div className="space-y-2">
+                <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={fEnabled}
+                    onChange={(e) => setFEnabled(e.target.checked)}
+                  />
+                  السماح لهذا العميل بالدخول إلى بوابة المشتركين
+                </label>
+                <label className="flex items-center gap-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={fWriteBackToMikrotik}
+                    onChange={(e) => setFWriteBackToMikrotik(e.target.checked)}
+                  />
+                  حفظ وتثبيت الاسم والهاتف والعنوان والملاحظة مباشرة في اليوزر مانجر بالميكروتيك
+                </label>
+              </div>
 
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
                 <button
