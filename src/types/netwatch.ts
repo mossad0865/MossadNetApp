@@ -1,4 +1,4 @@
-export type DeviceType = 'mikrotik' | 'ubnt' | 'cambium' | 'tplink' | 'openwrt' | 'netis' | 'other';
+export type DeviceType = 'mikrotik' | 'ubnt' | 'cambium' | 'tplink' | 'openwrt' | 'ddwrt' | 'netis' | 'other';
 export type DeviceRole = 'core' | 'tower' | 'ap' | 'cpe' | 'switch' | 'other';
 export type PollMode = 'api' | 'snmp' | 'ping';
 export type DeviceStatus = 'up' | 'down' | 'unknown';
@@ -176,6 +176,7 @@ export const DEVICE_TYPE_LABELS: Record<DeviceType, string> = {
   cambium: 'Cambium',
   tplink: 'TP-Link',
   openwrt: 'OpenWrt',
+  ddwrt: 'DD-WRT',
   netis: 'Netis',
   other: 'أخرى',
 };

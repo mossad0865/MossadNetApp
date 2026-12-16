@@ -112,6 +112,7 @@ export interface NetWatchContextValue {
   saveSettings: (next: NetworkSettings) => Promise<void>;
   saveTopologyPositions: (positions: Record<string, { x: number; y: number }>) => Promise<void>;
   loadDeviceMetrics: (deviceId: string, range: MetricRange) => Promise<MetricPoint[]>;
+  applyLiveDeviceStates: (updates: Record<string, DeviceState>) => void;
   simulateAgentOfflineToggle: () => void;
 }
 
@@ -902,6 +903,10 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [mode]
   );
 
+  const applyLiveDeviceStates = useCallback((updates: Record<string, DeviceState>) => {
+    setDeviceStates((prev) => ({ ...prev, ...updates }));
+  }, []);
+
   const simulateAgentOfflineToggle = useCallback(() => {
     if (mode !== 'demo') return;
     setAgentHeartbeat((prev) => {
@@ -948,6 +953,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       saveSettings,
       saveTopologyPositions,
       loadDeviceMetrics,
+      applyLiveDeviceStates,
       simulateAgentOfflineToggle,
     }),
     [
@@ -979,6 +985,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       saveSettings,
       saveTopologyPositions,
       loadDeviceMetrics,
+      applyLiveDeviceStates,
       simulateAgentOfflineToggle,
     ]
   );

@@ -346,6 +346,127 @@ export async function createApp() {
     res.json({ ok: true });
   });
 
+  // --- Direct Device Probe & LAN Subnet Scanner (for Local / Self-Hosted Server) ---
+  const tcpProbePort = (host: string, port: number, timeoutMs: number): Promise<number | null> =>
+    new Promise((resolve) => {
+      import('node:net').then(({ default: net }) => {
+        const sock = new net.Socket();
+        const start = Date.now();
+        let settled = false;
+        const finish = (val: number | null) => {
+          if (settled) return;
+          settled = true;
+          sock.destroy();
+          resolve(val);
+        };
+        sock.setTimeout(timeoutMs);
+        sock.once('connect', () => finish(Math.max(0.5, Date.now() - start)));
+        sock.once('timeout', () => finish(null));
+        sock.once('error', () => finish(null));
+        sock.connect(port, host);
+      });
+    });
+
+  const probeHostServer = async (ip: string, timeoutMs = 800) => {
+    const ports = [8728, 8291, 80, 443, 22, 8080];
+    const results = await Promise.all(ports.map(async (p) => ({ p, ms: await tcpProbePort(ip, p, timeoutMs) })));
+    const open = results.filter((r) => r.ms !== null);
+    const openPorts = open.map((r) => r.p);
+    const latencyMs = open.length ? Math.min(...open.map((r) => r.ms as number)) : 0;
+    let title = '';
+    let serverHeader = '';
+
+    if (openPorts.includes(80) || openPorts.includes(8080)) {
+      const httpPort = openPorts.includes(80) ? 80 : 8080;
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 900);
+        const resp = await fetch(`http://${ip}:${httpPort}/`, { signal: ctrl.signal });
+        clearTimeout(t);
+        serverHeader = resp.headers.get('server') || '';
+        const text = (await resp.text()).slice(0, 8192);
+        const m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(text);
+        if (m) title = m[1].replace(/\s+/g, ' ').trim().slice(0, 80);
+      } catch {
+        // ignore banner timeout
+      }
+    }
+
+    const combined = `${title} ${serverHeader}`.toLowerCase();
+    let vendor = 'other';
+    if (openPorts.includes(8728) || openPorts.includes(8291) || combined.includes('mikrotik') || combined.includes('routeros')) {
+      vendor = 'mikrotik';
+    } else if (combined.includes('dd-wrt') || combined.includes('ddwrt')) {
+      vendor = 'ddwrt';
+    } else if (combined.includes('openwrt') || combined.includes('luci')) {
+      vendor = 'openwrt';
+    } else if (combined.includes('ubiquiti') || combined.includes('airos') || combined.includes('ubnt') || combined.includes('unifi') || combined.includes('edgeos')) {
+      vendor = 'ubnt';
+    } else if (combined.includes('cambium') || combined.includes('epmp')) {
+      vendor = 'cambium';
+    } else if (combined.includes('tp-link') || combined.includes('tplink') || combined.includes('pharos')) {
+      vendor = 'tplink';
+    } else if (combined.includes('netis')) {
+      vendor = 'netis';
+    }
+
+    return {
+      ip,
+      reachable: openPorts.length > 0,
+      latencyMs: Math.round(latencyMs * 10) / 10,
+      openPorts,
+      vendor,
+      title,
+      serverHeader,
+    };
+  };
+
+  app.post('/api/network/probe', requireApiHeader, async (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const hostCheck = await validateAndResolveHost(String(body.host ?? ''), allowPrivateLanFromEnv());
+      if (!hostCheck.ok || !hostCheck.resolvedIp) {
+        res.status(400).json({ error: hostCheck.error || 'عنوان الجهاز غير صالح.', isPrivateLan: Boolean(hostCheck.isPrivateLan) });
+        return;
+      }
+      const probe = await probeHostServer(hostCheck.resolvedIp, 900);
+      res.json({ ok: true, probe });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'فشل فحص الجهاز.' });
+    }
+  });
+
+  app.post('/api/network/scan', requireApiHeader, async (req: Request, res: Response) => {
+    try {
+      if (!allowPrivateLanFromEnv()) {
+        res.status(400).json({
+          isPrivateLan: true,
+          error:
+            'مسح الشبكة الداخلية (192.168.x.x) يعمل مباشرة من تطبيق الأندرويد APK على هاتفك أو عبر تشغيل الخادم المحلي بـ NETWATCH_ALLOW_PRIVATE_LAN=true.',
+        });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const prefix = String(body.subnetPrefix ?? '').trim();
+      if (!/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(prefix)) {
+        res.status(400).json({ error: 'صيغة نطاق الشبكة غير صحيحة. مثال: 192.168.88' });
+        return;
+      }
+      const ips = Array.from({ length: 254 }, (_, i) => `${prefix}.${i + 1}`);
+      const found: Array<Awaited<ReturnType<typeof probeHostServer>>> = [];
+      const BATCH = 32;
+      for (let i = 0; i < ips.length; i += BATCH) {
+        const chunk = await Promise.all(ips.slice(i, i + BATCH).map((ip) => probeHostServer(ip, 380)));
+        for (const item of chunk) {
+          if (item.reachable) found.push(item);
+        }
+      }
+      res.json({ ok: true, subnetPrefix: prefix, devices: found });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'تعذر مسح الشبكة.' });
+    }
+  });
+
   // --- Frontend Serving (Vite middleware in dev, dist/ in production) ---
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {

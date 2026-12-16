@@ -33,7 +33,16 @@ import {
   type MikrotikProtocolMode,
 } from '../data/mikrotikDemo';
 import { useNetWatch } from '../context/NetWatchContext';
-import { resolveApiBaseUrl } from '../lib/apiBase';
+import {
+  formatConnectionError,
+  resolveApiBaseUrl,
+  shouldUseDirectNativeNetwork,
+} from '../lib/apiBase';
+import {
+  nativeExecuteMikrotikAction,
+  nativeFetchMikrotikSnapshot,
+  type NativeMikrotikConfig,
+} from '../lib/nativeBridge';
 import { formatBps, formatBytes } from '../utils/metrics';
 
 type SubTab =
@@ -67,6 +76,7 @@ export const MikrotikExplorerPage: React.FC = () => {
 
   // Session & data state
   const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [nativeConfig, setNativeConfig] = useState<NativeMikrotikConfig | null>(null);
   const [isDemoSession, setIsDemoSession] = useState(false);
   const [snapshot, setSnapshot] = useState<MikrotikFullSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
@@ -96,6 +106,7 @@ export const MikrotikExplorerPage: React.FC = () => {
   const [newHsComment, setNewHsComment] = useState('');
 
   const apiBase = resolveApiBaseUrl(useLocalBridge, localBridgeUrl);
+  const usingNativeDirect = shouldUseDirectNativeNetwork(useLocalBridge);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -123,6 +134,26 @@ export const MikrotikExplorerPage: React.FC = () => {
 
     setLoading(true);
     try {
+      const targetPort = Number(port) || PROTOCOL_DEFAULT_PORT[protocol];
+      if (usingNativeDirect) {
+        const cfg: NativeMikrotikConfig = {
+          host: host.trim(),
+          port: targetPort,
+          username: username.trim(),
+          password,
+          protocol,
+        };
+        const snap = await nativeFetchMikrotikSnapshot(cfg);
+        setNativeConfig(cfg);
+        setSessionToken('native-direct');
+        setIsDemoSession(false);
+        setSnapshot(snap);
+        if (snap.pppProfiles?.[0]) setNewPppProfile(snap.pppProfiles[0]);
+        if (snap.hotspotProfiles?.[0]) setNewHsProfile(snap.hotspotProfiles[0]);
+        showToast(`تم الاتصال المباشر من الهاتف بجهاز ${snap.identity}`);
+        return;
+      }
+
       const res = await fetch(`${apiBase}/api/mikrotik/connect`, {
         method: 'POST',
         headers: {
@@ -131,7 +162,7 @@ export const MikrotikExplorerPage: React.FC = () => {
         },
         body: JSON.stringify({
           host: host.trim(),
-          port: Number(port) || PROTOCOL_DEFAULT_PORT[protocol],
+          port: targetPort,
           username: username.trim(),
           password,
           protocol,
@@ -143,6 +174,7 @@ export const MikrotikExplorerPage: React.FC = () => {
         setIsPrivateLanError(Boolean(data.isPrivateLan));
         throw new Error(data.error || 'تعذر الاتصال بجهاز الميكروتيك.');
       }
+      setNativeConfig(null);
       setSessionToken(data.sessionToken);
       setIsDemoSession(false);
       setSnapshot(data.snapshot);
@@ -150,7 +182,7 @@ export const MikrotikExplorerPage: React.FC = () => {
       if (data.snapshot?.hotspotProfiles?.[0]) setNewHsProfile(data.snapshot.hotspotProfiles[0]);
       showToast(`تم الاتصال بنجاح بجهاز ${data.snapshot.identity}`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'فشل الاتصال بجهاز الميكروتيك.');
+      setErrorMsg(formatConnectionError(err, { useLocalBridge, localBridgeUrl }));
     } finally {
       setLoading(false);
     }
@@ -190,6 +222,12 @@ export const MikrotikExplorerPage: React.FC = () => {
     setLoading(true);
     setErrorMsg(null);
     try {
+      if (nativeConfig) {
+        const snap = await nativeFetchMikrotikSnapshot(nativeConfig);
+        setSnapshot(snap);
+        showToast('تم تحديث جميع البيانات من الميكروتيك.');
+        return;
+      }
       const res = await fetch(`${apiBase}/api/mikrotik/snapshot`, {
         method: 'POST',
         headers: {
@@ -203,7 +241,7 @@ export const MikrotikExplorerPage: React.FC = () => {
       setSnapshot(data.snapshot);
       showToast('تم تحديث جميع البيانات من الميكروتيك.');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'تعذر تحديث البيانات.');
+      setErrorMsg(formatConnectionError(err, { useLocalBridge, localBridgeUrl }));
     } finally {
       setLoading(false);
     }
@@ -215,10 +253,10 @@ export const MikrotikExplorerPage: React.FC = () => {
       void handleRefresh();
     }, 15_000);
     return () => window.clearInterval(id);
-  }, [autoRefresh, snapshot, isDemoSession, sessionToken]);
+  }, [autoRefresh, snapshot, isDemoSession, sessionToken, nativeConfig]);
 
   const handleDisconnect = async () => {
-    if (!isDemoSession && sessionToken) {
+    if (!isDemoSession && !nativeConfig && sessionToken) {
       fetch(`${apiBase}/api/mikrotik/disconnect`, {
         method: 'POST',
         headers: {
@@ -228,6 +266,7 @@ export const MikrotikExplorerPage: React.FC = () => {
       }).catch(() => undefined);
     }
     setAutoRefresh(false);
+    setNativeConfig(null);
     setSessionToken(null);
     setIsDemoSession(false);
     setSnapshot(null);
@@ -331,6 +370,13 @@ export const MikrotikExplorerPage: React.FC = () => {
         return;
       }
 
+      if (nativeConfig) {
+        const res = await nativeExecuteMikrotikAction(nativeConfig, action, params);
+        setSnapshot(res.snapshot);
+        showToast(res.message);
+        return;
+      }
+
       if (!sessionToken) return;
       const res = await fetch(`${apiBase}/api/mikrotik/action`, {
         method: 'POST',
@@ -346,7 +392,7 @@ export const MikrotikExplorerPage: React.FC = () => {
       setSnapshot(data.snapshot);
       showToast(data.message || 'تم تنفيذ الإجراء بنجاح.');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'فشل تنفيذ الإجراء على الميكروتيك.');
+      setErrorMsg(formatConnectionError(err, { useLocalBridge, localBridgeUrl }));
     } finally {
       setActionBusy(null);
     }
@@ -634,6 +680,15 @@ export const MikrotikExplorerPage: React.FC = () => {
                 </div>
               </div>
             </div>
+
+            {usingNativeDirect && (
+              <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+                <span>
+                  <strong>الاتصال المباشر من الهاتف مفعّل:</strong> يمكنك إدخال عنوان الراوتر المحلي مباشرة (مثل <span dir="ltr" className="font-mono-num">192.168.88.1</span>) أو IP العام بدون الحاجة لكمبيوتر أو جسر.
+                </span>
+              </div>
+            )}
 
             {/* Optional Local Bridge Toggle */}
             <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5 space-y-2.5">

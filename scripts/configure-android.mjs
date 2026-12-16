@@ -80,3 +80,18 @@ if (fs.existsSync(gradlePath)) {
   fs.writeFileSync(gradlePath, gradle, 'utf8');
   console.log(`Set Android versionName=${appVer}, versionCode=${runNum}`);
 }
+
+// 5. Install native Android networking plugin (direct MikroTik TCP API, HTTP, LAN scanner)
+const nativeSrcDir = path.join(rootDir, 'scripts', 'android-native');
+const javaPkgDir = path.join(androidDir, 'app', 'src', 'main', 'java', 'com', 'mousaad', 'networkapp');
+if (fs.existsSync(nativeSrcDir)) {
+  fs.mkdirSync(javaPkgDir, { recursive: true });
+  for (const fileName of ['MousaadNetworkPlugin.java', 'MainActivity.java']) {
+    const src = path.join(nativeSrcDir, fileName);
+    if (fs.existsSync(src)) {
+      fs.copyFileSync(src, path.join(javaPkgDir, fileName));
+    }
+  }
+  console.log('Installed native MousaadNetworkPlugin.java and MainActivity.java');
+}
+

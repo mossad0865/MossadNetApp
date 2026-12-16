@@ -27,7 +27,18 @@ import {
   type UserManSnapshot,
   type UserManUser,
 } from '../data/mikrotikDemo';
-import { resolveApiBaseUrl } from '../lib/apiBase';
+import {
+  formatConnectionError,
+  resolveApiBaseUrl,
+  shouldUseDirectNativeNetwork,
+} from '../lib/apiBase';
+import {
+  nativeConnectUserManager,
+  nativeExecuteUserManagerAction,
+  nativeFetchUserManagerSnapshot,
+  parseUserManUrlClient,
+  type NativeUserManConfig,
+} from '../lib/nativeBridge';
 import { formatBytes } from '../utils/metrics';
 
 type UmTab = 'users' | 'profiles' | 'sessions' | 'routers';
@@ -70,6 +81,7 @@ export const UserManagerPage: React.FC = () => {
 
   // Session state
   const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [nativeSession, setNativeSession] = useState<{ config: NativeUserManConfig; version: 'v7' | 'v6' } | null>(null);
   const [isDemoSession, setIsDemoSession] = useState(false);
   const [snapshot, setSnapshot] = useState<UserManSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
@@ -113,6 +125,7 @@ export const UserManagerPage: React.FC = () => {
   const [pRateLimit, setPRateLimit] = useState('4M/10M');
 
   const apiBase = resolveApiBaseUrl(useLocalBridge, localBridgeUrl);
+  const usingNativeDirect = shouldUseDirectNativeNetwork(useLocalBridge);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -135,6 +148,33 @@ export const UserManagerPage: React.FC = () => {
 
     setLoading(true);
     try {
+      if (usingNativeDirect) {
+        const parsed = parseUserManUrlClient(url.trim());
+        const cfg: NativeUserManConfig = {
+          url: parsed.normalizedUrl,
+          host: parsed.host,
+          webPort: parsed.webPort,
+          apiPort: Number(apiPort) || 8728,
+          basePath: parsed.basePath,
+          useHttps: parsed.useHttps,
+          useApiTls: false,
+          username: username.trim(),
+          password,
+          preferredVersion: version,
+          transport,
+        };
+        const res = await nativeConnectUserManager(cfg);
+        setNativeSession({ config: cfg, version: res.version });
+        setSessionToken('native-um-direct');
+        setIsDemoSession(false);
+        setSnapshot(res.snapshot);
+        const firstProfile = res.snapshot.profiles?.[0]?.name ?? '';
+        setUProfile(firstProfile);
+        setVProfile(firstProfile);
+        showToast(`تم الاتصال المباشر من الهاتف باليوزر مانجر (RouterOS ${res.version}) بنجاح.`);
+        return;
+      }
+
       const res = await fetch(`${apiBase}/api/userman/connect`, {
         method: 'POST',
         headers: {
@@ -156,6 +196,7 @@ export const UserManagerPage: React.FC = () => {
         setIsPrivateLanError(Boolean(data.isPrivateLan));
         throw new Error(data.error || 'تعذر الاتصال باليوزر مانجر.');
       }
+      setNativeSession(null);
       setSessionToken(data.sessionToken);
       setIsDemoSession(false);
       setSnapshot(data.snapshot);
@@ -164,7 +205,7 @@ export const UserManagerPage: React.FC = () => {
       setVProfile(firstProfile);
       showToast(`تم الاتصال باليوزر مانجر (RouterOS ${data.version}) بنجاح.`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'تعذر الاتصال باليوزر مانجر.');
+      setErrorMsg(formatConnectionError(err, { useLocalBridge, localBridgeUrl }));
     } finally {
       setLoading(false);
     }
@@ -193,6 +234,12 @@ export const UserManagerPage: React.FC = () => {
     setLoading(true);
     setErrorMsg(null);
     try {
+      if (nativeSession) {
+        const snap = await nativeFetchUserManagerSnapshot(nativeSession.config, nativeSession.version);
+        setSnapshot(snap);
+        showToast('تم تحديث قائمة المشتركين والباقات والجلسات.');
+        return;
+      }
       const res = await fetch(`${apiBase}/api/userman/data`, {
         method: 'POST',
         headers: {
@@ -206,14 +253,14 @@ export const UserManagerPage: React.FC = () => {
       setSnapshot(data.snapshot);
       showToast('تم تحديث قائمة المشتركين والباقات والجلسات.');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'فشل التحديث.');
+      setErrorMsg(formatConnectionError(err, { useLocalBridge, localBridgeUrl }));
     } finally {
       setLoading(false);
     }
   };
 
   const handleDisconnect = () => {
-    if (!isDemoSession && sessionToken) {
+    if (!isDemoSession && !nativeSession && sessionToken) {
       fetch(`${apiBase}/api/userman/disconnect`, {
         method: 'POST',
         headers: {
@@ -222,6 +269,7 @@ export const UserManagerPage: React.FC = () => {
         },
       }).catch(() => undefined);
     }
+    setNativeSession(null);
     setSessionToken(null);
     setIsDemoSession(false);
     setSnapshot(null);
@@ -348,6 +396,18 @@ export const UserManagerPage: React.FC = () => {
         return { generated };
       }
 
+      if (nativeSession) {
+        const res = await nativeExecuteUserManagerAction(
+          nativeSession.config,
+          nativeSession.version,
+          action,
+          params
+        );
+        setSnapshot(res.snapshot);
+        showToast(res.message);
+        return { generated: res.generated };
+      }
+
       if (!sessionToken) return {};
       const res = await fetch(`${apiBase}/api/userman/action`, {
         method: 'POST',
@@ -364,7 +424,7 @@ export const UserManagerPage: React.FC = () => {
       showToast(data.message || 'تم تنفيذ التعديل بنجاح.');
       return { generated: data.generated };
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'تعذر تنفيذ التعديل في اليوزر مانجر.');
+      setErrorMsg(formatConnectionError(err, { useLocalBridge, localBridgeUrl }));
       return {};
     } finally {
       setBusyKey(null);
@@ -611,6 +671,15 @@ export const UserManagerPage: React.FC = () => {
                 </div>
               </div>
             </div>
+
+            {usingNativeDirect && (
+              <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+                <span>
+                  <strong>الاتصال المباشر من الهاتف مفعّل:</strong> أدخل رابط اليوزر مانجر المحلي مباشرة (مثل <span dir="ltr" className="font-mono-num">http://192.168.88.1/userman</span>) وسيتصل التطبيق مباشرة من هاتفك.
+                </span>
+              </div>
+            )}
 
             <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5 space-y-2">
               <label className="flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">

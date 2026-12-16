@@ -64,7 +64,7 @@ service cloud.firestore {
         && data.keys().hasOnly(['name', 'ip', 'type', 'role', 'site', 'parentId', 'pollMode', 'enabled', 'maintenanceMode', 'notes', 'updatedAt'])
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
         && data.ip is string && data.ip.size() >= 7 && data.ip.size() <= 45 && data.ip.matches('^[0-9a-fA-F.:]+$')
-        && data.type is string && data.type in ['mikrotik', 'ubnt', 'cambium', 'tplink', 'openwrt', 'netis', 'other']
+        && data.type is string && data.type in ['mikrotik', 'ubnt', 'cambium', 'tplink', 'openwrt', 'ddwrt', 'netis', 'other']
         && data.role is string && data.role in ['core', 'tower', 'ap', 'cpe', 'switch', 'other']
         && data.site is string && data.site.size() >= 1 && data.site.size() <= 80
         && (!('parentId' in data) || data.parentId == null || (data.parentId is string && data.parentId.size() <= 128))

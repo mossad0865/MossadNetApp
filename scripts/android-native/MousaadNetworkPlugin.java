@@ -1,0 +1,842 @@
+package com.mousaad.networkapp;
+
+import com.getcapacitor.JSArray;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
+import java.net.Socket;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Enumeration;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import javax.net.ssl.HostnameVerifier;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSession;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+
+@CapacitorPlugin(name = "MousaadNetwork")
+public class MousaadNetworkPlugin extends Plugin {
+
+    private static final ExecutorService IO_POOL = Executors.newCachedThreadPool();
+    private static final Pattern TITLE_PATTERN =
+            Pattern.compile("<title[^>]*>(.*?)</title>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final int[] PROBE_PORTS = new int[]{8728, 8291, 80, 443, 22, 8080};
+
+    private static String safeStr(String value, String fallback) {
+        return value != null ? value : fallback;
+    }
+
+    private static int safeInt(Integer value, int fallback) {
+        return value != null ? value : fallback;
+    }
+
+    private static SSLSocketFactory createLenientSslSocketFactory() throws Exception {
+        TrustManager[] trustAll = new TrustManager[]{
+                new X509TrustManager() {
+                    @Override
+                    public void checkClientTrusted(X509Certificate[] chain, String authType) {
+                    }
+
+                    @Override
+                    public void checkServerTrusted(X509Certificate[] chain, String authType) {
+                    }
+
+                    @Override
+                    public X509Certificate[] getAcceptedIssuers() {
+                        return new X509Certificate[0];
+                    }
+                }
+        };
+        SSLContext sc = SSLContext.getInstance("TLS");
+        sc.init(null, trustAll, new SecureRandom());
+        return sc.getSocketFactory();
+    }
+
+    private static final HostnameVerifier LENIENT_HOST_VERIFIER = new HostnameVerifier() {
+        @Override
+        public boolean verify(String hostname, SSLSession session) {
+            return true;
+        }
+    };
+
+    // =========================================================================
+    // RouterOS Binary API (v6 legacy MD5, v6.43+, v7, plain 8728 & TLS 8729)
+    // =========================================================================
+
+    private static void writeLength(OutputStream out, int len) throws IOException {
+        if (len < 0x80) {
+            out.write(len);
+        } else if (len < 0x4000) {
+            int v = len | 0x8000;
+            out.write((v >> 8) & 0xFF);
+            out.write(v & 0xFF);
+        } else if (len < 0x200000) {
+            int v = len | 0xC00000;
+            out.write((v >> 16) & 0xFF);
+            out.write((v >> 8) & 0xFF);
+            out.write(v & 0xFF);
+        } else if (len < 0x10000000) {
+            int v = len | 0xE0000000;
+            out.write((v >> 24) & 0xFF);
+            out.write((v >> 16) & 0xFF);
+            out.write((v >> 8) & 0xFF);
+            out.write(v & 0xFF);
+        } else {
+            out.write(0xF0);
+            out.write((len >> 24) & 0xFF);
+            out.write((len >> 16) & 0xFF);
+            out.write((len >> 8) & 0xFF);
+            out.write(len & 0xFF);
+        }
+    }
+
+    private static void writeWord(OutputStream out, String word) throws IOException {
+        byte[] bytes = word.getBytes(StandardCharsets.UTF_8);
+        writeLength(out, bytes.length);
+        out.write(bytes);
+    }
+
+    private static void writeSentence(OutputStream out, List<String> words) throws IOException {
+        for (String w : words) {
+            writeWord(out, w);
+        }
+        out.write(0);
+        out.flush();
+    }
+
+    private static int readByteChecked(InputStream in) throws IOException {
+        int b = in.read();
+        if (b < 0) {
+            throw new EOFException("انقطع الاتصال بالراوتر بشكل غير متوقع.");
+        }
+        return b;
+    }
+
+    private static int readLength(InputStream in) throws IOException {
+        int b0 = readByteChecked(in);
+        if ((b0 & 0x80) == 0) {
+            return b0;
+        }
+        if ((b0 & 0xC0) == 0x80) {
+            int b1 = readByteChecked(in);
+            return ((b0 & 0x3F) << 8) | b1;
+        }
+        if ((b0 & 0xE0) == 0xC0) {
+            int b1 = readByteChecked(in);
+            int b2 = readByteChecked(in);
+            return ((b0 & 0x1F) << 16) | (b1 << 8) | b2;
+        }
+        if ((b0 & 0xF0) == 0xE0) {
+            int b1 = readByteChecked(in);
+            int b2 = readByteChecked(in);
+            int b3 = readByteChecked(in);
+            return ((b0 & 0x0F) << 24) | (b1 << 16) | (b2 << 8) | b3;
+        }
+        if (b0 == 0xF0) {
+            int b1 = readByteChecked(in);
+            int b2 = readByteChecked(in);
+            int b3 = readByteChecked(in);
+            int b4 = readByteChecked(in);
+            return (b1 << 24) | (b2 << 16) | (b3 << 8) | b4;
+        }
+        throw new IOException("طول كلمة غير صالح من الميكروتيك.");
+    }
+
+    private static byte[] readExact(InputStream in, int length) throws IOException {
+        byte[] buf = new byte[length];
+        int offset = 0;
+        while (offset < length) {
+            int n = in.read(buf, offset, length - offset);
+            if (n < 0) {
+                throw new EOFException("انقطع الاتصال بالراوتر أثناء قراءة البيانات.");
+            }
+            offset += n;
+        }
+        return buf;
+    }
+
+    private static List<String> readSentence(InputStream in) throws IOException {
+        List<String> words = new ArrayList<>();
+        while (true) {
+            int len = readLength(in);
+            if (len == 0) {
+                return words;
+            }
+            if (len > 4 * 1024 * 1024) {
+                throw new IOException("حجم رد الميكروتيك أكبر من المسموح.");
+            }
+            byte[] data = readExact(in, len);
+            words.add(new String(data, StandardCharsets.UTF_8));
+        }
+    }
+
+    private static class RosResponse {
+        List<Map<String, String>> rows = new ArrayList<>();
+        Map<String, String> doneAttrs = new LinkedHashMap<>();
+        String trapMessage = null;
+        String fatalMessage = null;
+    }
+
+    private static RosResponse executeSentence(InputStream in, OutputStream out, List<String> words) throws IOException {
+        writeSentence(out, words);
+        RosResponse resp = new RosResponse();
+        while (true) {
+            List<String> sentence = readSentence(in);
+            if (sentence.isEmpty()) {
+                continue;
+            }
+            String type = sentence.get(0);
+            Map<String, String> attrs = new LinkedHashMap<>();
+            for (int i = 1; i < sentence.size(); i++) {
+                String w = sentence.get(i);
+                if (w.startsWith("=")) {
+                    int idx = w.indexOf('=', 1);
+                    if (idx > 1) {
+                        attrs.put(w.substring(1, idx), w.substring(idx + 1));
+                    } else {
+                        attrs.put(w.substring(1), "");
+                    }
+                }
+            }
+            if ("!re".equals(type)) {
+                resp.rows.add(attrs);
+            } else if ("!trap".equals(type)) {
+                String msg = attrs.get("message");
+                resp.trapMessage = (msg != null && !msg.isEmpty()) ? msg : "رفض الميكروتيك تنفيذ الأمر.";
+            } else if ("!fatal".equals(type)) {
+                String msg = attrs.get("message");
+                resp.fatalMessage = (msg != null && !msg.isEmpty()) ? msg : "خطأ حرج من الميكروتيك.";
+                break;
+            } else if ("!done".equals(type)) {
+                resp.doneAttrs.putAll(attrs);
+                break;
+            }
+        }
+        return resp;
+    }
+
+    private static byte[] hexToBytes(String hex) {
+        String clean = hex.trim();
+        int len = clean.length();
+        byte[] out = new byte[len / 2];
+        for (int i = 0; i + 1 < len; i += 2) {
+            int hi = Character.digit(clean.charAt(i), 16);
+            int lo = Character.digit(clean.charAt(i + 1), 16);
+            out[i / 2] = (byte) (((hi & 0xF) << 4) | (lo & 0xF));
+        }
+        return out;
+    }
+
+    private static String computeLegacyMd5Response(String password, String hexChallenge) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("MD5");
+        md.update((byte) 0);
+        md.update(password.getBytes(StandardCharsets.UTF_8));
+        md.update(hexToBytes(hexChallenge));
+        byte[] digest = md.digest();
+        StringBuilder sb = new StringBuilder("00");
+        for (byte b : digest) {
+            sb.append(String.format(Locale.US, "%02x", b & 0xFF));
+        }
+        return sb.toString();
+    }
+
+    private static Socket openMikrotikSocket(String host, int port, boolean useTls, int timeoutMs) throws Exception {
+        Socket raw = new Socket();
+        raw.connect(new InetSocketAddress(host, port), timeoutMs);
+        raw.setSoTimeout(timeoutMs);
+        if (!useTls) {
+            return raw;
+        }
+        SSLSocketFactory factory = createLenientSslSocketFactory();
+        SSLSocket ssl = (SSLSocket) factory.createSocket(raw, host, port, true);
+        ssl.setSoTimeout(timeoutMs);
+        ssl.startHandshake();
+        return ssl;
+    }
+
+    private static void loginMikrotik(InputStream in, OutputStream out, String username, String password) throws Exception {
+        List<String> login1 = new ArrayList<>();
+        login1.add("/login");
+        login1.add("=name=" + username);
+        login1.add("=password=" + password);
+
+        RosResponse r1 = executeSentence(in, out, login1);
+        if (r1.fatalMessage != null) {
+            throw new IOException("فشل الدخول للميكروتيك: " + r1.fatalMessage);
+        }
+
+        String challenge = r1.doneAttrs.get("ret");
+        if (challenge != null && !challenge.isEmpty()) {
+            // RouterOS pre-6.43 challenge-response login
+            String responseHash = computeLegacyMd5Response(password, challenge);
+            List<String> login2 = new ArrayList<>();
+            login2.add("/login");
+            login2.add("=name=" + username);
+            login2.add("=response=" + responseHash);
+            RosResponse r2 = executeSentence(in, out, login2);
+            if (r2.fatalMessage != null) {
+                throw new IOException("فشل الدخول للميكروتيك: " + r2.fatalMessage);
+            }
+            if (r2.trapMessage != null) {
+                throw new IOException("بيانات الدخول غير صحيحة: " + r2.trapMessage);
+            }
+            return;
+        }
+
+        if (r1.trapMessage != null) {
+            // Some very old RouterOS versions reject =password= on first step; retry bare /login
+            List<String> legacyInit = new ArrayList<>();
+            legacyInit.add("/login");
+            RosResponse rInit = executeSentence(in, out, legacyInit);
+            String legacyChallenge = rInit.doneAttrs.get("ret");
+            if (legacyChallenge != null && !legacyChallenge.isEmpty()) {
+                String responseHash = computeLegacyMd5Response(password, legacyChallenge);
+                List<String> login2 = new ArrayList<>();
+                login2.add("/login");
+                login2.add("=name=" + username);
+                login2.add("=response=" + responseHash);
+                RosResponse r2 = executeSentence(in, out, login2);
+                if (r2.trapMessage != null) {
+                    throw new IOException("بيانات الدخول غير صحيحة: " + r2.trapMessage);
+                }
+                if (r2.fatalMessage != null) {
+                    throw new IOException("فشل الدخول للميكروتيك: " + r2.fatalMessage);
+                }
+                return;
+            }
+            throw new IOException("بيانات الدخول غير صحيحة: " + r1.trapMessage);
+        }
+    }
+
+    @PluginMethod
+    public void mikrotikBatch(final PluginCall call) {
+        final String host = safeStr(call.getString("host", ""), "").trim();
+        final int port = safeInt(call.getInt("port", 8728), 8728);
+        final String username = safeStr(call.getString("username", ""), "").trim();
+        final String password = safeStr(call.getString("password", ""), "");
+        final boolean useTls = Boolean.TRUE.equals(call.getBoolean("useTls", false));
+        final int timeoutMs = Math.max(2000, Math.min(25000, safeInt(call.getInt("timeoutMs", 9000), 9000)));
+        final JSArray commandsArr = call.getArray("commands");
+
+        if (host.isEmpty() || username.isEmpty()) {
+            call.reject("يرجى إدخال عنوان الميكروتيك واسم المستخدم.");
+            return;
+        }
+
+        IO_POOL.execute(new Runnable() {
+            @Override
+            public void run() {
+                Socket socket = null;
+                try {
+                    socket = openMikrotikSocket(host, port, useTls, timeoutMs);
+                    InputStream in = new BufferedInputStream(socket.getInputStream());
+                    OutputStream out = new BufferedOutputStream(socket.getOutputStream());
+
+                    loginMikrotik(in, out, username, password);
+
+                    JSArray results = new JSArray();
+                    if (commandsArr != null) {
+                        for (int i = 0; i < commandsArr.length(); i++) {
+                            JSONObject cmdObj = commandsArr.getJSONObject(i);
+                            String path = cmdObj.optString("path", "").trim();
+                            JSONArray args = cmdObj.optJSONArray("args");
+
+                            List<String> words = new ArrayList<>();
+                            words.add(path);
+                            if (args != null) {
+                                for (int j = 0; j < args.length(); j++) {
+                                    words.add(args.optString(j, ""));
+                                }
+                            }
+
+                            JSObject item = new JSObject();
+                            try {
+                                RosResponse resp = executeSentence(in, out, words);
+                                if (resp.fatalMessage != null) {
+                                    item.put("ok", false);
+                                    item.put("error", resp.fatalMessage);
+                                    results.put(item);
+                                    break;
+                                }
+                                if (resp.trapMessage != null) {
+                                    item.put("ok", false);
+                                    item.put("error", resp.trapMessage);
+                                } else {
+                                    JSArray rows = new JSArray();
+                                    for (Map<String, String> row : resp.rows) {
+                                        JSObject rObj = new JSObject();
+                                        for (Map.Entry<String, String> entry : row.entrySet()) {
+                                            rObj.put(entry.getKey(), entry.getValue());
+                                        }
+                                        rows.put(rObj);
+                                    }
+                                    item.put("ok", true);
+                                    item.put("rows", rows);
+                                }
+                            } catch (Exception cmdEx) {
+                                item.put("ok", false);
+                                item.put("error", cmdEx.getMessage() != null ? cmdEx.getMessage() : "خطأ أثناء تنفيذ الأمر.");
+                            }
+                            results.put(item);
+                        }
+                    }
+
+                    JSObject ret = new JSObject();
+                    ret.put("ok", true);
+                    ret.put("results", results);
+                    call.resolve(ret);
+                } catch (Exception ex) {
+                    String msg = ex.getMessage();
+                    if (msg == null || msg.isEmpty()) {
+                        msg = "تعذر الاتصال بجهاز الميكروتيك على " + host + ":" + port;
+                    }
+                    call.reject(msg);
+                } finally {
+                    if (socket != null) {
+                        try {
+                            socket.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // =========================================================================
+    // Native HTTP/HTTPS Request (No CORS, Local Self-Signed TLS Supported)
+    // =========================================================================
+
+    @PluginMethod
+    public void httpRequest(final PluginCall call) {
+        final String urlStr = safeStr(call.getString("url", ""), "").trim();
+        final String method = safeStr(call.getString("method", "GET"), "GET").trim().toUpperCase(Locale.US);
+        final JSObject headersObj = call.getObject("headers", new JSObject());
+        final String body = call.getString("body", null);
+        final int timeoutMs = Math.max(1500, Math.min(20000, safeInt(call.getInt("timeoutMs", 8000), 8000)));
+
+        if (urlStr.isEmpty()) {
+            call.reject("الرابط غير صالح.");
+            return;
+        }
+
+        IO_POOL.execute(new Runnable() {
+            @Override
+            public void run() {
+                HttpURLConnection conn = null;
+                try {
+                    URL url = new URL(urlStr);
+                    conn = (HttpURLConnection) url.openConnection();
+                    if (conn instanceof HttpsURLConnection) {
+                        HttpsURLConnection https = (HttpsURLConnection) conn;
+                        https.setSSLSocketFactory(createLenientSslSocketFactory());
+                        https.setHostnameVerifier(LENIENT_HOST_VERIFIER);
+                    }
+                    conn.setConnectTimeout(timeoutMs);
+                    conn.setReadTimeout(timeoutMs);
+                    conn.setInstanceFollowRedirects(true);
+                    conn.setRequestMethod(method);
+
+                    if (headersObj != null) {
+                        Iterator<String> keys = headersObj.keys();
+                        while (keys.hasNext()) {
+                            String k = keys.next();
+                            String v = headersObj.getString(k, null);
+                            if (v != null) {
+                                conn.setRequestProperty(k, v);
+                            }
+                        }
+                    }
+
+                    if (body != null && ("POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method))) {
+                        conn.setDoOutput(true);
+                        byte[] outBytes = body.getBytes(StandardCharsets.UTF_8);
+                        OutputStream os = conn.getOutputStream();
+                        os.write(outBytes);
+                        os.flush();
+                        os.close();
+                    }
+
+                    int status = conn.getResponseCode();
+                    InputStream stream = (status >= 200 && status < 400)
+                            ? conn.getInputStream()
+                            : conn.getErrorStream();
+                    String responseBody = readStreamLimited(stream, 2 * 1024 * 1024);
+                    String serverHeader = conn.getHeaderField("Server");
+
+                    JSObject ret = new JSObject();
+                    ret.put("status", status);
+                    ret.put("body", responseBody);
+                    ret.put("serverHeader", serverHeader != null ? serverHeader : "");
+                    call.resolve(ret);
+                } catch (Exception ex) {
+                    String msg = ex.getMessage();
+                    if (msg == null || msg.isEmpty()) {
+                        msg = "فشل الاتصال بالرابط " + urlStr;
+                    }
+                    call.reject(msg);
+                } finally {
+                    if (conn != null) {
+                        conn.disconnect();
+                    }
+                }
+            }
+        });
+    }
+
+    private static String readStreamLimited(InputStream stream, int maxBytes) throws IOException {
+        if (stream == null) return "";
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int total = 0;
+        int n;
+        while ((n = stream.read(buf)) != -1) {
+            int toWrite = Math.min(n, maxBytes - total);
+            if (toWrite > 0) {
+                baos.write(buf, 0, toWrite);
+                total += toWrite;
+            }
+            if (total >= maxBytes) break;
+        }
+        stream.close();
+        return new String(baos.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    // =========================================================================
+    // Local Wi-Fi Subnet Detection, Device Fingerprinting & Parallel LAN Scanner
+    // =========================================================================
+
+    private static String detectVendor(List<Integer> openPorts, String title, String serverHeader) {
+        String combined = ((title != null ? title : "") + " " + (serverHeader != null ? serverHeader : ""))
+                .toLowerCase(Locale.US);
+
+        if (openPorts.contains(8728) || openPorts.contains(8291)
+                || combined.contains("mikrotik") || combined.contains("routeros")) {
+            return "mikrotik";
+        }
+        if (combined.contains("dd-wrt") || combined.contains("ddwrt")) {
+            return "ddwrt";
+        }
+        if (combined.contains("openwrt") || combined.contains("luci")) {
+            return "openwrt";
+        }
+        if (combined.contains("ubiquiti") || combined.contains("airos") || combined.contains("ubnt")
+                || combined.contains("airmax") || combined.contains("unifi") || combined.contains("edgeos")
+                || combined.contains("edgemax") || combined.contains("nanostation") || combined.contains("litebeam")) {
+            return "ubnt";
+        }
+        if (combined.contains("cambium") || combined.contains("epmp") || combined.contains("cnmaestro")) {
+            return "cambium";
+        }
+        if (combined.contains("tp-link") || combined.contains("tplink") || combined.contains("pharos")
+                || combined.contains("omada")) {
+            return "tplink";
+        }
+        if (combined.contains("netis")) {
+            return "netis";
+        }
+        return "other";
+    }
+
+    private static String[] fetchHttpBanner(String host, int port, boolean useHttps) {
+        HttpURLConnection conn = null;
+        try {
+            String scheme = useHttps ? "https" : "http";
+            URL url = new URL(scheme + "://" + host + ":" + port + "/");
+            conn = (HttpURLConnection) url.openConnection();
+            if (conn instanceof HttpsURLConnection) {
+                HttpsURLConnection https = (HttpsURLConnection) conn;
+                https.setSSLSocketFactory(createLenientSslSocketFactory());
+                https.setHostnameVerifier(LENIENT_HOST_VERIFIER);
+            }
+            conn.setConnectTimeout(900);
+            conn.setReadTimeout(900);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestMethod("GET");
+
+            int code = conn.getResponseCode();
+            String server = conn.getHeaderField("Server");
+            InputStream stream = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+            String html = readStreamLimited(stream, 12 * 1024);
+            String title = "";
+            Matcher m = TITLE_PATTERN.matcher(html);
+            if (m.find()) {
+                title = m.group(1).replaceAll("\\s+", " ").trim();
+                if (title.length() > 80) {
+                    title = title.substring(0, 80);
+                }
+            }
+            return new String[]{title, server != null ? server : ""};
+        } catch (Exception ignored) {
+            return new String[]{"", ""};
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    private static JSObject probeSingleHost(String ip, int timeoutMs, boolean fetchBanner) {
+        List<Integer> openPorts = new ArrayList<>();
+        double bestLatency = -1.0;
+
+        for (int port : PROBE_PORTS) {
+            Socket s = new Socket();
+            long start = System.nanoTime();
+            try {
+                s.connect(new InetSocketAddress(ip, port), timeoutMs);
+                double ms = (System.nanoTime() - start) / 1_000_000.0;
+                openPorts.add(port);
+                if (bestLatency < 0 || ms < bestLatency) {
+                    bestLatency = ms;
+                }
+            } catch (Exception ignored) {
+            } finally {
+                try {
+                    s.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        boolean reachable = !openPorts.isEmpty();
+
+        if (!reachable) {
+            long start = System.nanoTime();
+            try {
+                InetAddress addr = InetAddress.getByName(ip);
+                if (addr.isReachable(timeoutMs)) {
+                    reachable = true;
+                    bestLatency = (System.nanoTime() - start) / 1_000_000.0;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        String title = "";
+        String serverHeader = "";
+        if (reachable && fetchBanner) {
+            if (openPorts.contains(80)) {
+                String[] info = fetchHttpBanner(ip, 80, false);
+                title = info[0];
+                serverHeader = info[1];
+            } else if (openPorts.contains(443)) {
+                String[] info = fetchHttpBanner(ip, 443, true);
+                title = info[0];
+                serverHeader = info[1];
+            } else if (openPorts.contains(8080)) {
+                String[] info = fetchHttpBanner(ip, 8080, false);
+                title = info[0];
+                serverHeader = info[1];
+            }
+        }
+
+        String vendor = detectVendor(openPorts, title, serverHeader);
+
+        JSArray portsArr = new JSArray();
+        for (Integer p : openPorts) {
+            portsArr.put(p);
+        }
+
+        JSObject out = new JSObject();
+        out.put("ip", ip);
+        out.put("reachable", reachable);
+        out.put("latencyMs", bestLatency >= 0 ? Math.round(bestLatency * 10.0) / 10.0 : 0.0);
+        out.put("openPorts", portsArr);
+        out.put("vendor", vendor);
+        out.put("title", title);
+        out.put("serverHeader", serverHeader);
+        return out;
+    }
+
+    @PluginMethod
+    public void probeDevice(final PluginCall call) {
+        final String host = safeStr(call.getString("host", ""), "").trim();
+        final int timeoutMs = Math.max(250, Math.min(5000, safeInt(call.getInt("timeoutMs", 900), 900)));
+        final boolean fetchBanner = Boolean.TRUE.equals(call.getBoolean("fetchBanner", true));
+
+        if (host.isEmpty()) {
+            call.reject("يرجى إدخال عنوان الجهاز.");
+            return;
+        }
+
+        IO_POOL.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSObject res = probeSingleHost(host, timeoutMs, fetchBanner);
+                    call.resolve(res);
+                } catch (Exception ex) {
+                    call.reject(ex.getMessage() != null ? ex.getMessage() : "فشل فحص الجهاز.");
+                }
+            }
+        });
+    }
+
+    @PluginMethod
+    public void getLocalSubnet(final PluginCall call) {
+        IO_POOL.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String preferredIp = null;
+                    String fallbackIp = null;
+                    Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+                    while (interfaces != null && interfaces.hasMoreElements()) {
+                        NetworkInterface nif = interfaces.nextElement();
+                        if (!nif.isUp() || nif.isLoopback() || nif.isVirtual()) continue;
+                        String name = nif.getName().toLowerCase(Locale.US);
+                        Enumeration<InetAddress> addrs = nif.getInetAddresses();
+                        while (addrs.hasMoreElements()) {
+                            InetAddress addr = addrs.nextElement();
+                            if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                                String ip = addr.getHostAddress();
+                                if (ip != null && !ip.startsWith("169.254.")) {
+                                    if (name.startsWith("wlan") || name.startsWith("eth") || name.startsWith("ap")) {
+                                        preferredIp = ip;
+                                    } else if (fallbackIp == null) {
+                                        fallbackIp = ip;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    String chosen = preferredIp != null ? preferredIp : fallbackIp;
+                    String prefix = "";
+                    if (chosen != null) {
+                        int lastDot = chosen.lastIndexOf('.');
+                        if (lastDot > 0) {
+                            prefix = chosen.substring(0, lastDot);
+                        }
+                    }
+                    JSObject ret = new JSObject();
+                    ret.put("ip", chosen != null ? chosen : "");
+                    ret.put("subnetPrefix", prefix);
+                    call.resolve(ret);
+                } catch (Exception ex) {
+                    JSObject ret = new JSObject();
+                    ret.put("ip", "");
+                    ret.put("subnetPrefix", "");
+                    call.resolve(ret);
+                }
+            }
+        });
+    }
+
+    @PluginMethod
+    public void scanSubnet(final PluginCall call) {
+        final String subnetPrefix = safeStr(call.getString("subnetPrefix", ""), "").trim();
+        final int startHost = Math.max(1, Math.min(254, safeInt(call.getInt("startHost", 1), 1)));
+        final int endHost = Math.max(startHost, Math.min(254, safeInt(call.getInt("endHost", 254), 254)));
+        final int timeoutMs = Math.max(200, Math.min(1500, safeInt(call.getInt("timeoutMs", 380), 380)));
+
+        if (!subnetPrefix.matches("^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$")) {
+            call.reject("صيغة الشبكة غير صحيحة. مثال صحيح: 192.168.88 أو 192.168.1");
+            return;
+        }
+
+        IO_POOL.execute(new Runnable() {
+            @Override
+            public void run() {
+                ExecutorService scanPool = Executors.newFixedThreadPool(40);
+                try {
+                    List<Future<JSObject>> futures = new ArrayList<>();
+                    for (int h = startHost; h <= endHost; h++) {
+                        final String ip = subnetPrefix + "." + h;
+                        futures.add(scanPool.submit(new Callable<JSObject>() {
+                            @Override
+                            public JSObject call() {
+                                return probeSingleHost(ip, timeoutMs, true);
+                            }
+                        }));
+                    }
+
+                    List<JSObject> found = new ArrayList<>();
+                    for (Future<JSObject> f : futures) {
+                        try {
+                            JSObject item = f.get();
+                            if (Boolean.TRUE.equals(item.getBoolean("reachable", false))) {
+                                found.add(item);
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+
+                    Collections.sort(found, new Comparator<JSObject>() {
+                        @Override
+                        public int compare(JSObject a, JSObject b) {
+                            int oa = extractLastOctet(a.getString("ip", "0.0.0.0"));
+                            int ob = extractLastOctet(b.getString("ip", "0.0.0.0"));
+                            return Integer.compare(oa, ob);
+                        }
+                    });
+
+                    JSArray arr = new JSArray();
+                    for (JSObject item : found) {
+                        arr.put(item);
+                    }
+
+                    JSObject ret = new JSObject();
+                    ret.put("ok", true);
+                    ret.put("subnetPrefix", subnetPrefix);
+                    ret.put("devices", arr);
+                    call.resolve(ret);
+                } catch (Exception ex) {
+                    call.reject(ex.getMessage() != null ? ex.getMessage() : "فشل مسح الشبكة المحلية.");
+                } finally {
+                    scanPool.shutdownNow();
+                }
+            }
+        });
+    }
+
+    private static int extractLastOctet(String ip) {
+        if (ip == null) return 0;
+        int idx = ip.lastIndexOf('.');
+        if (idx < 0) return 0;
+        try {
+            return Integer.parseInt(ip.substring(idx + 1));
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+}

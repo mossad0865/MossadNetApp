@@ -4,7 +4,10 @@ import {
   ChevronLeft,
   ChevronRight,
   Edit3,
+  Loader2,
   Plus,
+  Radar,
+  RefreshCw,
   Search,
   Trash2,
   Wrench,
@@ -17,6 +20,7 @@ import {
   STATUS_LABELS,
   type Device,
   type DeviceRole,
+  type DeviceState,
   type DeviceType,
 } from '../types/netwatch';
 import {
@@ -25,7 +29,10 @@ import {
   formatBps,
   formatUptime,
 } from '../utils/metrics';
+import { isNativeAndroidNetworkAvailable, nativeProbeDevice } from '../lib/nativeBridge';
+import { formatConnectionError } from '../lib/apiBase';
 import { DeviceFormModal } from './DeviceFormModal';
+import { NetworkScannerModal } from './NetworkScannerModal';
 
 interface Props {
   onSelectDevice: (deviceId: string) => void;
@@ -34,7 +41,7 @@ interface Props {
 const PAGE_SIZE = 12;
 
 export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
-  const { devices, deviceStates, isAdmin, saveDevice, deleteDevice } = useNetWatch();
+  const { devices, deviceStates, isAdmin, saveDevice, deleteDevice, applyLiveDeviceStates } = useNetWatch();
 
   const [search, setSearch] = useState('');
   const [siteFilter, setSiteFilter] = useState('all');
@@ -44,8 +51,11 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
   const [page, setPage] = useState(1);
 
   const [modalOpen, setModalOpen] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
   const [editingDevice, setEditingDevice] = useState<Device | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<Device | null>(null);
+  const [pollingAll, setPollingAll] = useState(false);
+  const [pollStatusMsg, setPollStatusMsg] = useState<string | null>(null);
 
   const stats = useMemo(() => computeOverviewStats(devices, deviceStates), [devices, deviceStates]);
 
@@ -78,6 +88,114 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
   const handleOpenEdit = (dev: Device) => {
     setEditingDevice(dev);
     setModalOpen(true);
+  };
+
+  const handlePollAllDevices = async () => {
+    const enabledDevices = devices.filter((d) => d.enabled);
+    if (enabledDevices.length === 0) {
+      setPollStatusMsg('لا توجد أجهزة مضافة للفحص. اضغط على "اكتشاف الشبكة" أو "إضافة جهاز".');
+      return;
+    }
+    setPollingAll(true);
+    setPollStatusMsg(null);
+    const nativeReady = isNativeAndroidNetworkAvailable();
+    const updates: Record<string, DeviceState> = {};
+    let upCount = 0;
+    let downCount = 0;
+    let firstErr: string | null = null;
+
+    try {
+      const BATCH = 10;
+      for (let i = 0; i < enabledDevices.length; i += BATCH) {
+        const chunk = enabledDevices.slice(i, i + BATCH);
+        await Promise.all(
+          chunk.map(async (dev) => {
+            const now = new Date().toISOString();
+            const existing = deviceStates[dev.id];
+            try {
+              let reachable = false;
+              let latencyMs = 0;
+              if (nativeReady) {
+                const probe = await nativeProbeDevice(dev.ip, 1000);
+                reachable = probe.reachable;
+                latencyMs = probe.latencyMs;
+              } else {
+                const res = await fetch('/api/network/probe', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'X-Requested-With': 'NetWatch',
+                  },
+                  body: JSON.stringify({ host: dev.ip }),
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                  if (!firstErr) firstErr = data.error || null;
+                  return;
+                }
+                reachable = Boolean(data.probe?.reachable);
+                latencyMs = Number(data.probe?.latencyMs || 0);
+              }
+
+              if (reachable) upCount += 1;
+              else downCount += 1;
+
+              updates[dev.id] = {
+                deviceId: dev.id,
+                status: reachable ? 'up' : 'down',
+                latencyMs: reachable ? latencyMs : 0,
+                packetLoss: reachable ? 0 : 100,
+                cpu: existing?.cpu ?? null,
+                memPct: existing?.memPct ?? null,
+                temp: existing?.temp ?? null,
+                uptimeSec: existing?.uptimeSec ?? null,
+                rxBps: existing?.rxBps ?? 0,
+                txBps: existing?.txBps ?? 0,
+                clientsOnline: existing?.clientsOnline ?? 0,
+                lastSeen: reachable ? now : existing?.lastSeen || now,
+                since: existing?.status === (reachable ? 'up' : 'down') ? existing.since : now,
+              };
+            } catch (err) {
+              if (!firstErr) firstErr = formatConnectionError(err);
+            }
+          })
+        );
+      }
+
+      if (Object.keys(updates).length > 0) {
+        applyLiveDeviceStates(updates);
+        setPollStatusMsg(`تم فحص ${upCount + downCount} جهاز: ${upCount} متصل · ${downCount} منقطع.`);
+      } else if (firstErr) {
+        setPollStatusMsg(firstErr);
+      }
+    } finally {
+      setPollingAll(false);
+    }
+  };
+
+  const handleImportScannedDevices = async (
+    items: Array<{
+      ip: string;
+      name: string;
+      type: DeviceType;
+      latencyMs: number;
+      openPorts: number[];
+      title: string;
+    }>
+  ) => {
+    for (const item of items) {
+      await saveDevice({
+        name: item.name,
+        ip: item.ip,
+        type: item.type,
+        role: item.type === 'mikrotik' ? 'core' : item.type === 'ubnt' ? 'ap' : 'other',
+        site: 'الشبكة المحلية',
+        parentId: null,
+        pollMode: item.type === 'mikrotik' ? 'api' : 'ping',
+        enabled: true,
+        notes: item.title ? `${item.title} · Ports: ${item.openPorts.join(', ')}` : `Ports: ${item.openPorts.join(', ')}`,
+      });
+    }
   };
 
   return (
@@ -231,18 +349,44 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
               ))}
             </div>
 
+            <button
+              type="button"
+              disabled={pollingAll}
+              onClick={handlePollAllDevices}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+            >
+              {pollingAll ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+              {pollingAll ? 'جاري الفحص...' : 'فحص الأجهزة الآن'}
+            </button>
+
             {isAdmin && (
-              <button
-                type="button"
-                onClick={handleOpenAdd}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Plus className="w-4 h-4" />
-                إضافة جهاز
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => setScannerOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Radar className="w-4 h-4" />
+                  اكتشاف الشبكة
+                </button>
+                <button
+                  type="button"
+                  onClick={handleOpenAdd}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  إضافة جهاز
+                </button>
+              </>
             )}
           </div>
         </div>
+
+        {pollStatusMsg && (
+          <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3.5 py-2 text-xs text-sky-800 dark:text-sky-200">
+            {pollStatusMsg}
+          </div>
+        )}
 
         {/* High-Density WISP Device Table */}
         <div className="overflow-x-auto -mx-4 px-4">
@@ -450,6 +594,13 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
           onSave={saveDevice}
         />
       )}
+
+      <NetworkScannerModal
+        open={scannerOpen}
+        onClose={() => setScannerOpen(false)}
+        existingDevices={devices}
+        onImportDevices={handleImportScannedDevices}
+      />
 
       {confirmDelete && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4" role="dialog" aria-modal="true" dir="rtl">
