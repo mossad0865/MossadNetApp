@@ -1,4 +1,4 @@
-name: Build Mossad Net APK & Release
+name: Build Mossad Net (Android APK + Windows 7 32-bit EXE) & Release
 
 on:
   push:
@@ -20,6 +20,11 @@ permissions:
 jobs:
   build-android-apk:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      apk_sha256: ${{ steps.verify.outputs.sha256 }}
 
     steps:
       - name: Checkout repository
@@ -96,7 +101,7 @@ jobs:
       - name: TypeScript typecheck
         run: npm run lint
 
-      - name: Run MikroTik, User Manager, Signing, and Metrics tests
+      - name: Run full unit and integration test suite
         run: npm test
 
       - name: Build web bundle (Vite)
@@ -150,27 +155,111 @@ jobs:
           path: release-output/Mossad-Net.apk
           retention-days: 30
 
-      - name: Publish GitHub Release with signed APK
+  build-windows-exe:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Compute release version
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.release_version }}" ]; then
+            TAG="${{ inputs.release_version }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="v1.0.${{ github.run_number }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Install root dependencies
+        shell: bash
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Build web bundle & prepare Windows 7 32-bit desktop assets
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          npm run build
+          node scripts/prepare-desktop.mjs
+
+      - name: Install Electron 22.3.27 (Windows 7 SP1 32-bit & 64-bit)
+        shell: bash
+        run: |
+          cd desktop
+          npm install --no-audit --no-fund
+
+      - name: Build Windows 7 32-bit Setup & Portable EXE (ia32)
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          cd desktop
+          npm run build:win
+
+      - name: Verify generated Windows EXE artifacts
+        shell: bash
+        run: |
+          mkdir -p release-output-win
+          cp desktop/dist-win/Mossad-Net-Win7-32bit-Setup.exe release-output-win/
+          cp desktop/dist-win/Mossad-Net-Win7-32bit-Portable.exe release-output-win/
+          ls -lh release-output-win/
+
+      - name: Upload Windows EXE workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mossad-Net-Windows-EXE
+          path: release-output-win/*.exe
+          retention-days: 30
+
+  publish-release:
+    needs: [build-android-apk, build-windows-exe]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Android APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Mossad-Net-APK
+          path: release-assets
+
+      - name: Download Windows EXE artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: Mossad-Net-Windows-EXE
+          path: release-assets
+
+      - name: List release assets
+        run: ls -lh release-assets/
+
+      - name: Publish unified GitHub Release (Android APK + Windows 7 32-bit/64-bit EXE)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: Mossad Net ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.build-android-apk.outputs.tag }}
+          name: Mossad Net ${{ needs.build-android-apk.outputs.tag }}
           body: |
-            ## Mossad Net (Android Release APK)
+            ## Mossad Net — نسخة الموبايل (Android) ونسخة الكمبيوتر (Windows)
 
-            حمّل ملف **`Mossad-Net.apk`** من الأسفل وثبّته مباشرة على هاتف الأندرويد.
-
-            ### بيانات الإصدار والتوقيع الثابت (البصمة):
-            - **الإصدار:** `${{ steps.meta.outputs.version }}` (Build `${{ steps.meta.outputs.version_code }}`)
+            ### 1) نسخة الأندرويد (الموبايل):
+            - **`Mossad-Net.apk`** — ملف Release موقّع ببصمة ثابتة لتحديث التطبيق مباشرة فوق النسخة السابقة بدون فقدان البيانات.
+            - **الإصدار:** `${{ needs.build-android-apk.outputs.version }}` (Build `${{ needs.build-android-apk.outputs.version_code }}`)
             - **معرّف الحزمة:** `com.mousaad.networkapp`
-            - **بصمة التوقيع (SHA-256):** `${{ steps.verify.outputs.sha256 }}`
-            - **التحديث التلقائي فوق النسخة السابقة:** مفعّل (نفس البصمة الثابتة في كل إصدار — إذا كنت تثبت فوق نسخة قديمة جداً قبل تفعيل البصمة احذف النسخة القديمة مرة واحدة فقط، وبعدها كل التحديثات القادمة ستنزل فوق البرنامج مباشرة بدون فقدان البيانات).
+            - **بصمة التوقيع (SHA-256):** `${{ needs.build-android-apk.outputs.apk_sha256 }}`
 
-            ### المميزات المضمّنة في هذا الإصدار:
-            - اتصال مباشر بجهاز **الميكروتيك** (RouterOS v6/v7 API و REST) لقراءة الواجهات والسرعات، PPPoE، الهوتسبوت، الوايرلس، DHCP Leases، Queues، LEDs، والسجل الحي.
-            - إدارة **اليوزر مانجر (User Manager)** بالكامل (قراءة، إضافة، تعديل، تفعيل/تعطيل، تصفير، وتوليد كروت جماعي).
-            - بوابة عملاء بتحديث لحظي وأمر تحديث مباشر مع Firebase والميكروتيك وتحديث تلقائي مجدول.
-            - لوحة مراقبة WISP كاملة باللغة العربية (RTL) مع وضع ليلي/نهاري وخريطة الشبكة.
-          files: release-output/Mossad-Net.apk
+            ### 2) نسخة الكمبيوتر (Windows 7 / 8 / 10 / 11 — يعمل على 32-bit و 64-bit):
+            - **`Mossad-Net-Win7-32bit-Setup.exe`** — مثبّت كامل للكمبيوتر مع اختصار على سطح المكتب وقائمة ابدأ وتحديث مباشر فوق النسخة السابقة.
+            - **`Mossad-Net-Win7-32bit-Portable.exe`** — نسخة محمولة تعمل بضغطة مزدوجة مباشرة بدون تثبيت.
+            - تعمل نسخة الكمبيوتر باتصال مباشر بشبكتك المحلية (الميكروتيك، اليوزر مانجر، واكتشاف الأجهزة) بدون الحاجة لأي برنامج إضافي أو جهاز وسيط.
+          files: release-assets/*
           fail_on_unmatched_files: true
           make_latest: true

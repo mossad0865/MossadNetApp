@@ -10,10 +10,11 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test server/mikrotikProtocol.test.ts server/mikrotikIntegration.test.ts src/utils/metrics.test.ts src/lib/customerPortal.test.ts src/lib/adminVault.test.ts src/lib/customerSync.test.ts scripts/androidSigning.test.ts",
+    "test": "tsx --test server/mikrotikProtocol.test.ts server/mikrotikIntegration.test.ts src/utils/metrics.test.ts src/lib/customerPortal.test.ts src/lib/adminVault.test.ts src/lib/customerSync.test.ts scripts/androidSigning.test.ts scripts/win7Desktop.test.ts",
     "android:sync": "npm run build && (test -d android || npx cap add android) && node scripts/configure-android.mjs && npx cap sync android",
     "android:apk": "npm run android:sync && ANDROID_KEYSTORE_FILE=\"${ANDROID_KEYSTORE_FILE:-$PWD/android-signing/mossad-net.p12}\" ANDROID_KEYSTORE_PASSWORD=\"${ANDROID_KEYSTORE_PASSWORD:-android}\" ANDROID_KEY_ALIAS=\"${ANDROID_KEY_ALIAS:-androiddebugkey}\" ANDROID_KEY_PASSWORD=\"${ANDROID_KEY_PASSWORD:-android}\" sh -c 'cd android && chmod +x gradlew && ./gradlew assembleRelease'",
-    "android:keystore": "node scripts/generate-keystore.mjs"
+    "android:keystore": "node scripts/generate-keystore.mjs",
+    "desktop:prepare": "npm run build && node scripts/prepare-desktop.mjs"
   },
   "dependencies": {
     "@capacitor/android": "8.7.1",

@@ -8,11 +8,17 @@ build/
 .aistudio/
 *.local
 
-# Android / Capacitor generated build output & keystores
+# Android / Capacitor & Windows Desktop generated build output & keystores
 android/
 release-output/
+release-output-win/
+release-assets/
+desktop/node_modules/
+desktop/build/
+desktop/dist-win/
 *.apk
 *.aab
+*.exe
 *.keystore
 *.jks
 *-private-release.p12

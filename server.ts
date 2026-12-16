@@ -27,8 +27,8 @@ import {
   type UserManVersion,
 } from './server/usermanClient.ts';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const resolvedDirname =
+  typeof __dirname !== 'undefined' ? __dirname : path.dirname(fileURLToPath(import.meta.url));
 
 const ALLOWED_MK_PROTOCOLS: ReadonlySet<string> = new Set([
   'api',
@@ -92,7 +92,12 @@ function requireApiHeader(req: Request, res: Response, next: NextFunction): void
   next();
 }
 
-export async function createApp() {
+export interface CreateAppOptions {
+  distDir?: string;
+  staticOnly?: boolean;
+}
+
+export async function createApp(options: CreateAppOptions = {}) {
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -514,8 +519,8 @@ export async function createApp() {
     }
   });
 
-  // --- Frontend Serving (Vite middleware in dev, dist/ in production) ---
-  const isProd = process.env.NODE_ENV === 'production';
+  // --- Frontend Serving (Vite middleware in dev, dist/ in production/desktop) ---
+  const isProd = options.staticOnly || process.env.NODE_ENV === 'production';
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -524,7 +529,7 @@ export async function createApp() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distDir = options.distDir ? path.resolve(options.distDir) : path.resolve(resolvedDirname, 'dist');
     if (fs.existsSync(distDir)) {
       app.use(express.static(distDir));
       app.get('*', (_req: Request, res: Response) => {
@@ -536,14 +541,16 @@ export async function createApp() {
   return app;
 }
 
-const PORT = Number(process.env.PORT || 3000);
-createApp()
-  .then((app) => {
-    app.listen(PORT, '0.0.0.0', () => {
-      console.log(`NetWatch server listening on http://0.0.0.0:${PORT}`);
+if (process.env.MOSSAD_DESKTOP_EMBED !== '1') {
+  const PORT = Number(process.env.PORT || 3000);
+  createApp()
+    .then((app) => {
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`NetWatch server listening on http://0.0.0.0:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed starting NetWatch server:', err);
+      process.exit(1);
     });
-  })
-  .catch((err) => {
-    console.error('Failed starting NetWatch server:', err);
-    process.exit(1);
-  });
+}
