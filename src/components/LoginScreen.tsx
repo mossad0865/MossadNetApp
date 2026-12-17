@@ -334,7 +334,7 @@ export const LoginScreen: React.FC = () => {
             <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-start gap-2 text-xs text-slate-500 dark:text-slate-400">
               <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
               <span>
-                كلمات مرور راوتر الإدارة لا تُرفع أبداً إلى السحابة وتبقى محلية بالذاكرة فقط.
+                إعدادات الإدارة والراوتر معزولة تماماً داخل صلاحيات المدير فقط في Firebase ولا يمكن لأي عميل الوصول إليها.
               </span>
             </div>
           </div>

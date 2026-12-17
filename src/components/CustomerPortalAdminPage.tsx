@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  CloudUpload,
   Copy,
   Edit3,
   ExternalLink,
@@ -44,11 +45,14 @@ export const CustomerPortalAdminPage: React.FC = () => {
     adminVault,
     portalConfig,
     portalProfiles,
+    cloudPortalSyncedCount,
+    lastCloudSyncError,
     duplicatePortalCount,
     savePortalConfig,
     savePortalProfile,
     cleanupDuplicatePortalProfiles,
     deletePortalProfile,
+    pushAllLocalToFirebase,
   } = useNetWatch();
 
   // Config form state
@@ -56,6 +60,7 @@ export const CustomerPortalAdminPage: React.FC = () => {
   const [savingCfg, setSavingCfg] = useState(false);
   const [cleaningDups, setCleaningDups] = useState(false);
   const [pushingAll, setPushingAll] = useState(false);
+  const [pushingCloud, setPushingCloud] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -96,11 +101,27 @@ export const CustomerPortalAdminPage: React.FC = () => {
       const res = await savePortalConfig(cfg);
       showToast(
         res.cloudSynced
-          ? 'تم حفظ إعدادات بوابة العملاء ورابط الميكروتيك سحابياً بنجاح.'
-          : 'تم حفظ إعدادات بوابة العملاء محلياً (فعّل تأكيد البريد للمزامنة السحابية).'
+          ? 'تم حفظ إعدادات بوابة العملاء ورابط الميكروتيك في Firebase سحابياً بنجاح.'
+          : res.cloudError || 'تم حفظ إعدادات بوابة العملاء بنجاح.'
       );
     } finally {
       setSavingCfg(false);
+    }
+  };
+
+  const handlePushAllToFirebase = async () => {
+    setPushingCloud(true);
+    try {
+      const res = await pushAllLocalToFirebase();
+      if (res.cloudSynced) {
+        showToast(
+          `تم رفع ${res.profilesSynced} عميل وإعدادات الشبكة إلى Firebase بنجاح! يمكن للعملاء الدخول الآن من أي موبايل.`
+        );
+      } else {
+        showToast(res.cloudError || 'تعذر الرفع إلى Firebase — تأكد من الاتصال بالإنترنت.');
+      }
+    } finally {
+      setPushingCloud(false);
     }
   };
 
@@ -229,8 +250,10 @@ export const CustomerPortalAdminPage: React.FC = () => {
       setModalOpen(false);
       showToast(
         (res.cloudSynced
-          ? `تم حفظ بيانات "${profile.fullName}" سحابياً بنجاح.`
-          : `تم حفظ بيانات "${profile.fullName}" بنجاح.`) + mkStatusNote
+          ? `تم حفظ بيانات "${profile.fullName}" ورفعها إلى Firebase سحابياً بنجاح.`
+          : res.cloudError
+            ? `تم حفظ "${profile.fullName}" محلياً فقط: ${res.cloudError}`
+            : `تم حفظ بيانات "${profile.fullName}" بنجاح.`) + mkStatusNote
       );
     } finally {
       setSavingProfile(false);
@@ -336,6 +359,20 @@ export const CustomerPortalAdminPage: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            data-testid="portal-push-firebase-btn"
+            disabled={pushingCloud}
+            onClick={handlePushAllToFirebase}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-violet-600 hover:bg-violet-700 disabled:opacity-50 text-white text-sm font-semibold cursor-pointer"
+          >
+            <CloudUpload className={`w-4 h-4 ${pushingCloud ? 'animate-pulse' : ''}`} />
+            {pushingCloud
+              ? 'جاري الرفع إلى Firebase...'
+              : mode === 'firebase'
+                ? `رفع الكل لـ Firebase (${cloudPortalSyncedCount})`
+                : 'رفع الكل إلى Firebase'}
+          </button>
+          <button
+            type="button"
             disabled={pushingAll || portalProfiles.length === 0}
             onClick={handlePushAllToUserManager}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-sm font-semibold cursor-pointer"
@@ -353,6 +390,23 @@ export const CustomerPortalAdminPage: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {lastCloudSyncError && mode === 'firebase' && (
+        <div
+          role="alert"
+          className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs sm:text-sm text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-3"
+        >
+          <span>{lastCloudSyncError}</span>
+          <button
+            type="button"
+            onClick={handlePushAllToFirebase}
+            disabled={pushingCloud}
+            className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer"
+          >
+            إعادة الرفع إلى Firebase
+          </button>
+        </div>
+      )}
 
       {toast && (
         <div
@@ -613,7 +667,7 @@ export const CustomerPortalAdminPage: React.FC = () => {
         <div className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-200">
           <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
           <span>
-            <strong>أمان البيانات:</strong> كلمة مرور راوتر الأدمن لا تُرفع أبداً لقاعدة البيانات. يتم حفظ ملفات المشتركين بمفاتيح مشفّرة (SHA-256) بحيث لا يرى أي عميل إلا حسابه الشخصي فقط. لسحب كل العملاء بضغطة واحدة، افتح تبويب <strong>اليوزر مانجر</strong> واضغط <strong>"مزامنة لبوابة العملاء"</strong>.
+            <strong>المزامنة السحابية والأمان:</strong> كل عميل تسحبه أو تعدّله يُرفع تلقائياً إلى Firebase بمفتاح مشفّر (SHA-256) ليتمكن العميل من تسجيل الدخول فوراً من أي هاتف، ولا يرى أي عميل إلا حسابه فقط.
           </span>
         </div>
       </form>

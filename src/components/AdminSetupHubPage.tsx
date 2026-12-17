@@ -3,6 +3,7 @@ import {
   Check,
   ChevronLeft,
   CloudDownload,
+  CloudUpload,
   Copy,
   CreditCard,
   Download,
@@ -61,11 +62,14 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
     portalConfig,
     savePortalConfig,
     portalProfiles,
+    cloudPortalSyncedCount,
+    lastCloudSyncError,
     savePortalProfile,
     syncPortalProfilesBatch,
+    pushAllLocalToFirebase,
   } = useNetWatch();
 
-  // Setup form state (initialized from saved local vault)
+  // Setup form state (initialized from saved vault)
   const [vaultForm, setVaultForm] = useState<LocalAdminVault>(adminVault);
   const [customerPortalUrl, setCustomerPortalUrl] = useState(portalConfig.customerPortalUrl);
   const [fixedPass, setFixedPass] = useState(portalConfig.defaultFixedPassword || '0000');
@@ -77,6 +81,7 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
   // Pull / Push / Import state
   const [pulling, setPulling] = useState(false);
   const [pushingToMk, setPushingToMk] = useState(false);
+  const [pushingFirebase, setPushingFirebase] = useState(false);
   const [importingFile, setImportingFile] = useState(false);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -133,8 +138,8 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
         usermanUrl:
           vaultForm.usermanUrl.trim() || `http://${vaultForm.mikrotikHost.trim()}/userman`,
       };
-      await saveAdminVault(nextVault);
-      await savePortalConfig({
+      const vaultRes = await saveAdminVault(nextVault);
+      const cfgRes = await savePortalConfig({
         ...portalConfig,
         wispName: wispName.trim() || portalConfig.wispName,
         routerHost: nextVault.mikrotikHost,
@@ -145,14 +150,45 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
         ),
         defaultFixedPassword: fixedPass.trim() || '0000',
       });
-      showToast(
-        'ok',
-        'تم حفظ بيانات الميكروتيك واليوزر مانجر نهائياً على جهازك! لن تحتاج لإدخالها مرة أخرى.'
-      );
+      if (mode === 'demo') {
+        showToast('ok', 'تم حفظ بيانات الميكروتيك واليوزر مانجر في الوضع التجريبي بنجاح.');
+      } else if (vaultRes.cloudSynced && cfgRes.cloudSynced) {
+        showToast(
+          'ok',
+          'تم حفظ بيانات الميكروتيك واليوزر مانجر في Firebase سحابياً! ستُحفظ تلقائياً على كل أجهزتك وحتى بعد إعادة تثبيت التطبيق.'
+        );
+      } else {
+        showToast(
+          'err',
+          vaultRes.cloudError ||
+            cfgRes.cloudError ||
+            'تم الحفظ محلياً لكن تعذر الرفع إلى Firebase حالياً — جرّب زر «رفع الكل إلى Firebase».'
+        );
+      }
     } catch (err) {
       showToast('err', err instanceof Error ? err.message : 'تعذر حفظ الإعدادات.');
     } finally {
       setSavingSetup(false);
+    }
+  };
+
+  const handlePushAllToFirebase = async () => {
+    setPushingFirebase(true);
+    try {
+      const res = await pushAllLocalToFirebase();
+      if (res.cloudSynced) {
+        showToast(
+          'ok',
+          `تم رفع كل البيانات إلى Firebase بنجاح (${res.profilesSynced} عميل${res.vaultSynced ? ' + بيانات الميكروتيك واليوزر مانجر' : ''})! يمكن الآن الدخول من أي موبايل مباشرة.`
+        );
+      } else {
+        showToast(
+          'err',
+          res.cloudError || 'تعذر الرفع إلى Firebase — تأكد من الاتصال بالإنترنت وصلاحية حساب الإدارة.'
+        );
+      }
+    } finally {
+      setPushingFirebase(false);
     }
   };
 
@@ -199,10 +235,17 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
           buildPortalProfileFromUserMan(u, conn.snapshot, portalConfig)
         );
         const res = await syncPortalProfilesBatch(mapped);
-        showToast(
-          'ok',
-          `تم سحب ${res.synced} عميل مباشرة من الميكروتيك وحفظهم في Firebase ${res.cloudSynced ? 'سحابياً' : 'محلياً'}!`
-        );
+        if (res.cloudSynced) {
+          showToast(
+            'ok',
+            `تم سحب ${res.synced} عميل مباشرة من الميكروتيك ورفعهم إلى Firebase سحابياً! يمكن للعملاء الدخول الآن من أي هاتف.`
+          );
+        } else {
+          showToast(
+            'err',
+            `تم سحب ${res.synced} عميل محلياً لكن تعذر الرفع إلى Firebase: ${res.cloudError || 'تحقق من الإنترنت'}`
+          );
+        }
         return;
       }
 
@@ -234,10 +277,17 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
         buildPortalProfileFromUserMan(u, data.snapshot, portalConfig)
       );
       const synced = await syncPortalProfilesBatch(mapped);
-      showToast(
-        'ok',
-        `تم سحب ${synced.synced} عميل من الميكروتيك وحفظهم في Firebase بنجاح!`
-      );
+      if (synced.cloudSynced) {
+        showToast(
+          'ok',
+          `تم سحب ${synced.synced} عميل من الميكروتيك ورفعهم إلى Firebase بنجاح! جاهزون للدخول من أي موبايل.`
+        );
+      } else {
+        showToast(
+          'err',
+          `تم سحب ${synced.synced} عميل محلياً لكن تعذر الرفع إلى Firebase: ${synced.cloudError || 'تحقق من الاتصال'}`
+        );
+      }
     } catch (err) {
       showToast(
         'err',
@@ -412,10 +462,14 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
         }
       }
       setEditing(null);
-      showToast(
-        'ok',
-        `تم تحديث بروفايل "${updated.fullName}" (اليوزر: ${updated.umUsername}) ${res.cloudSynced ? 'في Firebase' : 'محلياً'} بنجاح.${mkNote}`
-      );
+      if (mode !== 'demo' && !res.cloudSynced && res.cloudError) {
+        showToast('err', `تم الحفظ محلياً لكن تعذر الرفع إلى Firebase: ${res.cloudError}`);
+      } else {
+        showToast(
+          'ok',
+          `تم تحديث بروفايل "${updated.fullName}" (اليوزر: ${updated.umUsername}) ${res.cloudSynced ? 'في Firebase سحابياً' : 'محلياً'} بنجاح.${mkNote}`
+        );
+      }
     } finally {
       setSavingEdit(false);
     }
@@ -457,10 +511,18 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
       {/* Page Intro + Quick Jump Actions */}
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div className="space-y-1">
-          <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-            <span>{configured ? 'بيانات الراوتر محفوظة على جهازك' : 'الخطوة الأولى — الإعداد لمرة واحدة'}</span>
+          <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 flex-wrap">
+            <span>
+              {configured
+                ? 'بيانات الراوتر محفوظة ومتزامنة عبر Firebase'
+                : 'الخطوة الأولى — الإعداد لمرة واحدة (تُحفظ في Firebase)'}
+            </span>
             <span aria-hidden="true">·</span>
-            <span className="font-mono-num">{portalProfiles.length} مشترك محفوظ</span>
+            <span className="font-mono-num">
+              {mode === 'firebase'
+                ? `${cloudPortalSyncedCount} مشترك مرفوع على Firebase`
+                : `${portalProfiles.length} مشترك محفوظ`}
+            </span>
           </div>
           <h2 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
             الإعداد السريع وربط الميكروتيك والعملاء
@@ -468,6 +530,20 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="push-all-firebase-btn"
+            onClick={handlePushAllToFirebase}
+            disabled={pushingFirebase}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+          >
+            {pushingFirebase ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <CloudUpload className="w-3.5 h-3.5" />
+            )}
+            {pushingFirebase ? 'جاري الرفع إلى Firebase...' : 'رفع كل البيانات إلى Firebase'}
+          </button>
           <button
             type="button"
             onClick={() => onNavigateTab('mikrotik')}
@@ -487,6 +563,23 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
         </div>
       </div>
 
+      {lastCloudSyncError && mode === 'firebase' && (
+        <div
+          role="alert"
+          className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs sm:text-sm text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-3"
+        >
+          <span>{lastCloudSyncError}</span>
+          <button
+            type="button"
+            onClick={handlePushAllToFirebase}
+            disabled={pushingFirebase}
+            className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer"
+          >
+            إعادة الرفع إلى Firebase
+          </button>
+        </div>
+      )}
+
       {toast && (
         <div
           role="status"
@@ -501,7 +594,7 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
         </div>
       )}
 
-      {/* Step 1: Persistent MikroTik & User Manager Device Vault */}
+      {/* Step 1: Persistent MikroTik & User Manager Cloud Admin Vault */}
       <form
         onSubmit={handleSaveSetup}
         className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-5"
@@ -509,19 +602,19 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-4">
           <div>
             <h3 className="text-base font-bold text-slate-900 dark:text-white">
-              01. بيانات الميكروتيك واليوزر مانجر الثابتة
+              01. بيانات الميكروتيك واليوزر مانجر المحفوظة في Firebase
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              أدخل بيانات الراوتر مرة واحدة فقط؛ يتم حفظها بأمان على جهازك وتعبئتها تلقائياً في كل الشاشات.
+              أدخل بيانات الراوتر مرة واحدة فقط؛ تُحفظ سحابياً لحسابات الإدارة وتظهر تلقائياً على أي جهاز أو بعد إعادة تثبيت البرنامج.
             </p>
           </div>
           <div className="flex items-center gap-2">
             {configured && (
               <button
                 type="button"
-                onClick={() => {
-                  resetAdminVault();
-                  showToast('ok', 'تم مسح بيانات الراوتر المحفوظة من هذا الجهاز.');
+                onClick={async () => {
+                  await resetAdminVault(true);
+                  showToast('ok', 'تم مسح بيانات الراوتر المحفوظة محلياً ومن Firebase.');
                 }}
                 className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
               >
@@ -535,7 +628,7 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap"
             >
               {savingSetup ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-              {configured ? 'تحديث البيانات المحفوظة' : 'حفظ البيانات وتثبيتها'}
+              {configured ? 'تحديث البيانات في Firebase' : 'حفظ البيانات ورفعها لـ Firebase'}
             </button>
           </div>
         </div>
@@ -742,7 +835,7 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
           <div className="flex items-start gap-2 text-xs text-slate-500 dark:text-slate-400 pt-1">
             <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
             <span>
-              كلمة مرور الراوتر تُخزّن مشفّرة محلياً داخل هذا الهاتف/المتصفح فقط ولا تُرفع إلى Firebase أبداً.
+              تُحفظ بيانات الميكروتيك واليوزر مانجر في خزنة الإدارة المحمية داخل Firebase (مقصورة على حسابات الإدارة فقط وممنوعة تماماً عن العملاء)، فتظل جاهزة تلقائياً عند فتح البرنامج من أي هاتف أو بعد إعادة التثبيت.
             </span>
           </div>
         </div>

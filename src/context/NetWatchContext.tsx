@@ -86,6 +86,14 @@ import {
   normalizeSemver,
   sanitizeReleaseUrl,
 } from '../lib/appUpdates';
+import {
+  formatCloudSyncError,
+  hydrateAdminVaultFromCloud,
+  isValidCloudAccessKey,
+  sanitizeAdminVaultForCloud,
+  sanitizePortalProfileForCloud,
+  shouldAutoSeedEmptyCloud,
+} from '../lib/cloudSync';
 import type {
   AdminInvite,
   AgentCommand,
@@ -194,38 +202,36 @@ function mapPortalProfileDoc(id: string, data: Record<string, unknown>): PortalP
   };
 }
 
-function serializePortalProfileForFirestore(p: PortalProfile): Record<string, unknown> {
-  const payload: Record<string, unknown> = {
-    accessKey: p.accessKey,
-    customerId: safeCustomerId(p.customerId || p.umUsername),
-    phone: (p.phone || '').slice(0, 32),
-    fullName: (p.fullName || p.umUsername || 'مشترك').slice(0, 120),
-    umUsername: (p.umUsername || 'user').slice(0, 80),
-    umPassword: (p.umPassword || '').slice(0, 80),
-    portalUrl: sanitizePortalUrl(p.portalUrl).slice(0, 200),
-    profile: (p.profile || '').slice(0, 80),
-    rateLimit: (p.rateLimit || '').slice(0, 64),
+function serializePortalProfileForFirestore(
+  p: PortalProfile,
+  config: PortalConfig = DEFAULT_PORTAL_CONFIG
+): Record<string, unknown> {
+  const sanitized = sanitizePortalProfileForCloud(p, config, serverTimestamp());
+  if (sanitized) return sanitized.firestoreData;
+  const fallbackKey = computePortalAccessKey(
+    normalizePortalIdentifier(p.phone || p.umUsername || 'user'),
+    config.defaultFixedPassword || '0000'
+  );
+  return {
+    accessKey: isValidCloudAccessKey(p.accessKey) ? p.accessKey : fallbackKey,
+    customerId: safeCustomerId(p.customerId || p.umUsername || 'user'),
+    phone: (p.phone || '').trim().slice(0, 32),
+    fullName: (p.fullName || p.umUsername || 'مشترك').trim().slice(0, 120) || 'مشترك',
+    umUsername: (p.umUsername || 'user').trim().slice(0, 80) || 'user',
+    umPassword: (p.umPassword || '').trim().slice(0, 80),
+    portalUrl: sanitizePortalUrl(p.portalUrl || config.customerPortalUrl).slice(0, 200),
+    profile: (p.profile || '').trim().slice(0, 80),
+    rateLimit: (p.rateLimit || '').trim().slice(0, 64),
     downloadUsed: Math.max(0, Math.round(Number(p.downloadUsed) || 0)),
     uploadUsed: Math.max(0, Math.round(Number(p.uploadUsed) || 0)),
     transferLimit: Math.max(0, Math.round(Number(p.transferLimit) || 0)),
-    uptimeUsed: (p.uptimeUsed || '00:00:00').slice(0, 64),
+    uptimeUsed: (p.uptimeUsed || '00:00:00').trim().slice(0, 64) || '00:00:00',
     status: p.status === 'expired' || p.status === 'disabled' ? p.status : 'active',
     online: Boolean(p.online),
-    enabled: Boolean(p.enabled),
+    enabled: p.enabled !== false,
     lastSyncedAt: (p.lastSyncedAt || new Date().toISOString()).slice(0, 64),
     updatedAt: serverTimestamp(),
   };
-  if (p.location) payload.location = p.location.slice(0, 160);
-  if (p.comment) payload.comment = p.comment.slice(0, 200);
-  if (p.wispName) payload.wispName = p.wispName.slice(0, 80);
-  if (p.supportPhone) payload.supportPhone = p.supportPhone.slice(0, 32);
-  if (p.price) payload.price = p.price.slice(0, 32);
-  if (p.validity) payload.validity = p.validity.slice(0, 48);
-  if (p.endTime) payload.endTime = p.endTime.slice(0, 64);
-  if (p.uptimeLimit) payload.uptimeLimit = p.uptimeLimit.slice(0, 64);
-  if (p.framedIp) payload.framedIp = p.framedIp.slice(0, 45);
-  if (p.portalPasswordHint) payload.portalPasswordHint = p.portalPasswordHint.slice(0, 32);
-  return payload;
 }
 
 export interface NetWatchContextValue {
@@ -259,11 +265,23 @@ export interface NetWatchContextValue {
   };
   portalConfig: PortalConfig;
   portalProfiles: PortalProfile[];
+  cloudPortalSyncedCount: number;
+  lastCloudSyncError: string | null;
 
-  // Local device-only Admin Vault (MikroTik & User Manager saved credentials)
+  // Cloud-synced Admin Vault (MikroTik & User Manager saved credentials, admin-only)
   adminVault: LocalAdminVault;
-  saveAdminVault: (next: LocalAdminVault) => Promise<LocalAdminVault>;
-  resetAdminVault: () => void;
+  adminVaultCloudLoaded: boolean;
+  saveAdminVault: (
+    next: LocalAdminVault
+  ) => Promise<LocalAdminVault & { cloudSynced?: boolean; cloudError?: string }>;
+  resetAdminVault: (clearCloud?: boolean) => Promise<void>;
+  pushAllLocalToFirebase: () => Promise<{
+    profilesSynced: number;
+    vaultSynced: boolean;
+    configSynced: boolean;
+    cloudSynced: boolean;
+    cloudError?: string;
+  }>;
 
   loginWithEmail: (email: string, password: string) => Promise<void>;
   loginWithGoogle: () => Promise<void>;
@@ -308,15 +326,26 @@ export interface NetWatchContextValue {
   setTeamUserRole: (uid: string, role: 'admin' | 'viewer') => Promise<void>;
 
   // Customer Portal admin operations
-  savePortalConfig: (next: PortalConfig) => Promise<{ cloudSynced: boolean }>;
+  savePortalConfig: (next: PortalConfig) => Promise<{ cloudSynced: boolean; cloudError?: string }>;
   savePortalProfile: (
     profile: PortalProfile,
     previousAccessKey?: string
-  ) => Promise<{ cloudSynced: boolean }>;
+  ) => Promise<{ cloudSynced: boolean; cloudError?: string }>;
   syncPortalProfilesBatch: (
     profiles: PortalProfile[]
-  ) => Promise<{ synced: number; added: number; updated: number; cleanedDuplicates: number; cloudSynced: boolean }>;
-  cleanupDuplicatePortalProfiles: () => Promise<{ removed: number; cloudSynced: boolean }>;
+  ) => Promise<{
+    synced: number;
+    added: number;
+    updated: number;
+    cleanedDuplicates: number;
+    cloudSynced: boolean;
+    cloudError?: string;
+  }>;
+  cleanupDuplicatePortalProfiles: () => Promise<{
+    removed: number;
+    cloudSynced: boolean;
+    cloudError?: string;
+  }>;
   deletePortalProfile: (accessKey: string) => Promise<void>;
 
   // App Auto-Update & Version Gate Policy
@@ -404,6 +433,12 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const fulfillingOrdersRef = useRef<Set<string>>(new Set());
 
   const [adminVault, setAdminVault] = useState<LocalAdminVault>(() => loadLocalAdminVault());
+  const [adminVaultCloudLoaded, setAdminVaultCloudLoaded] = useState<boolean>(mode === 'demo');
+  const [cloudPortalSyncedCount, setCloudPortalSyncedCount] = useState<number>(0);
+  const [lastCloudSyncError, setLastCloudSyncError] = useState<string | null>(null);
+  const autoSeededVaultRef = useRef(false);
+  const autoSeededConfigRef = useRef(false);
+  const autoSeededProfilesRef = useRef(false);
   const [teamUsers, setTeamUsers] = useState<UserProfile[]>(() =>
     mode === 'demo'
       ? [
@@ -495,7 +530,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const lowerEmail = (nextUser.email || '').trim().toLowerCase();
         const isBootEmail = lowerEmail === BOOTSTRAPPED_ADMIN_EMAIL;
         let isInvited = false;
-        if (!isBootEmail && nextUser.emailVerified && lowerEmail) {
+        if (!isBootEmail && lowerEmail) {
           try {
             const invSnap = await getDoc(doc(db, 'adminInvites', lowerEmail));
             isInvited = invSnap.exists();
@@ -511,8 +546,8 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             const data = snap.data();
             const resolvedRole: 'admin' | 'viewer' =
               data.role === 'admin' || shouldBeAdmin ? 'admin' : 'viewer';
-            // If bootstrapped or invited admin verified email later, upgrade Firestore user doc too
-            if (shouldBeAdmin && nextUser.emailVerified && data.role !== 'admin') {
+            // Promote bootstrapped or invited admin doc cleanly so role is synced in Firestore
+            if (shouldBeAdmin && data.role !== 'admin') {
               try {
                 await updateDoc(userRef, { role: 'admin' });
               } catch {
@@ -526,25 +561,24 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               role: resolvedRole,
             });
           } else {
-            const firestoreRole = shouldBeAdmin && nextUser.emailVerified ? 'admin' : 'viewer';
-            const uiRole: 'admin' | 'viewer' = shouldBeAdmin ? 'admin' : 'viewer';
+            const resolvedRole: 'admin' | 'viewer' = shouldBeAdmin ? 'admin' : 'viewer';
             const profilePayload = {
               uid: nextUser.uid,
               email: nextUser.email || 'user@netwatch.local',
               displayName: nextUser.displayName || (nextUser.email?.split('@')[0] ?? 'مستخدم'),
-              role: firestoreRole,
+              role: resolvedRole,
               createdAt: serverTimestamp(),
             };
             try {
               await setDoc(userRef, profilePayload);
-            } catch {
-              // Fall back gracefully if write denied before email verification
+            } catch (writeErr) {
+              console.warn('Could not initialize user doc:', writeErr);
             }
             setUserProfile({
               uid: nextUser.uid,
               email: profilePayload.email,
               displayName: profilePayload.displayName,
-              role: uiRole,
+              role: resolvedRole,
             });
           }
           setMode('firebase');
@@ -563,6 +597,10 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           }
         }
       } else {
+        setAdminVaultCloudLoaded(false);
+        autoSeededVaultRef.current = false;
+        autoSeededConfigRef.current = false;
+        autoSeededProfilesRef.current = false;
         setMode((prev) => (prev === 'demo' || prev === 'customer' ? prev : 'unauthenticated'));
       }
       setAuthReady(true);
@@ -838,8 +876,46 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       )
     );
 
-    // 11. Portal Config & Customer Portal Profiles (Admin only)
+    // 11. Admin Cloud Vault, Portal Config & Customer Portal Profiles (Admin only)
     if (isAdmin) {
+      // 11a. Strictly Admin-Only Cloud Vault (/adminVault/main) — syncs MikroTik & User Manager settings across reinstalls & phones
+      unsubs.push(
+        onSnapshot(
+          doc(db, 'adminVault', 'main'),
+          (snap) => {
+            if (snap.exists()) {
+              const d = snap.data() as Record<string, unknown>;
+              const hydrated = hydrateAdminVaultFromCloud(
+                d,
+                d.updatedAt ? toIso(d.updatedAt) : undefined
+              );
+              const cached = saveLocalAdminVault(hydrated);
+              setAdminVault(cached);
+              setLastCloudSyncError(null);
+            } else {
+              // If cloud vault doesn't exist yet but this phone has saved local credentials, upload them automatically!
+              const localVault = loadLocalAdminVault();
+              if (isAdminVaultConfigured(localVault) && !autoSeededVaultRef.current) {
+                autoSeededVaultRef.current = true;
+                const actor = fbUser.email || userProfile?.email || 'admin';
+                void setDoc(
+                  doc(db, 'adminVault', 'main'),
+                  sanitizeAdminVaultForCloud(localVault, actor, serverTimestamp())
+                ).catch((err) => {
+                  console.warn('Auto-seed adminVault/main warning:', err);
+                });
+              }
+            }
+            setAdminVaultCloudLoaded(true);
+          },
+          (error) => {
+            console.warn('adminVault/main subscription warning:', error);
+            setAdminVaultCloudLoaded(true);
+          }
+        )
+      );
+
+      // 11b. Portal Config (/portalConfig/main)
       unsubs.push(
         onSnapshot(
           doc(db, 'portalConfig', 'main'),
@@ -869,8 +945,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               setPortalConfig(merged);
               writeLocalJson(LOCAL_PORTAL_CONFIG_KEY, merged);
 
-              // Auto-prefill non-secret network addresses (host/port/usermanUrl) on fresh devices
-              // so secondary admin accounts don't have to re-type them manually.
+              // Auto-prefill network addresses if vault isn't configured yet
               setAdminVault((prevVault) => {
                 if (isAdminVaultConfigured(prevVault)) return prevVault;
                 if (
@@ -887,25 +962,91 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   usermanUrl: merged.usermanUrl || prevVault.usermanUrl,
                 };
               });
+            } else if (!autoSeededConfigRef.current) {
+              const localCfg = readLocalJson<Partial<PortalConfig> | null>(LOCAL_PORTAL_CONFIG_KEY, null);
+              if (localCfg && (localCfg.routerHost || localCfg.customerPortalUrl || localCfg.wispName)) {
+                autoSeededConfigRef.current = true;
+                const cleanCfg: PortalConfig = { ...DEFAULT_PORTAL_CONFIG, ...localCfg };
+                void setDoc(doc(db, 'portalConfig', 'main'), {
+                  wispName: cleanCfg.wispName.trim().slice(0, 80) || DEFAULT_PORTAL_CONFIG.wispName,
+                  supportPhone: (cleanCfg.supportPhone || '').trim().slice(0, 32),
+                  customerPortalUrl: sanitizePortalUrl(cleanCfg.customerPortalUrl),
+                  routerHost: (cleanCfg.routerHost || '').trim().slice(0, 120) || DEFAULT_PORTAL_CONFIG.routerHost,
+                  routerApiPort: Math.min(65535, Math.max(1, Number(cleanCfg.routerApiPort) || 8728)),
+                  usermanUrl: sanitizePortalUrl(cleanCfg.usermanUrl),
+                  defaultPasswordMode: cleanCfg.defaultPasswordMode || 'fixed',
+                  defaultFixedPassword:
+                    (cleanCfg.defaultFixedPassword || '0000').trim().slice(0, 32) || '0000',
+                  updatedAt: serverTimestamp(),
+                }).catch((err) => {
+                  console.warn('Auto-seed portalConfig/main warning:', err);
+                });
+              }
             }
           },
           (error) => console.warn('portalConfig/main warning (using local config):', error)
         )
       );
 
+      // 11c. Customer Portal Profiles (/portalProfiles)
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'portalProfiles'), limit(500)),
+          query(collection(db, 'portalProfiles'), limit(1500)),
           (snap) => {
             const cloudProfiles = snap.docs.map((d) =>
               mapPortalProfileDoc(d.id, d.data() as Record<string, unknown>)
             );
-            // Firestore is the single authoritative source of truth across all admin accounts;
-            // never concatenate stale localCached entries that could double the subscriber count.
+            setCloudPortalSyncedCount(cloudProfiles.length);
+
+            // If cloud is initially empty (e.g. upgrading from old local-only build) and this phone
+            // has real local subscribers, migrate them automatically to Firebase instead of wiping them!
+            const localCached = readLocalJson<PortalProfile[]>(LOCAL_PORTAL_PROFILES_KEY, []);
+            if (
+              shouldAutoSeedEmptyCloud(
+                cloudProfiles.length,
+                localCached.length,
+                autoSeededProfilesRef.current
+              )
+            ) {
+              autoSeededProfilesRef.current = true;
+              const deduped = findDuplicatePortalProfiles(localCached).unique;
+              const validPayloads = deduped
+                .map((p) => sanitizePortalProfileForCloud(p, portalConfig, serverTimestamp()))
+                .filter((x): x is NonNullable<typeof x> => x !== null);
+              if (validPayloads.length > 0) {
+                setPortalProfiles(validPayloads.map((v) => v.profile));
+                void (async () => {
+                  try {
+                    for (let i = 0; i < validPayloads.length; i += 350) {
+                      const chunk = validPayloads.slice(i, i + 350);
+                      const batch = writeBatch(db);
+                      for (const item of chunk) {
+                        batch.set(
+                          doc(db, 'portalProfiles', item.profile.accessKey),
+                          item.firestoreData
+                        );
+                      }
+                      await batch.commit();
+                    }
+                    setLastCloudSyncError(null);
+                  } catch (err) {
+                    console.error('Auto-seed portalProfiles failed:', err);
+                    setLastCloudSyncError(formatCloudSyncError(err));
+                  }
+                })();
+                return;
+              }
+            }
+
+            // Firestore is the single authoritative source of truth across all admin devices & accounts
             setPortalProfiles(cloudProfiles);
             writeLocalJson(LOCAL_PORTAL_PROFILES_KEY, cloudProfiles);
+            setLastCloudSyncError(null);
           },
-          (error) => console.warn('portalProfiles warning (using local profiles):', error)
+          (error) => {
+            console.warn('portalProfiles warning (using local profiles):', error);
+            setLastCloudSyncError(formatCloudSyncError(error));
+          }
         )
       );
 
@@ -1876,7 +2017,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   // ===== Customer Portal Admin Operations =====
   const savePortalConfig = useCallback(
-    async (next: PortalConfig): Promise<{ cloudSynced: boolean }> => {
+    async (next: PortalConfig): Promise<{ cloudSynced: boolean; cloudError?: string }> => {
       const clean: PortalConfig = {
         wispName: next.wispName.trim().slice(0, 80) || DEFAULT_PORTAL_CONFIG.wispName,
         supportPhone: next.supportPhone.trim().slice(0, 32),
@@ -1910,10 +2051,14 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           defaultFixedPassword: clean.defaultFixedPassword,
           updatedAt: serverTimestamp(),
         });
+        setLastCloudSyncError(null);
         await appendAudit('update_portal_config', `حفظ إعدادات بوابة العملاء (${clean.customerPortalUrl})`);
         return { cloudSynced: true };
-      } catch {
-        return { cloudSynced: false };
+      } catch (err) {
+        console.error('savePortalConfig Firestore write failed:', err);
+        const cloudError = formatCloudSyncError(err);
+        setLastCloudSyncError(cloudError);
+        return { cloudSynced: false, cloudError };
       }
     },
     [mode, appendAudit]
@@ -1923,22 +2068,38 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     async (
       profile: PortalProfile,
       previousAccessKey?: string
-    ): Promise<{ cloudSynced: boolean }> => {
-      const updatedProfile: PortalProfile = {
-        ...profile,
-        portalUrl: sanitizePortalUrl(profile.portalUrl),
-        lastSyncedAt: new Date().toISOString(),
-      };
+    ): Promise<{ cloudSynced: boolean; cloudError?: string }> => {
+      const sanitized = sanitizePortalProfileForCloud(
+        {
+          ...profile,
+          portalUrl: sanitizePortalUrl(profile.portalUrl || portalConfig.customerPortalUrl),
+          lastSyncedAt: new Date().toISOString(),
+        },
+        portalConfig,
+        serverTimestamp()
+      );
+      const updatedProfile: PortalProfile = sanitized
+        ? sanitized.profile
+        : {
+            ...profile,
+            portalUrl: sanitizePortalUrl(profile.portalUrl || portalConfig.customerPortalUrl),
+            lastSyncedAt: new Date().toISOString(),
+          };
 
       const targetCanonical = canonicalSubscriberKey(updatedProfile);
       const staleKeys = new Set<string>();
-      if (previousAccessKey && previousAccessKey !== updatedProfile.accessKey) {
+      if (
+        previousAccessKey &&
+        previousAccessKey !== updatedProfile.accessKey &&
+        isValidCloudAccessKey(previousAccessKey)
+      ) {
         staleKeys.add(previousAccessKey);
       }
       for (const existingItem of portalProfiles) {
         if (
           existingItem.accessKey !== updatedProfile.accessKey &&
-          canonicalSubscriberKey(existingItem) === targetCanonical
+          canonicalSubscriberKey(existingItem) === targetCanonical &&
+          isValidCloudAccessKey(existingItem.accessKey)
         ) {
           staleKeys.add(existingItem.accessKey);
         }
@@ -1961,23 +2122,30 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return { cloudSynced: false };
       }
 
+      if (!sanitized) {
+        const cloudError = 'بيانات العميل غير مكتملة (تأكد من وجود رقم هاتف أو اسم مستخدم).';
+        setLastCloudSyncError(cloudError);
+        return { cloudSynced: false, cloudError };
+      }
+
       try {
         const batch = writeBatch(db);
         for (const oldKey of staleKeys) {
           batch.delete(doc(db, 'portalProfiles', oldKey));
         }
-        batch.set(
-          doc(db, 'portalProfiles', updatedProfile.accessKey),
-          serializePortalProfileForFirestore(updatedProfile)
-        );
+        batch.set(doc(db, 'portalProfiles', updatedProfile.accessKey), sanitized.firestoreData);
         await batch.commit();
+        setLastCloudSyncError(null);
         await appendAudit('save_portal_profile', `حفظ بوابة العميل ${updatedProfile.fullName}`);
         return { cloudSynced: true };
-      } catch {
-        return { cloudSynced: false };
+      } catch (err) {
+        console.error('savePortalProfile Firestore write failed:', err);
+        const cloudError = formatCloudSyncError(err);
+        setLastCloudSyncError(cloudError);
+        return { cloudSynced: false, cloudError };
       }
     },
-    [mode, portalProfiles, appendAudit]
+    [mode, portalProfiles, portalConfig, appendAudit]
   );
 
   const syncPortalProfilesBatch = useCallback(
@@ -1989,6 +2157,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updated: number;
       cleanedDuplicates: number;
       cloudSynced: boolean;
+      cloudError?: string;
     }> => {
       if (profiles.length === 0) {
         return { synced: 0, added: 0, updated: 0, cleanedDuplicates: 0, cloudSynced: false };
@@ -2000,18 +2169,34 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const key = ex.umUsername.trim().toLowerCase();
         if (key) existingByUsername.set(key, ex);
       }
-      const stamped = profiles.map((p) => {
-        const mergedMeta = preservePortalMetadataOnPull(p, existingByUsername);
-        const existingMatch = existingByUsername.get(p.umUsername.trim().toLowerCase());
-        // If MikroTik returned empty phone and we preserved existing phone, keep the existing phone-derived accessKey
-        const restoredPhone = !p.phone.trim() && Boolean(mergedMeta.phone.trim()) && Boolean(existingMatch?.accessKey);
+      const stamped = profiles
+        .map((p) => {
+          const mergedMeta = preservePortalMetadataOnPull(p, existingByUsername);
+          const existingMatch = existingByUsername.get(p.umUsername.trim().toLowerCase());
+          // If MikroTik returned empty phone and we preserved existing phone, keep the existing phone-derived accessKey
+          const restoredPhone =
+            !p.phone.trim() && Boolean(mergedMeta.phone.trim()) && Boolean(existingMatch?.accessKey);
+          const candidate: PortalProfile = {
+            ...mergedMeta,
+            accessKey: restoredPhone && existingMatch ? existingMatch.accessKey : mergedMeta.accessKey,
+            portalUrl: sanitizePortalUrl(mergedMeta.portalUrl || portalConfig.customerPortalUrl),
+            lastSyncedAt: nowIso,
+          };
+          const clean = sanitizePortalProfileForCloud(candidate, portalConfig);
+          return clean ? clean.profile : null;
+        })
+        .filter((x): x is PortalProfile => x !== null);
+
+      if (stamped.length === 0) {
         return {
-          ...mergedMeta,
-          accessKey: restoredPhone && existingMatch ? existingMatch.accessKey : mergedMeta.accessKey,
-          portalUrl: sanitizePortalUrl(mergedMeta.portalUrl),
-          lastSyncedAt: nowIso,
+          synced: 0,
+          added: 0,
+          updated: 0,
+          cleanedDuplicates: 0,
+          cloudSynced: false,
+          cloudError: 'لم يتم العثور على صفوف عملاء صالحة للمزامنة.',
         };
-      });
+      }
 
       // Canonical deduplication: match by umUsername/phone and schedule superseded accessKeys for atomic deletion
       const plan = planPortalBatchSync(portalProfiles, stamped);
@@ -2032,27 +2217,35 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       try {
         // Build combined delete + set operations, chunked safely below Firestore's 500-op batch limit
-        type Op = { kind: 'delete'; key: string } | { kind: 'set'; profile: PortalProfile };
-        const ops: Op[] = [
-          ...plan.toDeleteAccessKeys.map((key) => ({ kind: 'delete' as const, key })),
-          ...plan.toUpsert.map((profile) => ({ kind: 'set' as const, profile })),
-        ];
+        type Op =
+          | { kind: 'delete'; key: string }
+          | { kind: 'set'; key: string; data: Record<string, unknown> };
+        const ops: Op[] = [];
+        for (const key of plan.toDeleteAccessKeys) {
+          if (isValidCloudAccessKey(key)) {
+            ops.push({ kind: 'delete', key });
+          }
+        }
+        for (const profile of plan.toUpsert) {
+          const clean = sanitizePortalProfileForCloud(profile, portalConfig, serverTimestamp());
+          if (clean) {
+            ops.push({ kind: 'set', key: clean.profile.accessKey, data: clean.firestoreData });
+          }
+        }
 
-        for (let i = 0; i < ops.length; i += 380) {
-          const chunk = ops.slice(i, i + 380);
+        for (let i = 0; i < ops.length; i += 350) {
+          const chunk = ops.slice(i, i + 350);
           const batch = writeBatch(db);
           for (const op of chunk) {
             if (op.kind === 'delete') {
               batch.delete(doc(db, 'portalProfiles', op.key));
             } else {
-              batch.set(
-                doc(db, 'portalProfiles', op.profile.accessKey),
-                serializePortalProfileForFirestore(op.profile)
-              );
+              batch.set(doc(db, 'portalProfiles', op.key), op.data);
             }
           }
           await batch.commit();
         }
+        setLastCloudSyncError(null);
         await appendAudit(
           'sync_portal_profiles',
           `مزامنة سحابية لعدد ${plan.toUpsert.length} مشترك (تنظيف ${plan.toDeleteAccessKeys.length} مكرر)`
@@ -2064,22 +2257,27 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           cleanedDuplicates: plan.toDeleteAccessKeys.length,
           cloudSynced: true,
         };
-      } catch {
+      } catch (err) {
+        console.error('syncPortalProfilesBatch Firestore write failed:', err);
+        const cloudError = formatCloudSyncError(err);
+        setLastCloudSyncError(cloudError);
         return {
           synced: plan.toUpsert.length,
           added: plan.addedCount,
           updated: plan.updatedCount,
           cleanedDuplicates: plan.toDeleteAccessKeys.length,
           cloudSynced: false,
+          cloudError,
         };
       }
     },
-    [mode, portalProfiles, appendAudit]
+    [mode, portalProfiles, portalConfig, appendAudit]
   );
 
   const cleanupDuplicatePortalProfiles = useCallback(async (): Promise<{
     removed: number;
     cloudSynced: boolean;
+    cloudError?: string;
   }> => {
     const { unique, staleAccessKeys } = findDuplicatePortalProfiles(portalProfiles);
     if (staleAccessKeys.length === 0) return { removed: 0, cloudSynced: true };
@@ -2093,18 +2291,23 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
 
     try {
-      for (let i = 0; i < staleAccessKeys.length; i += 380) {
-        const chunk = staleAccessKeys.slice(i, i + 380);
+      const validKeys = staleAccessKeys.filter(isValidCloudAccessKey);
+      for (let i = 0; i < validKeys.length; i += 350) {
+        const chunk = validKeys.slice(i, i + 350);
         const batch = writeBatch(db);
         for (const key of chunk) {
           batch.delete(doc(db, 'portalProfiles', key));
         }
         await batch.commit();
       }
+      setLastCloudSyncError(null);
       await appendAudit('cleanup_portal_duplicates', `تنظيف سحابي لعدد ${staleAccessKeys.length} سجل مكرر`);
       return { removed: staleAccessKeys.length, cloudSynced: true };
-    } catch {
-      return { removed: staleAccessKeys.length, cloudSynced: false };
+    } catch (err) {
+      console.error('cleanupDuplicatePortalProfiles failed:', err);
+      const cloudError = formatCloudSyncError(err);
+      setLastCloudSyncError(cloudError);
+      return { removed: staleAccessKeys.length, cloudSynced: false, cloudError };
     }
   }, [mode, portalProfiles, appendAudit]);
 
@@ -2198,25 +2401,142 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const saveAdminVault = useCallback(
-    async (next: LocalAdminVault): Promise<LocalAdminVault> => {
+    async (
+      next: LocalAdminVault
+    ): Promise<LocalAdminVault & { cloudSynced?: boolean; cloudError?: string }> => {
       const saved = saveLocalAdminVault(next);
       setAdminVault(saved);
-      // Also mirror ONLY non-secret router host/port/URL into portalConfig
-      await savePortalConfig({
+
+      let vaultSynced = false;
+      let cloudError: string | undefined;
+
+      if (mode === 'firebase' && isAdmin) {
+        try {
+          const actor = fbUser?.email || userProfile?.email || 'admin';
+          await setDoc(
+            doc(db, 'adminVault', 'main'),
+            sanitizeAdminVaultForCloud(saved, actor, serverTimestamp())
+          );
+          vaultSynced = true;
+          setLastCloudSyncError(null);
+        } catch (err) {
+          console.error('saveAdminVault Firestore write failed:', err);
+          cloudError = formatCloudSyncError(err);
+          setLastCloudSyncError(cloudError);
+        }
+      }
+
+      // Also mirror router host/port/URL into portalConfig/main
+      const cfgRes = await savePortalConfig({
         ...portalConfig,
         routerHost: saved.mikrotikHost,
         routerApiPort: saved.mikrotikPort,
         usermanUrl: saved.usermanUrl,
       });
-      return saved;
+
+      return {
+        ...saved,
+        cloudSynced: vaultSynced && cfgRes.cloudSynced,
+        cloudError: cloudError || cfgRes.cloudError,
+      };
     },
-    [portalConfig, savePortalConfig]
+    [mode, isAdmin, fbUser, userProfile, portalConfig, savePortalConfig]
   );
 
-  const resetAdminVault = useCallback(() => {
-    const fresh = clearLocalAdminVault();
-    setAdminVault(fresh);
-  }, []);
+  const resetAdminVault = useCallback(
+    async (clearCloud = false) => {
+      const fresh = clearLocalAdminVault();
+      setAdminVault(fresh);
+      if (clearCloud && mode === 'firebase' && isAdmin) {
+        try {
+          await deleteDoc(doc(db, 'adminVault', 'main'));
+        } catch (err) {
+          console.warn('Could not delete cloud adminVault/main:', err);
+        }
+      }
+    },
+    [mode, isAdmin]
+  );
+
+  const pushAllLocalToFirebase = useCallback(async () => {
+    if (mode === 'demo') {
+      return {
+        profilesSynced: portalProfiles.length,
+        vaultSynced: false,
+        configSynced: false,
+        cloudSynced: false,
+        cloudError: 'أنت في الوضع التجريبي — سجّل الدخول بحساب الإدارة لرفع البيانات إلى Firebase.',
+      };
+    }
+
+    let vaultSynced = false;
+    let configSynced = false;
+    let profilesSynced = 0;
+    const errors: string[] = [];
+
+    // 1. Push Admin Vault (MikroTik & User Manager credentials)
+    if (isAdminVaultConfigured(adminVault)) {
+      try {
+        const actor = fbUser?.email || userProfile?.email || 'admin';
+        await setDoc(
+          doc(db, 'adminVault', 'main'),
+          sanitizeAdminVaultForCloud(adminVault, actor, serverTimestamp())
+        );
+        vaultSynced = true;
+      } catch (err) {
+        console.error('pushAllLocalToFirebase vault failed:', err);
+        errors.push(formatCloudSyncError(err));
+      }
+    }
+
+    // 2. Push Portal Config
+    const cfgRes = await savePortalConfig(portalConfig);
+    configSynced = cfgRes.cloudSynced;
+    if (cfgRes.cloudError) errors.push(cfgRes.cloudError);
+
+    // 3. Push ALL local Portal Profiles (deduplicated & sanitized)
+    const uniqueProfiles = findDuplicatePortalProfiles(portalProfiles).unique;
+    if (uniqueProfiles.length > 0) {
+      try {
+        const validPayloads = uniqueProfiles
+          .map((p) => sanitizePortalProfileForCloud(p, portalConfig, serverTimestamp()))
+          .filter((x): x is NonNullable<typeof x> => x !== null);
+
+        for (let i = 0; i < validPayloads.length; i += 350) {
+          const chunk = validPayloads.slice(i, i + 350);
+          const batch = writeBatch(db);
+          for (const item of chunk) {
+            batch.set(doc(db, 'portalProfiles', item.profile.accessKey), item.firestoreData);
+          }
+          await batch.commit();
+          profilesSynced += chunk.length;
+        }
+        setCloudPortalSyncedCount(profilesSynced);
+      } catch (err) {
+        console.error('pushAllLocalToFirebase profiles failed:', err);
+        errors.push(formatCloudSyncError(err));
+      }
+    }
+
+    const cloudSynced = errors.length === 0 && (configSynced || vaultSynced || profilesSynced > 0);
+    const cloudError = errors.length > 0 ? errors[0] : undefined;
+    setLastCloudSyncError(cloudError || null);
+
+    if (cloudSynced) {
+      await appendAudit(
+        'push_all_to_firebase',
+        `رفع كامل إلى Firebase: ${profilesSynced} عميل${vaultSynced ? ' + بيانات الميكروتيك' : ''}`
+      );
+    }
+
+    return {
+      profilesSynced,
+      vaultSynced,
+      configSynced,
+      cloudSynced,
+      cloudError,
+    };
+  }, [mode, adminVault, portalConfig, portalProfiles, fbUser, userProfile, savePortalConfig, appendAudit]);
 
   const saveAppUpdatePolicy = useCallback(
     async (next: AppUpdatePolicy): Promise<{ cloudSynced: boolean }> => {
@@ -2315,9 +2635,13 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       customerRefreshOrder,
       portalConfig,
       portalProfiles,
+      cloudPortalSyncedCount,
+      lastCloudSyncError,
       adminVault,
+      adminVaultCloudLoaded,
       saveAdminVault,
       resetAdminVault,
+      pushAllLocalToFirebase,
       teamUsers,
       adminInvites,
       duplicatePortalCount,
@@ -2376,9 +2700,13 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       customerRefreshOrder,
       portalConfig,
       portalProfiles,
+      cloudPortalSyncedCount,
+      lastCloudSyncError,
       adminVault,
+      adminVaultCloudLoaded,
       saveAdminVault,
       resetAdminVault,
+      pushAllLocalToFirebase,
       teamUsers,
       adminInvites,
       duplicatePortalCount,

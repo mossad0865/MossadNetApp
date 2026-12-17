@@ -140,6 +140,7 @@ const DashboardShell: React.FC = () => {
     user,
     alerts,
     adminVault,
+    adminVaultCloudLoaded,
     logout,
   } = useNetWatch();
 
@@ -169,20 +170,21 @@ const DashboardShell: React.FC = () => {
     window.localStorage.setItem('netwatch-theme', darkMode ? 'dark' : 'light');
   }, [darkMode]);
 
-  // On first real admin login when MikroTik/User Manager vault isn't configured yet,
-  // land directly on the First-Run Setup Hub tab so admin enters credentials once.
+  // Wait for Firestore cloud vault to finish hydrating before deciding whether first-run setup is needed,
+  // so fresh installs / second admin phones automatically receive saved router settings without flashing setup.
   useEffect(() => {
     if (mode !== 'firebase') {
       firstRunRedirectedRef.current = false;
       return;
     }
+    if (!adminVaultCloudLoaded) return;
     if (!firstRunRedirectedRef.current) {
       firstRunRedirectedRef.current = true;
       if (!isAdminVaultConfigured(adminVault)) {
         setActiveTab('setup');
       }
     }
-  }, [mode, adminVault]);
+  }, [mode, adminVault, adminVaultCloudLoaded]);
 
   const dismissExitToast = useCallback(() => {
     if (exitTimerRef.current !== null) {

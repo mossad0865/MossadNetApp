@@ -186,9 +186,15 @@ export const UserManagerPage: React.FC = () => {
         portalConfig.defaultPasswordMode === 'fixed'
           ? `بكلمة المرور الموحّدة (${portalConfig.defaultFixedPassword})`
           : 'بنفس اسم المستخدم';
-      showToast(
-        `تمت مزامنة ${res.synced} مشترك إلى بوابة العملاء ${modeDesc} ${res.cloudSynced ? '(مزامنة سحابية)' : '(محفوظ محلياً)'}!`
-      );
+      if (res.cloudSynced) {
+        showToast(
+          `تمت مزامنة ورفع ${res.synced} مشترك إلى Firebase وبوابة العملاء ${modeDesc} — يمكن للعملاء الدخول الآن من أي هاتف!`
+        );
+      } else if (res.cloudError) {
+        setErrorMsg(`تم الحفظ محلياً فقط (${res.synced} مشترك) — تعذر الرفع إلى Firebase: ${res.cloudError}`);
+      } else {
+        showToast(`تمت مزامنة ${res.synced} مشترك إلى بوابة العملاء ${modeDesc}.`);
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر مزامنة المشتركين لبوابة العملاء.');
     } finally {
@@ -944,7 +950,7 @@ export const UserManagerPage: React.FC = () => {
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
               <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                 <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                <span>البيانات محفوظة محلياً على جهازك فقط ولا تُرفع أبداً إلى قاعدة البيانات السحابية.</span>
+                <span>بيانات الاتصال محفوظة سحابياً في خزنة الإدارة المحمية (Admin-only) على Firebase فتظل جاهزة تلقائياً على كل أجهزتك.</span>
               </div>
               <button
                 type="submit"

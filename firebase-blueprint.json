@@ -297,6 +297,28 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["latestVersion", "minSupportedVersion", "forceUpdate", "autoCheckGithub", "autoDownload", "enforceGithubLatest"]
+    },
+    "AdminVault": {
+      "title": "AdminVault",
+      "description": "Strictly admin-only cloud configuration vault storing MikroTik and User Manager connection parameters so admins never re-enter setup across phones or reinstalls.",
+      "type": "object",
+      "properties": {
+        "setupCompleted": { "type": "boolean" },
+        "mikrotikHost": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "mikrotikPort": { "type": "number" },
+        "mikrotikProtocol": { "type": "string", "enum": ["api", "api-ssl", "rest-https", "rest-http"] },
+        "mikrotikUsername": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "mikrotikPassword": { "type": "string", "maxLength": 160 },
+        "usermanUrl": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "usermanUseSameCreds": { "type": "boolean" },
+        "usermanUsername": { "type": "string", "maxLength": 80 },
+        "usermanPassword": { "type": "string", "maxLength": 160 },
+        "usermanVersion": { "type": "string", "enum": ["auto", "v7", "v6"] },
+        "autoConnectOnOpen": { "type": "boolean" },
+        "updatedBy": { "type": "string", "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["setupCompleted", "mikrotikHost", "mikrotikPort", "mikrotikProtocol", "mikrotikUsername", "usermanUrl", "usermanUseSameCreds", "usermanVersion", "autoConnectOnOpen"]
     }
   },
   "firestore": {
@@ -307,6 +329,10 @@
     "/adminInvites/{email}": {
       "schema": { "$ref": "#/entities/AdminInvite" },
       "description": "Admin-managed allowlist of additional Firebase admin emails sharing the same network."
+    },
+    "/adminVault/{docId}": {
+      "schema": { "$ref": "#/entities/AdminVault" },
+      "description": "Strictly admin-only MikroTik & User Manager connection profile shared across admin devices and reinstalls (document ID: main)."
     },
     "/devices/{deviceId}": {
       "schema": { "$ref": "#/entities/Device" },

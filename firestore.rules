@@ -12,8 +12,8 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerified() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+    function hasAuthEmail() {
+      return isSignedIn() && request.auth.token.email is string && request.auth.token.email.size() >= 3;
     }
 
     function incoming() {
@@ -37,12 +37,11 @@ service cloud.firestore {
     }
 
     function isBootstrappedAdmin() {
-      return isVerified() && request.auth.token.email == 'mohs76766@gmail.com';
+      return hasAuthEmail() && request.auth.token.email.lower() == 'mohs76766@gmail.com';
     }
 
     function isInvitedAdmin() {
-      return isVerified()
-        && request.auth.token.email is string
+      return hasAuthEmail()
         && exists(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower()));
     }
 
@@ -55,11 +54,11 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isBootstrappedAdmin() || (isVerified() && hasUserDoc() && userRole() == 'admin') || isInvitedAdmin();
+      return isBootstrappedAdmin() || (isSignedIn() && hasUserDoc() && userRole() == 'admin') || isInvitedAdmin();
     }
 
     function isAuthorizedReader() {
-      return isBootstrappedAdmin() || isInvitedAdmin() || (isSignedIn() && hasUserDoc() && userRole() in ['admin', 'viewer']);
+      return isAdmin() || (isSignedIn() && hasUserDoc() && userRole() in ['admin', 'viewer']);
     }
 
     // --- Entity Validation Blueprints ---
@@ -222,18 +221,47 @@ service cloud.firestore {
         && (!('updatedAt' in data) || data.updatedAt == request.time);
     }
 
+    function isValidAdminVault(data) {
+      return data.keys().hasAll(['setupCompleted', 'mikrotikHost', 'mikrotikPort', 'mikrotikProtocol', 'mikrotikUsername', 'usermanUrl', 'usermanUseSameCreds', 'usermanVersion', 'autoConnectOnOpen'])
+        && data.keys().hasOnly(['setupCompleted', 'mikrotikHost', 'mikrotikPort', 'mikrotikProtocol', 'mikrotikUsername', 'mikrotikPassword', 'usermanUrl', 'usermanUseSameCreds', 'usermanUsername', 'usermanPassword', 'usermanVersion', 'autoConnectOnOpen', 'updatedBy', 'updatedAt'])
+        && data.setupCompleted is bool
+        && data.mikrotikHost is string && data.mikrotikHost.size() >= 1 && data.mikrotikHost.size() <= 160
+        && data.mikrotikPort is number && data.mikrotikPort >= 1 && data.mikrotikPort <= 65535
+        && data.mikrotikProtocol is string && data.mikrotikProtocol in ['api', 'api-ssl', 'rest-https', 'rest-http']
+        && data.mikrotikUsername is string && data.mikrotikUsername.size() >= 1 && data.mikrotikUsername.size() <= 80
+        && (!('mikrotikPassword' in data) || (data.mikrotikPassword is string && data.mikrotikPassword.size() <= 160))
+        && data.usermanUrl is string && data.usermanUrl.size() >= 1 && data.usermanUrl.size() <= 240
+        && data.usermanUseSameCreds is bool
+        && (!('usermanUsername' in data) || (data.usermanUsername is string && data.usermanUsername.size() <= 80))
+        && (!('usermanPassword' in data) || (data.usermanPassword is string && data.usermanPassword.size() <= 160))
+        && data.usermanVersion is string && data.usermanVersion in ['auto', 'v7', 'v6']
+        && data.autoConnectOnOpen is bool
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 160))
+        && (!('updatedAt' in data) || data.updatedAt == request.time);
+    }
+
     // --- Collection Rules ---
 
     // Admin Invites (Admin-managed allowlist for additional Firebase admin accounts sharing the same network)
     match /adminInvites/{email} {
       allow get: if isValidEmailId(email) && (
         isAdmin() ||
-        (isVerified() && request.auth.token.email is string && request.auth.token.email.lower() == email)
+        (hasAuthEmail() && request.auth.token.email.lower() == email)
       );
       allow list: if isAdmin();
       allow create: if isSignedIn() && isValidEmailId(email) && isValidAdminInvite(incoming(), email) && isAdmin();
       allow update: if false;
       allow delete: if isValidEmailId(email) && isAdmin();
+    }
+
+    // Admin Cloud Vault (Strictly admin-only router & User Manager setup synced across admin devices and reinstalls; docId == 'main')
+    match /adminVault/{docId} {
+      allow get: if docId == 'main' && isSignedIn() && isAdmin();
+      allow list: if false;
+      allow create: if isSignedIn() && docId == 'main' && isValidAdminVault(incoming()) && isAdmin();
+      allow update: if isSignedIn() && docId == 'main' && isValidAdminVault(incoming()) && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['setupCompleted', 'mikrotikHost', 'mikrotikPort', 'mikrotikProtocol', 'mikrotikUsername', 'mikrotikPassword', 'usermanUrl', 'usermanUseSameCreds', 'usermanUsername', 'usermanPassword', 'usermanVersion', 'autoConnectOnOpen', 'updatedBy', 'updatedAt']);
+      allow delete: if docId == 'main' && isSignedIn() && isAdmin();
     }
 
     // Users (PII isolated: owner or admin only; no role self-escalation)
@@ -363,7 +391,7 @@ service cloud.firestore {
 
     // Customer Portal Profiles (Admin manages & lists; customer reads ONLY own doc via 48-char SHA-256 accessKey derived from phone + password)
     match /portalProfiles/{accessKey} {
-      allow get: if isValidPortalKey(accessKey) && (isAdmin() || existing().enabled == true);
+      allow get: if isValidPortalKey(accessKey) && (isAdmin() || (resource != null && existing().enabled == true));
       allow list: if isAdmin();
       allow create: if isSignedIn() && isValidPortalKey(accessKey) && isValidPortalProfile(incoming(), accessKey) && isAdmin();
       allow update: if isSignedIn() && isValidPortalKey(accessKey) && isValidPortalProfile(incoming(), accessKey) && isAdmin()
