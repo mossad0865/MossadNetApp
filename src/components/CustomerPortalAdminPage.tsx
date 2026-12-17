@@ -33,6 +33,7 @@ import {
 import { pushSubscribersToMikrotikUserManager } from '../lib/usermanSync';
 import type { PortalConfig, PortalPasswordMode, PortalProfile } from '../types/netwatch';
 import { formatBytes } from '../utils/metrics';
+import { AutoSyncControlCard } from './AutoSyncControlCard';
 
 function safeCustomerId(seed: string): string {
   const clean = seed.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
@@ -417,6 +418,9 @@ export const CustomerPortalAdminPage: React.FC = () => {
           <span>{toast}</span>
         </div>
       )}
+
+      {/* Compact Automatic Firebase Sync & Instant Refresh Controls */}
+      <AutoSyncControlCard variant="compact" />
 
       {/* Smart Duplicate Cleanup Banner */}
       {duplicatePortalCount > 0 && (

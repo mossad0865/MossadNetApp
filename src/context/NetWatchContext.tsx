@@ -65,11 +65,21 @@ import { preservePortalMetadataOnPull } from '../lib/usermanMeta';
 import { createDemoUserManSnapshot } from '../data/mikrotikDemo';
 import {
   isNativeAndroidNetworkAvailable,
-  nativeConnectUserManager,
   nativeFetchCustomerPortalUsage,
-  parseUserManUrlClient,
-  type NativeUserManConfig,
 } from '../lib/nativeBridge';
+import { pullUserManagerSnapshot } from '../lib/usermanSync';
+import {
+  INITIAL_AUTO_SYNC_STATUS,
+  canDeviceAutoSyncMikrotik,
+  classifyAutoSyncError,
+  computeNextAutoSyncDelayMs,
+  computePortalProfileDelta,
+  loadAutoSyncPreferences,
+  saveAutoSyncPreferences,
+  shouldClaimRefreshRequest,
+  type AutoSyncPreferences,
+  type AutoSyncRuntimeStatus,
+} from '../lib/autoSyncEngine';
 import {
   canonicalSubscriberKey,
   deduplicateDevicesByIp,
@@ -332,11 +342,13 @@ export interface NetWatchContextValue {
     previousAccessKey?: string
   ) => Promise<{ cloudSynced: boolean; cloudError?: string }>;
   syncPortalProfilesBatch: (
-    profiles: PortalProfile[]
+    profiles: PortalProfile[],
+    options?: { deltaOnly?: boolean; silentAudit?: boolean }
   ) => Promise<{
     synced: number;
     added: number;
     updated: number;
+    unchanged?: number;
     cleanedDuplicates: number;
     cloudSynced: boolean;
     cloudError?: string;
@@ -347,6 +359,19 @@ export interface NetWatchContextValue {
     cloudError?: string;
   }>;
   deletePortalProfile: (accessKey: string) => Promise<void>;
+
+  // Automatic Periodic Firebase Sync & Instant Customer Refresh Engine
+  autoSyncPrefs: AutoSyncPreferences;
+  autoSyncStatus: AutoSyncRuntimeStatus;
+  autoSyncSupported: boolean;
+  updateAutoSyncPrefs: (patch: Partial<AutoSyncPreferences>) => AutoSyncPreferences;
+  runAutoSyncNow: (opts?: { silent?: boolean }) => Promise<{
+    ok: boolean;
+    changed: number;
+    total: number;
+    unchanged: number;
+    message: string;
+  }>;
 
   // App Auto-Update & Version Gate Policy
   appUpdatePolicy: AppUpdatePolicy;
@@ -439,6 +464,44 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const autoSeededVaultRef = useRef(false);
   const autoSeededConfigRef = useRef(false);
   const autoSeededProfilesRef = useRef(false);
+
+  // Automatic periodic MikroTik -> Firebase delta sync & instant customer refresh state
+  const [autoSyncPrefs, setAutoSyncPrefs] = useState<AutoSyncPreferences>(() =>
+    loadAutoSyncPreferences()
+  );
+  const [autoSyncStatus, setAutoSyncStatus] = useState<AutoSyncRuntimeStatus>(
+    INITIAL_AUTO_SYNC_STATUS
+  );
+  const autoSyncSupported = useMemo(() => {
+    const isDesktop = typeof window !== 'undefined' && Boolean(window.mossadDesktop?.isDesktop);
+    const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+    return canDeviceAutoSyncMikrotik({
+      isNativeAndroid: isNativeAndroidNetworkAvailable(),
+      isWindowsDesktop: isDesktop,
+      hostname,
+    });
+  }, []);
+  const adminVaultRef = useRef<LocalAdminVault>(adminVault);
+  const portalConfigRef = useRef<PortalConfig>(portalConfig);
+  const portalProfilesRef = useRef<PortalProfile[]>(portalProfiles);
+  const autoSyncPrefsRef = useRef<AutoSyncPreferences>(autoSyncPrefs);
+  const autoSyncInFlightRef = useRef<boolean>(false);
+  const autoSyncFailuresRef = useRef<number>(0);
+  const initialAutoSyncRanRef = useRef<boolean>(false);
+  const lastAutoSyncAtRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    adminVaultRef.current = adminVault;
+  }, [adminVault]);
+  useEffect(() => {
+    portalConfigRef.current = portalConfig;
+  }, [portalConfig]);
+  useEffect(() => {
+    portalProfilesRef.current = portalProfiles;
+  }, [portalProfiles]);
+  useEffect(() => {
+    autoSyncPrefsRef.current = autoSyncPrefs;
+  }, [autoSyncPrefs]);
   const [teamUsers, setTeamUsers] = useState<UserProfile[]>(() =>
     mode === 'demo'
       ? [
@@ -1089,53 +1152,84 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           (error) => console.warn('adminInvites subscription warning:', error)
         )
       );
-      // Auto-fulfill pending customer refresh orders when Admin is online on LAN with saved MikroTik vault
+      // Auto-fulfill pending customer refresh orders from BOTH Windows PC EXE AND Admin Android Phone
       unsubs.push(
         onSnapshot(
           query(
             collection(db, 'portalRefreshRequests'),
-            where('status', '==', 'pending'),
+            where('status', 'in', ['pending', 'processing']),
             limit(20)
           ),
           (snap) => {
             if (snap.empty) return;
-            if (!isNativeAndroidNetworkAvailable()) return;
-            const currentVault = loadLocalAdminVault();
+            if (!autoSyncPrefsRef.current.instantRefreshEnabled) return;
+            if (!autoSyncSupported) return;
+            const currentVault = isAdminVaultConfigured(adminVaultRef.current)
+              ? adminVaultRef.current
+              : loadLocalAdminVault();
             if (!isAdminVaultConfigured(currentVault)) return;
 
-            const pendingDocs = snap.docs.filter((d) => !fulfillingOrdersRef.current.has(d.id));
-            if (pendingDocs.length === 0) return;
+            const nowMs = Date.now();
+            const claimableDocs = snap.docs.filter((d) => {
+              if (fulfillingOrdersRef.current.has(d.id)) return false;
+              const data = d.data();
+              const status = String(data.status || '');
+              const reqTs = data.requestedAt;
+              let reqMs: number | null = null;
+              if (reqTs instanceof Timestamp) reqMs = reqTs.toMillis();
+              else if (typeof reqTs === 'string') {
+                const parsed = Date.parse(reqTs);
+                if (Number.isFinite(parsed)) reqMs = parsed;
+              }
+              return shouldClaimRefreshRequest(status, reqMs, nowMs);
+            });
+            if (claimableDocs.length === 0) return;
 
-            for (const d of pendingDocs) fulfillingOrdersRef.current.add(d.id);
+            for (const d of claimableDocs) fulfillingOrdersRef.current.add(d.id);
 
             void (async () => {
+              const claimedIds: string[] = [];
               try {
-                const parsed = parseUserManUrlClient(currentVault.usermanUrl);
-                const cfg: NativeUserManConfig = {
-                  url: parsed.normalizedUrl,
-                  host: parsed.host,
-                  webPort: parsed.webPort,
-                  apiPort: currentVault.mikrotikPort || 8728,
-                  basePath: parsed.basePath,
-                  useHttps: parsed.useHttps,
-                  useApiTls: false,
-                  username: currentVault.usermanUseSameCreds
-                    ? currentVault.mikrotikUsername
-                    : currentVault.usermanUsername,
-                  password: currentVault.usermanUseSameCreds
-                    ? currentVault.mikrotikPassword
-                    : currentVault.usermanPassword,
-                  preferredVersion: currentVault.usermanVersion || 'auto',
-                  transport: 'api',
-                };
-                const res = await nativeConnectUserManager(cfg);
-                const nowIso = new Date().toISOString();
+                // Claim orders immediately as 'processing' to prevent duplicate MikroTik pulls across PC + Phone
+                for (const reqDoc of claimableDocs) {
+                  try {
+                    await updateDoc(doc(db, 'portalRefreshRequests', reqDoc.id), {
+                      status: 'processing',
+                      note: 'جاري سحب القراءة الحية من الميكروتيك...',
+                    });
+                    claimedIds.push(reqDoc.id);
+                  } catch {
+                    // Another admin device may have updated it first
+                  }
+                }
+                if (claimedIds.length === 0) return;
 
-                for (const reqDoc of pendingDocs) {
+                const pullRes = await pullUserManagerSnapshot(
+                  currentVault,
+                  portalConfigRef.current,
+                  { timeoutMs: 12_000 }
+                );
+                if (!pullRes.ok || !pullRes.snapshot) {
+                  // Router temporarily unreachable from this device (e.g., admin phone left office Wi-Fi):
+                  // quietly return claimed requests to 'pending' so another admin device (like office PC EXE) can fulfill them
+                  for (const id of claimedIds) {
+                    await updateDoc(doc(db, 'portalRefreshRequests', id), {
+                      status: 'pending',
+                      note: 'بانتظار جهاز إدارة متصل بشبكة الميكروتيك...',
+                    }).catch(() => undefined);
+                  }
+                  return;
+                }
+
+                const nowIso = new Date().toISOString();
+                let fulfilledCount = 0;
+
+                for (const reqDoc of claimableDocs) {
+                  if (!claimedIds.includes(reqDoc.id)) continue;
                   const reqData = reqDoc.data();
                   const targetKey = reqDoc.id;
                   const targetUmUser = String(reqData.umUsername || '');
-                  const matchedUser = res.snapshot.users.find(
+                  const matchedUser = pullRes.snapshot.users.find(
                     (u) => u.name.toLowerCase() === targetUmUser.toLowerCase()
                   );
                   if (matchedUser) {
@@ -1145,8 +1239,8 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                       : null;
                     const rebuilt = buildPortalProfileFromUserMan(
                       matchedUser,
-                      res.snapshot,
-                      portalConfig
+                      pullRes.snapshot,
+                      portalConfigRef.current
                     );
                     const mergedProfile: PortalProfile = {
                       ...(existingProfile || rebuilt),
@@ -1162,15 +1256,20 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                       endTime: rebuilt.endTime || existingProfile?.endTime,
                       lastSyncedAt: nowIso,
                     };
-                    await setDoc(
-                      doc(db, 'portalProfiles', targetKey),
-                      serializePortalProfileForFirestore(mergedProfile)
+                    const cleanPayload = sanitizePortalProfileForCloud(
+                      mergedProfile,
+                      portalConfigRef.current,
+                      serverTimestamp()
                     );
+                    if (cleanPayload) {
+                      await setDoc(doc(db, 'portalProfiles', targetKey), cleanPayload.firestoreData);
+                    }
                     await updateDoc(doc(db, 'portalRefreshRequests', targetKey), {
                       status: 'done',
                       completedAt: serverTimestamp(),
-                      note: 'تم التحديث مباشرة من الميكروتيك',
+                      note: 'تم التحديث اللحظي مباشرة من الميكروتيك',
                     });
+                    fulfilledCount += 1;
                   } else {
                     await updateDoc(doc(db, 'portalRefreshRequests', targetKey), {
                       status: 'failed',
@@ -1179,10 +1278,22 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                     });
                   }
                 }
+
+                if (fulfilledCount > 0) {
+                  setAutoSyncStatus((prev) => ({
+                    ...prev,
+                    instantRepliesCount: prev.instantRepliesCount + fulfilledCount,
+                  }));
+                }
               } catch {
-                // Non-fatal: router may be temporarily unreachable from this device
+                // Non-fatal: release claims quietly so another device can pick them up
+                for (const id of claimedIds) {
+                  await updateDoc(doc(db, 'portalRefreshRequests', id), {
+                    status: 'pending',
+                  }).catch(() => undefined);
+                }
               } finally {
-                for (const d of pendingDocs) fulfillingOrdersRef.current.delete(d.id);
+                for (const d of claimableDocs) fulfillingOrdersRef.current.delete(d.id);
               }
             })();
           },
@@ -2150,22 +2261,33 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const syncPortalProfilesBatch = useCallback(
     async (
-      profiles: PortalProfile[]
+      profiles: PortalProfile[],
+      options?: { deltaOnly?: boolean; silentAudit?: boolean }
     ): Promise<{
       synced: number;
       added: number;
       updated: number;
+      unchanged?: number;
       cleanedDuplicates: number;
       cloudSynced: boolean;
       cloudError?: string;
     }> => {
       if (profiles.length === 0) {
-        return { synced: 0, added: 0, updated: 0, cleanedDuplicates: 0, cloudSynced: false };
+        return {
+          synced: 0,
+          added: 0,
+          updated: 0,
+          unchanged: 0,
+          cleanedDuplicates: 0,
+          cloudSynced: false,
+        };
       }
 
+      const currentProfiles = portalProfilesRef.current;
+      const currentConfig = portalConfigRef.current;
       const nowIso = new Date().toISOString();
       const existingByUsername = new Map<string, PortalProfile>();
-      for (const ex of portalProfiles) {
+      for (const ex of currentProfiles) {
         const key = ex.umUsername.trim().toLowerCase();
         if (key) existingByUsername.set(key, ex);
       }
@@ -2179,10 +2301,10 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           const candidate: PortalProfile = {
             ...mergedMeta,
             accessKey: restoredPhone && existingMatch ? existingMatch.accessKey : mergedMeta.accessKey,
-            portalUrl: sanitizePortalUrl(mergedMeta.portalUrl || portalConfig.customerPortalUrl),
+            portalUrl: sanitizePortalUrl(mergedMeta.portalUrl || currentConfig.customerPortalUrl),
             lastSyncedAt: nowIso,
           };
-          const clean = sanitizePortalProfileForCloud(candidate, portalConfig);
+          const clean = sanitizePortalProfileForCloud(candidate, currentConfig);
           return clean ? clean.profile : null;
         })
         .filter((x): x is PortalProfile => x !== null);
@@ -2192,25 +2314,51 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           synced: 0,
           added: 0,
           updated: 0,
+          unchanged: 0,
           cleanedDuplicates: 0,
           cloudSynced: false,
           cloudError: 'لم يتم العثور على صفوف عملاء صالحة للمزامنة.',
         };
       }
 
-      // Canonical deduplication: match by umUsername/phone and schedule superseded accessKeys for atomic deletion
-      const plan = planPortalBatchSync(portalProfiles, stamped);
+      const deltaOnly = Boolean(options?.deltaOnly);
+      const deltaPlan = deltaOnly ? computePortalProfileDelta(currentProfiles, stamped) : null;
+      const fullPlan = deltaOnly ? null : planPortalBatchSync(currentProfiles, stamped);
 
-      setPortalProfiles(plan.merged);
-      writeLocalJson(LOCAL_PORTAL_PROFILES_KEY, plan.merged);
+      const merged = deltaPlan ? deltaPlan.merged : fullPlan!.merged;
+      const toUpsert = deltaPlan ? deltaPlan.deltaUpsert : fullPlan!.toUpsert;
+      const toDeleteAccessKeys = deltaPlan
+        ? deltaPlan.toDeleteAccessKeys
+        : fullPlan!.toDeleteAccessKeys;
+      const addedCount = deltaPlan ? deltaPlan.addedCount : fullPlan!.addedCount;
+      const updatedCount = deltaPlan ? deltaPlan.changedCount : fullPlan!.updatedCount;
+      const unchangedCount = deltaPlan ? deltaPlan.unchangedCount : 0;
+
+      // In delta-only mode, if literally nothing changed, perform ZERO Firestore writes!
+      if (deltaOnly && toUpsert.length === 0 && toDeleteAccessKeys.length === 0) {
+        return {
+          synced: 0,
+          added: 0,
+          updated: 0,
+          unchanged: unchangedCount,
+          cleanedDuplicates: 0,
+          cloudSynced: mode === 'firebase',
+        };
+      }
+
+      setPortalProfiles(merged);
+      writeLocalJson(LOCAL_PORTAL_PROFILES_KEY, merged);
 
       if (mode === 'demo') {
-        await appendAudit('sync_portal_profiles', `مزامنة ${plan.toUpsert.length} عميل إلى بوابة العملاء`);
+        if (!options?.silentAudit) {
+          await appendAudit('sync_portal_profiles', `مزامنة ${toUpsert.length} عميل إلى بوابة العملاء`);
+        }
         return {
-          synced: plan.toUpsert.length,
-          added: plan.addedCount,
-          updated: plan.updatedCount,
-          cleanedDuplicates: plan.toDeleteAccessKeys.length,
+          synced: toUpsert.length,
+          added: addedCount,
+          updated: updatedCount,
+          unchanged: unchangedCount,
+          cleanedDuplicates: toDeleteAccessKeys.length,
           cloudSynced: false,
         };
       }
@@ -2221,13 +2369,13 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           | { kind: 'delete'; key: string }
           | { kind: 'set'; key: string; data: Record<string, unknown> };
         const ops: Op[] = [];
-        for (const key of plan.toDeleteAccessKeys) {
+        for (const key of toDeleteAccessKeys) {
           if (isValidCloudAccessKey(key)) {
             ops.push({ kind: 'delete', key });
           }
         }
-        for (const profile of plan.toUpsert) {
-          const clean = sanitizePortalProfileForCloud(profile, portalConfig, serverTimestamp());
+        for (const profile of toUpsert) {
+          const clean = sanitizePortalProfileForCloud(profile, currentConfig, serverTimestamp());
           if (clean) {
             ops.push({ kind: 'set', key: clean.profile.accessKey, data: clean.firestoreData });
           }
@@ -2246,15 +2394,18 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           await batch.commit();
         }
         setLastCloudSyncError(null);
-        await appendAudit(
-          'sync_portal_profiles',
-          `مزامنة سحابية لعدد ${plan.toUpsert.length} مشترك (تنظيف ${plan.toDeleteAccessKeys.length} مكرر)`
-        );
+        if (!options?.silentAudit) {
+          await appendAudit(
+            'sync_portal_profiles',
+            `مزامنة سحابية لعدد ${toUpsert.length} مشترك (تنظيف ${toDeleteAccessKeys.length} مكرر)`
+          );
+        }
         return {
-          synced: plan.toUpsert.length,
-          added: plan.addedCount,
-          updated: plan.updatedCount,
-          cleanedDuplicates: plan.toDeleteAccessKeys.length,
+          synced: toUpsert.length,
+          added: addedCount,
+          updated: updatedCount,
+          unchanged: unchangedCount,
+          cleanedDuplicates: toDeleteAccessKeys.length,
           cloudSynced: true,
         };
       } catch (err) {
@@ -2262,17 +2413,308 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const cloudError = formatCloudSyncError(err);
         setLastCloudSyncError(cloudError);
         return {
-          synced: plan.toUpsert.length,
-          added: plan.addedCount,
-          updated: plan.updatedCount,
-          cleanedDuplicates: plan.toDeleteAccessKeys.length,
+          synced: toUpsert.length,
+          added: addedCount,
+          updated: updatedCount,
+          unchanged: unchangedCount,
+          cleanedDuplicates: toDeleteAccessKeys.length,
           cloudSynced: false,
           cloudError,
         };
       }
     },
-    [mode, portalProfiles, portalConfig, appendAudit]
+    [mode, appendAudit]
   );
+
+  const updateAutoSyncPrefs = useCallback((patch: Partial<AutoSyncPreferences>) => {
+    const next = saveAutoSyncPreferences({
+      ...autoSyncPrefsRef.current,
+      ...patch,
+    });
+    autoSyncPrefsRef.current = next;
+    setAutoSyncPrefs(next);
+    if (!next.enabled) {
+      setAutoSyncStatus((prev) => ({
+        ...prev,
+        nextSyncAt: null,
+        status: prev.status === 'syncing' ? 'syncing' : 'idle',
+      }));
+    }
+    return next;
+  }, []);
+
+  const runAutoSyncNow = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (autoSyncInFlightRef.current) {
+        return {
+          ok: false,
+          changed: 0,
+          total: portalProfilesRef.current.length,
+          unchanged: portalProfilesRef.current.length,
+          message: 'المزامنة جارية بالفعل...',
+        };
+      }
+
+      const prefs = autoSyncPrefsRef.current;
+      const nowIso = new Date().toISOString();
+
+      // Demo mode: run real delta-diff pass against the deterministic demo snapshot
+      if (mode === 'demo') {
+        autoSyncInFlightRef.current = true;
+        setAutoSyncStatus((prev) => ({ ...prev, status: 'syncing', message: 'جاري فحص التغييرات...' }));
+        try {
+          const demoSnap = createDemoUserManSnapshot();
+          const mapped = demoSnap.users.map((u) =>
+            buildPortalProfileFromUserMan(u, demoSnap, portalConfigRef.current)
+          );
+          const res = await syncPortalProfilesBatch(mapped, {
+            deltaOnly: true,
+            silentAudit: true,
+          });
+          const changed = res.added + res.updated;
+          const unchanged = res.unchanged ?? Math.max(0, mapped.length - changed);
+          const nextIso = prefs.enabled
+            ? new Date(Date.now() + computeNextAutoSyncDelayMs(prefs.intervalMinutes, 0)).toISOString()
+            : null;
+          const msg =
+            changed > 0
+              ? `تمت مزامنة ${changed} تغيير فقط من أصل ${mapped.length} مشترك (وضع تجريبي).`
+              : `كل البيانات محدّثة (${mapped.length} مشترك) — لا توجد تغييرات جديدة للرفع.`;
+          setAutoSyncStatus((prev) => ({
+            ...prev,
+            status: 'idle',
+            lastSyncAt: nowIso,
+            lastChangedCount: changed,
+            lastTotalCount: mapped.length,
+            lastUnchangedCount: unchanged,
+            nextSyncAt: nextIso,
+            consecutiveFailures: 0,
+            message: msg,
+          }));
+          return { ok: true, changed, total: mapped.length, unchanged, message: msg };
+        } finally {
+          autoSyncInFlightRef.current = false;
+        }
+      }
+
+      const currentVault = isAdminVaultConfigured(adminVaultRef.current)
+        ? adminVaultRef.current
+        : loadLocalAdminVault();
+
+      if (!isAdminVaultConfigured(currentVault)) {
+        const msg = 'أكمل وحفظ بيانات الميكروتيك واليوزر مانجر أولاً لتفعيل المزامنة التلقائية.';
+        setAutoSyncStatus((prev) => ({
+          ...prev,
+          status: 'unconfigured',
+          nextSyncAt: null,
+          message: msg,
+        }));
+        return { ok: false, changed: 0, total: 0, unchanged: 0, message: msg };
+      }
+
+      if (!autoSyncSupported && opts?.silent) {
+        return {
+          ok: false,
+          changed: 0,
+          total: portalProfilesRef.current.length,
+          unchanged: portalProfilesRef.current.length,
+          message: 'المزامنة التلقائية تعمل من نسخة الكمبيوتر EXE أو موبايل الإدارة المتصل بشبكة الميكروتيك.',
+        };
+      }
+
+      autoSyncInFlightRef.current = true;
+      setAutoSyncStatus((prev) => ({
+        ...prev,
+        status: 'syncing',
+        message: 'جاري سحب التحديثات من اليوزر مانجر ومقارنة الفروقات...',
+      }));
+
+      try {
+        const pullRes = await pullUserManagerSnapshot(currentVault, portalConfigRef.current, {
+          timeoutMs: 15_000,
+        });
+
+        if (!pullRes.ok || !pullRes.snapshot) {
+          const errKind = classifyAutoSyncError(pullRes.error || '');
+          const failures = autoSyncFailuresRef.current + 1;
+          autoSyncFailuresRef.current = failures;
+          const nextIso = prefs.enabled
+            ? new Date(
+                Date.now() + computeNextAutoSyncDelayMs(prefs.intervalMinutes, failures)
+              ).toISOString()
+            : null;
+          const msg =
+            errKind === 'error'
+              ? pullRes.error || 'تحقق من اسم المستخدم وكلمة مرور الميكروتيك في الإعدادات.'
+              : 'الراوتر غير متاح على الشبكة المحلية حالياً — ستُستأنف المزامنة تلقائياً عند العودة للواي فاي.';
+          setAutoSyncStatus((prev) => ({
+            ...prev,
+            status: errKind,
+            nextSyncAt: nextIso,
+            consecutiveFailures: failures,
+            message: msg,
+          }));
+          void window.mossadDesktop?.setSyncStatus?.({
+            active: prefs.enabled,
+            label: errKind === 'error' ? 'خطأ في بيانات الراوتر' : 'بانتظار شبكة الميكروتيك المحلية',
+            lastSyncAt: lastAutoSyncAtRef.current,
+          });
+          return {
+            ok: false,
+            changed: 0,
+            total: portalProfilesRef.current.length,
+            unchanged: portalProfilesRef.current.length,
+            message: msg,
+          };
+        }
+
+        const mapped = pullRes.snapshot.users.map((u) =>
+          buildPortalProfileFromUserMan(u, pullRes.snapshot!, portalConfigRef.current)
+        );
+        const batchRes = await syncPortalProfilesBatch(mapped, {
+          deltaOnly: true,
+          silentAudit: true,
+        });
+
+        const changed = batchRes.added + batchRes.updated;
+        const unchanged = batchRes.unchanged ?? Math.max(0, mapped.length - changed);
+
+        if (!batchRes.cloudSynced && batchRes.cloudError) {
+          const failures = autoSyncFailuresRef.current + 1;
+          autoSyncFailuresRef.current = failures;
+          const nextIso = prefs.enabled
+            ? new Date(
+                Date.now() + computeNextAutoSyncDelayMs(prefs.intervalMinutes, failures)
+              ).toISOString()
+            : null;
+          setAutoSyncStatus((prev) => ({
+            ...prev,
+            status: 'error',
+            nextSyncAt: nextIso,
+            consecutiveFailures: failures,
+            message: batchRes.cloudError || 'تعذر رفع التحديثات إلى Firebase حالياً.',
+          }));
+          return {
+            ok: false,
+            changed: 0,
+            total: mapped.length,
+            unchanged,
+            message: batchRes.cloudError || 'تعذر رفع التحديثات إلى Firebase حالياً.',
+          };
+        }
+
+        autoSyncFailuresRef.current = 0;
+        const syncedAtIso = new Date().toISOString();
+        lastAutoSyncAtRef.current = syncedAtIso;
+        const nextIso = prefs.enabled
+          ? new Date(Date.now() + computeNextAutoSyncDelayMs(prefs.intervalMinutes, 0)).toISOString()
+          : null;
+        const msg =
+          changed > 0
+            ? `تم رفع ${changed} مشترك متغيّر فقط إلى Firebase (من أصل ${mapped.length} مشترك).`
+            : `كل البيانات محدّثة بالفعل (${mapped.length} مشترك) — 0 كتابة إضافية على Firebase.`;
+
+        setAutoSyncStatus((prev) => ({
+          ...prev,
+          status: 'idle',
+          lastSyncAt: syncedAtIso,
+          lastChangedCount: changed,
+          lastTotalCount: mapped.length,
+          lastUnchangedCount: unchanged,
+          nextSyncAt: nextIso,
+          consecutiveFailures: 0,
+          message: msg,
+        }));
+        void window.mossadDesktop?.setSyncStatus?.({
+          active: prefs.enabled,
+          label: `مفعّلة كل ${prefs.intervalMinutes} دقيقة — آخر تحديث: ${changed} متغيّر`,
+          lastSyncAt: syncedAtIso,
+        });
+        return { ok: true, changed, total: mapped.length, unchanged, message: msg };
+      } finally {
+        autoSyncInFlightRef.current = false;
+      }
+    },
+    [mode, autoSyncSupported, syncPortalProfilesBatch]
+  );
+
+  // Periodic background Auto-Sync scheduler (every 15m or 30m, quota-safe delta-only)
+  useEffect(() => {
+    const canSchedule =
+      autoSyncPrefs.enabled &&
+      ((mode === 'firebase' && isAdmin && isAdminVaultConfigured(adminVault) && autoSyncSupported) ||
+        mode === 'demo');
+
+    if (!canSchedule) {
+      setAutoSyncStatus((prev) => ({
+        ...prev,
+        nextSyncAt: null,
+        status:
+          mode === 'firebase' && isAdmin && !isAdminVaultConfigured(adminVault)
+            ? 'unconfigured'
+            : prev.status === 'syncing'
+              ? 'syncing'
+              : 'idle',
+      }));
+      void window.mossadDesktop?.setSyncStatus?.({
+        active: false,
+        label: 'المزامنة التلقائية متوقفة مؤقتاً',
+        lastSyncAt: null,
+      });
+      return;
+    }
+
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return;
+      const nextIso = new Date(Date.now() + delayMs).toISOString();
+      setAutoSyncStatus((prev) => ({ ...prev, nextSyncAt: nextIso }));
+      timerId = window.setTimeout(async () => {
+        if (cancelled) return;
+        await runAutoSyncNow({ silent: true });
+        if (!cancelled) {
+          const nextDelay = computeNextAutoSyncDelayMs(
+            autoSyncPrefsRef.current.intervalMinutes,
+            autoSyncFailuresRef.current
+          );
+          scheduleNext(nextDelay);
+        }
+      }, delayMs);
+    };
+
+    // On real Firebase admin startup, do a quiet warm-up sync after 6s so Firebase is immediately fresh
+    if (mode === 'firebase' && !initialAutoSyncRanRef.current) {
+      initialAutoSyncRanRef.current = true;
+      scheduleNext(6_000);
+    } else {
+      scheduleNext(computeNextAutoSyncDelayMs(autoSyncPrefs.intervalMinutes, autoSyncFailuresRef.current));
+    }
+
+    const handleOnline = () => {
+      if (cancelled || autoSyncFailuresRef.current === 0) return;
+      autoSyncFailuresRef.current = 0;
+      void runAutoSyncNow({ silent: true });
+    };
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [
+    mode,
+    isAdmin,
+    autoSyncPrefs.enabled,
+    autoSyncPrefs.intervalMinutes,
+    adminVault.setupCompleted,
+    adminVault.mikrotikHost,
+    adminVault.mikrotikUsername,
+    autoSyncSupported,
+    runAutoSyncNow,
+  ]);
 
   const cleanupDuplicatePortalProfiles = useCallback(async (): Promise<{
     removed: number;
@@ -2674,6 +3116,11 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       syncPortalProfilesBatch,
       cleanupDuplicatePortalProfiles,
       deletePortalProfile,
+      autoSyncPrefs,
+      autoSyncStatus,
+      autoSyncSupported,
+      updateAutoSyncPrefs,
+      runAutoSyncNow,
       appUpdatePolicy,
       saveAppUpdatePolicy,
     }),
@@ -2739,6 +3186,11 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       syncPortalProfilesBatch,
       cleanupDuplicatePortalProfiles,
       deletePortalProfile,
+      autoSyncPrefs,
+      autoSyncStatus,
+      autoSyncSupported,
+      updateAutoSyncPrefs,
+      runAutoSyncNow,
       appUpdatePolicy,
       saveAppUpdatePolicy,
     ]

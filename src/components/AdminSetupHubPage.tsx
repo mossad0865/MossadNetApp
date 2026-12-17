@@ -48,6 +48,7 @@ import {
 import { pushSubscribersToMikrotikUserManager } from '../lib/usermanSync';
 import type { ActiveTab, PortalProfile } from '../types/netwatch';
 import { formatBytes } from '../utils/metrics';
+import { AutoSyncControlCard } from './AutoSyncControlCard';
 
 interface Props {
   onNavigateTab: (tab: ActiveTab) => void;
@@ -841,12 +842,15 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
         </div>
       </form>
 
-      {/* Step 2: Pull from MikroTik OR Import CSV/JSON File -> Firebase */}
+      {/* Step 2: Quiet Automatic Periodic Firebase Delta Sync & Instant Customer Refresh */}
+      <AutoSyncControlCard variant="full" sectionPrefix="02." />
+
+      {/* Step 3: Pull from MikroTik OR Import CSV/JSON File -> Firebase */}
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-4">
           <div>
             <h3 className="text-base font-bold text-slate-900 dark:text-white">
-              02. سحب واستيراد قائمة العملاء إلى Firebase
+              03. سحب واستيراد قائمة العملاء إلى Firebase
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               اسحب المشتركين مباشرة من اليوزر مانجر أو ارفع ملف عملاء (CSV / JSON) — واضغط على أي عميل بالأسفل لتعديل البروفايل وتوليد اليوزر والباسورد تلقائياً.

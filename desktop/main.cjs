@@ -5,7 +5,7 @@ const https = require('node:https');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, shell } = require('electron');
 const { installNode16FetchPolyfill } = require('./fetchPolyfill.cjs');
 
 // Ensure global fetch() is available on Electron 22's Node 16 runtime (Windows 7 compatible)
@@ -20,16 +20,144 @@ if (process.platform === 'win32' && /^(6\.1|6\.2|6\.3)\./.test(winRelease)) {
 
 let mainWindow = null;
 let serverHandle = null;
+let tray = null;
+let isQuitting = false;
+let trayNoticeShown = false;
+let traySyncLabel = 'المزامنة التلقائية مع Firebase نشطة';
+let desktopPrefs = {
+  minimizeToTray: true,
+  autoStartWithWindows: false,
+};
+
+function getPrefsFilePath() {
+  return path.join(app.getPath('userData'), 'desktop-prefs.json');
+}
+
+function loadDesktopPrefs() {
+  try {
+    const file = getPrefsFilePath();
+    if (fs.existsSync(file)) {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      desktopPrefs = {
+        minimizeToTray:
+          typeof parsed.minimizeToTray === 'boolean' ? parsed.minimizeToTray : true,
+        autoStartWithWindows: Boolean(parsed.autoStartWithWindows),
+      };
+    }
+  } catch {
+    desktopPrefs = { minimizeToTray: true, autoStartWithWindows: false };
+  }
+  return desktopPrefs;
+}
+
+function applyAutoStartSetting(enabled) {
+  try {
+    if (process.platform === 'win32' && app.isPackaged) {
+      app.setLoginItemSettings({
+        openAtLogin: Boolean(enabled),
+        path: process.execPath,
+        args: ['--background'],
+      });
+    }
+  } catch {
+    // Non-fatal on restricted Windows accounts or portable builds
+  }
+}
+
+function saveDesktopPrefs(patch) {
+  desktopPrefs = {
+    minimizeToTray:
+      typeof patch?.minimizeToTray === 'boolean'
+        ? patch.minimizeToTray
+        : desktopPrefs.minimizeToTray,
+    autoStartWithWindows:
+      typeof patch?.autoStartWithWindows === 'boolean'
+        ? patch.autoStartWithWindows
+        : desktopPrefs.autoStartWithWindows,
+  };
+  try {
+    fs.mkdirSync(app.getPath('userData'), { recursive: true });
+    fs.writeFileSync(getPrefsFilePath(), JSON.stringify(desktopPrefs, null, 2), 'utf8');
+  } catch {
+    // Ignore disk permission issues
+  }
+  applyAutoStartSetting(desktopPrefs.autoStartWithWindows);
+  refreshTrayMenu();
+  return desktopPrefs;
+}
+
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!mainWindow.isVisible()) mainWindow.show();
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.focus();
+}
+
+function refreshTrayMenu() {
+  if (!tray) return;
+  tray.setToolTip(`Mossad Net — ${traySyncLabel}`);
+  const menu = Menu.buildFromTemplate([
+    {
+      label: `Mossad Net — ${traySyncLabel}`,
+      enabled: false,
+    },
+    { type: 'separator' },
+    {
+      label: 'فتح Mossad Net',
+      click: () => showMainWindow(),
+    },
+    {
+      label: 'الاستمرار في الخلفية عند الإغلاق (Tray)',
+      type: 'checkbox',
+      checked: desktopPrefs.minimizeToTray,
+      click: (item) => {
+        saveDesktopPrefs({ minimizeToTray: Boolean(item.checked) });
+      },
+    },
+    {
+      label: 'تشغيل تلقائي مع بدء ويندوز',
+      type: 'checkbox',
+      checked: desktopPrefs.autoStartWithWindows,
+      click: (item) => {
+        saveDesktopPrefs({ autoStartWithWindows: Boolean(item.checked) });
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'إغلاق نهائي',
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+}
+
+function setupSystemTray() {
+  if (tray) return;
+  try {
+    const icoPath = path.join(__dirname, 'build-resources', 'icon.ico');
+    const pngPath = path.join(__dirname, 'build-resources', 'icon.png');
+    const chosen = fs.existsSync(icoPath) ? icoPath : pngPath;
+    const icon = fs.existsSync(chosen)
+      ? nativeImage.createFromPath(chosen)
+      : nativeImage.createEmpty();
+    tray = new Tray(icon);
+    tray.on('click', () => showMainWindow());
+    tray.on('double-click', () => showMainWindow());
+    refreshTrayMenu();
+  } catch {
+    tray = null;
+  }
+}
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
+    showMainWindow();
   });
 }
 
@@ -194,6 +322,7 @@ function registerDesktopUpdateIpc() {
     child.unref();
 
     setTimeout(() => {
+      isQuitting = true;
       app.quit();
     }, 600);
 
@@ -204,6 +333,20 @@ function registerDesktopUpdateIpc() {
         ? 'تم تنزيل النسخة الجديدة بنجاح — جاري استبدال وإعادة تشغيل Mossad Net تلقائياً.'
         : 'تم تنزيل مثبّت التحديث بنجاح — جاري إغلاق البرنامج وفتح التثبيت تلقائياً.',
     };
+  });
+
+  ipcMain.handle('mossad:get-desktop-prefs', () => ({ ...desktopPrefs }));
+
+  ipcMain.handle('mossad:set-desktop-prefs', (_event, patch) => {
+    return saveDesktopPrefs(patch && typeof patch === 'object' ? patch : {});
+  });
+
+  ipcMain.handle('mossad:set-sync-status', (_event, payload) => {
+    if (payload && typeof payload.label === 'string' && payload.label.trim()) {
+      traySyncLabel = payload.label.trim().slice(0, 90);
+      refreshTrayMenu();
+    }
+    return { ok: true };
   });
 }
 
@@ -216,11 +359,14 @@ async function createMainWindow() {
 
   serverHandle = await startDesktopServer(wwwDir);
 
+  const startHidden = process.argv.includes('--background') && desktopPrefs.minimizeToTray;
+
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 820,
     minWidth: 900,
     minHeight: 620,
+    show: !startHidden,
     title: 'Mossad Net',
     backgroundColor: '#020617',
     autoHideMenuBar: true,
@@ -242,25 +388,58 @@ async function createMainWindow() {
 
   await mainWindow.loadURL(serverHandle.url);
 
+  mainWindow.on('close', (event) => {
+    if (!isQuitting && desktopPrefs.minimizeToTray && tray) {
+      event.preventDefault();
+      mainWindow.hide();
+      if (!trayNoticeShown && process.platform === 'win32' && typeof tray.displayBalloon === 'function') {
+        trayNoticeShown = true;
+        try {
+          tray.displayBalloon({
+            title: 'Mossad Net يعمل في الخلفية',
+            content: 'المزامنة التلقائية مع Firebase والرد الفوري على العملاء مستمران بصمت من شريط المهام.',
+          });
+        } catch {
+          // Non-fatal on some Windows themes
+        }
+      }
+    }
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
 }
 
+app.on('before-quit', () => {
+  isQuitting = true;
+});
+
 app.whenReady().then(async () => {
   try {
+    loadDesktopPrefs();
+    applyAutoStartSetting(desktopPrefs.autoStartWithWindows);
     registerDesktopUpdateIpc();
+    setupSystemTray();
     await createMainWindow();
   } catch (err) {
     dialog.showErrorBox(
       'Mossad Net — خطأ في التشغيل',
       `تعذر تشغيل التطبيق المحلي:\n${err instanceof Error ? err.message : String(err)}`
     );
+    isQuitting = true;
     app.quit();
   }
 });
 
 app.on('window-all-closed', async () => {
+  if (!isQuitting && desktopPrefs.minimizeToTray && tray) {
+    return;
+  }
+  if (tray) {
+    tray.destroy();
+    tray = null;
+  }
   if (serverHandle) {
     try {
       await serverHandle.close();

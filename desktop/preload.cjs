@@ -14,4 +14,7 @@ contextBridge.exposeInMainWorld('mossadDesktop', {
     ipcRenderer.on('mossad:update-progress', handler);
     return () => ipcRenderer.removeListener('mossad:update-progress', handler);
   },
+  getDesktopPrefs: () => ipcRenderer.invoke('mossad:get-desktop-prefs'),
+  setDesktopPrefs: (patch) => ipcRenderer.invoke('mossad:set-desktop-prefs', patch),
+  setSyncStatus: (payload) => ipcRenderer.invoke('mossad:set-sync-status', payload),
 });

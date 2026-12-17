@@ -2,12 +2,14 @@ import type { LocalAdminVault } from './adminVault';
 import { isAdminVaultConfigured } from './adminVault';
 import { resolveApiBaseUrl, shouldUseDirectNativeNetwork } from './apiBase';
 import {
+  nativeConnectUserManager,
   nativeSyncSubscribersToUserManager,
   parseUserManUrlClient,
   type NativeUserManConfig,
 } from './nativeBridge';
 import { portalProfileToUserManInput, type UserManUpsertSubscriberInput } from './usermanMeta';
 import type { PortalConfig, PortalProfile } from '../types/netwatch';
+import type { UserManSnapshot } from '../data/mikrotikDemo';
 
 export interface MikroTikWriteBackResult {
   syncedToMikrotik: boolean;
@@ -183,3 +185,103 @@ export async function pushSubscribersToMikrotikUserManager(
     };
   }
 }
+
+export interface MikroTikPullResult {
+  ok: boolean;
+  snapshot?: UserManSnapshot;
+  skippedReason?: 'vault_unconfigured' | 'unreachable';
+  error?: string;
+}
+
+/**
+ * Pulls the latest MikroTik User Manager snapshot (users, profiles, sessions, usage counters)
+ * using the best available transport on this admin device:
+ * - Native Android APK: direct TCP RouterOS API via Capacitor plugin
+ * - Windows Desktop EXE / Local LAN server: embedded local Express `/api/userman/connect`
+ */
+export async function pullUserManagerSnapshot(
+  adminVault: LocalAdminVault,
+  portalConfig: PortalConfig,
+  options?: { timeoutMs?: number }
+): Promise<MikroTikPullResult> {
+  const cfgRes = resolveUserManSyncConfig(adminVault, portalConfig);
+  if (!cfgRes.ok) {
+    return {
+      ok: false,
+      skippedReason: 'vault_unconfigured',
+      error: 'أكمل بيانات دخول الميكروتيك واليوزر مانجر أولاً.',
+    };
+  }
+
+  const usingNative = shouldUseDirectNativeNetwork(false);
+  try {
+    if (usingNative) {
+      const parsed = parseUserManUrlClient(cfgRes.url);
+      const nativeCfg: NativeUserManConfig = {
+        url: parsed.normalizedUrl,
+        host: parsed.host,
+        webPort: parsed.webPort,
+        apiPort: cfgRes.apiPort,
+        basePath: parsed.basePath,
+        useHttps: parsed.useHttps,
+        useApiTls: cfgRes.useApiTls,
+        username: cfgRes.username,
+        password: cfgRes.password,
+        preferredVersion: cfgRes.version,
+        transport: 'api',
+      };
+      const res = await nativeConnectUserManager(nativeCfg);
+      return { ok: true, snapshot: res.snapshot };
+    }
+
+    const controller = new AbortController();
+    const timeoutId =
+      typeof window !== 'undefined'
+        ? window.setTimeout(() => controller.abort(), options?.timeoutMs ?? 15_000)
+        : null;
+    try {
+      const apiBase = resolveApiBaseUrl(false, '');
+      const res = await fetch(`${apiBase}/api/userman/connect`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'NetWatch',
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          url: cfgRes.url,
+          version: cfgRes.version,
+          transport: 'api',
+          apiPort: cfgRes.apiPort,
+          useApiTls: cfgRes.useApiTls,
+          username: cfgRes.username,
+          password: cfgRes.password,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.snapshot) {
+        return {
+          ok: false,
+          skippedReason: 'unreachable',
+          error: String(data.error || 'تعذر الوصول إلى اليوزر مانجر على الشبكة المحلية حالياً.'),
+        };
+      }
+      return { ok: true, snapshot: data.snapshot as UserManSnapshot };
+    } finally {
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+    }
+  } catch (err) {
+    const msg =
+      err instanceof Error
+        ? err.name === 'AbortError'
+          ? 'انتهت مهلة الاتصال بالراوتر على الشبكة المحلية.'
+          : err.message
+        : 'تعذر الاتصال باليوزر مانجر بالميكروتيك.';
+    return {
+      ok: false,
+      skippedReason: 'unreachable',
+      error: msg,
+    };
+  }
+}
+

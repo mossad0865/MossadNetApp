@@ -23,6 +23,11 @@ export interface NativeAppRuntimeInfo {
   isPortableWindows: boolean;
 }
 
+export interface DesktopBackgroundPrefs {
+  minimizeToTray: boolean;
+  autoStartWithWindows: boolean;
+}
+
 interface MossadDesktopBridge {
   isDesktop: boolean;
   platform: string;
@@ -37,6 +42,15 @@ interface MossadDesktopBridge {
     version: string;
   }) => Promise<{ ok: boolean; status: string; message: string }>;
   onUpdateProgress: (cb: (data: UpdateDownloadProgress) => void) => () => void;
+  getDesktopPrefs?: () => Promise<DesktopBackgroundPrefs>;
+  setDesktopPrefs?: (
+    patch: Partial<DesktopBackgroundPrefs>
+  ) => Promise<DesktopBackgroundPrefs>;
+  setSyncStatus?: (payload: {
+    active: boolean;
+    label: string;
+    lastSyncAt?: string | null;
+  }) => Promise<{ ok: boolean }>;
 }
 
 declare global {

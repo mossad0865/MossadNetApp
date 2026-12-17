@@ -109,6 +109,18 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
     }
   }, [customerRefreshOrder]);
 
+  // If a remote 4G refresh order stays pending > 22s (no admin PC/phone on LAN right now), show polite fallback
+  useEffect(() => {
+    if (liveStatus !== 'pending') return;
+    const timeoutId = window.setTimeout(() => {
+      setLiveStatus('fallback');
+      setLiveNote(
+        'البيانات الظاهرة هي آخر تحديث محفوظ على Firebase — سيصلك التحديث اللحظي فور اتصال جهاز الإدارة بشبكة الميكروتيك.'
+      );
+    }, 22_000);
+    return () => window.clearTimeout(timeoutId);
+  }, [liveStatus]);
+
   // Initial background sync once customer logs in
   const initialSyncedKeyRef = useRef<string | null>(null);
   useEffect(() => {
