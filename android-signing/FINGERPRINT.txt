@@ -2,7 +2,7 @@ Mossad Net — Permanent Android APK Signing Fingerprint
 ======================================================
 Application ID : com.mousaad.networkapp
 Keystore File  : android-signing/mossad-net.p12 (PKCS12)
-Key Alias      : androiddebugkey
+Key Alias      : mossadnet
 SHA-256        : AD:44:4C:11:EE:3F:64:3F:01:BE:9A:96:05:55:3D:36:F0:05:10:46:59:20:91:E6:28:6C:0D:C4:55:7A:BA:16
 SHA-1          : 5C:0D:D8:98:3D:AC:A4:25:E4:35:24:65:3E:68:AA:6E:2C:3A:C1:F5
 notBefore=Dec 16 08:46:19 2026 GMT

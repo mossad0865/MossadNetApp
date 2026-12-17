@@ -31,20 +31,53 @@ if (fs.existsSync(manifestPath)) {
       );
     }
   }
-  if (!manifest.includes('android:usesCleartextTraffic')) {
+  if (!manifest.includes('android:networkSecurityConfig')) {
     manifest = manifest.replace(
       '<application',
-      '<application\n        android:usesCleartextTraffic="true"'
+      '<application\n        android:networkSecurityConfig="@xml/network_security_config"'
+    );
+  }
+  if (manifest.includes('android:allowBackup="true"')) {
+    manifest = manifest.replace('android:allowBackup="true"', 'android:allowBackup="false"');
+  } else if (!manifest.includes('android:allowBackup=')) {
+    manifest = manifest.replace(
+      '<application',
+      '<application\n        android:allowBackup="false"'
     );
   }
   fs.writeFileSync(manifestPath, manifest, 'utf8');
-  console.log('Patched AndroidManifest.xml (network + REQUEST_INSTALL_PACKAGES)');
+  console.log('Patched AndroidManifest.xml (network security config, allowBackup=false, REQUEST_INSTALL_PACKAGES)');
 }
 
-// 1b. Ensure FileProvider file_paths.xml exposes cache/updates/ for in-app APK self-update
+// 1b. Write res/xml/network_security_config.xml (strict HTTPS for cloud/GitHub, LAN HTTP permitted for local routers)
 const xmlDir = path.join(resDir, 'xml');
-const filePathsXml = path.join(xmlDir, 'file_paths.xml');
 fs.mkdirSync(xmlDir, { recursive: true });
+const networkSecurityXml = path.join(xmlDir, 'network_security_config.xml');
+const networkSecurityContent = `<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">github.com</domain>
+        <domain includeSubdomains="true">githubusercontent.com</domain>
+        <domain includeSubdomains="true">googleapis.com</domain>
+        <domain includeSubdomains="true">firebaseio.com</domain>
+        <domain includeSubdomains="true">firebaseapp.com</domain>
+        <domain includeSubdomains="true">google.com</domain>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
+</network-security-config>
+`;
+fs.writeFileSync(networkSecurityXml, networkSecurityContent, 'utf8');
+console.log('Configured res/xml/network_security_config.xml');
+
+// 1c. Ensure FileProvider file_paths.xml exposes cache/updates/ for in-app APK self-update
+const filePathsXml = path.join(xmlDir, 'file_paths.xml');
 if (fs.existsSync(filePathsXml)) {
   let xml = fs.readFileSync(filePathsXml, 'utf8');
   if (!xml.includes('name="updates"')) {

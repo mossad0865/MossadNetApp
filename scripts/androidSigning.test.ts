@@ -77,3 +77,31 @@ test('patchAndroidBuildGradle injects persistent v1/v2/v3 signing config cleanly
   const signingMatches = second.gradleContent.match(/signingConfigs\s*\{/g) || [];
   assert.equal(signingMatches.length, 1);
 });
+
+test('Android native plugin and workflow satisfy Play Protect security hygiene checks', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = process.cwd();
+
+  const pluginJava = fs.readFileSync(
+    path.join(root, 'scripts', 'android-native', 'MousaadNetworkPlugin.java'),
+    'utf8'
+  );
+  // Must NOT spawn external shell binaries like /system/bin/ping
+  assert.doesNotMatch(pluginJava, /ProcessBuilder/);
+  assert.doesNotMatch(pluginJava, /\/system\/bin\/ping/);
+  // Must delegate to Android system X509TrustManager and default HostnameVerifier for non-LAN hosts
+  assert.match(pluginJava, /TrustManagerFactory\.getDefaultAlgorithm\(\)/);
+  assert.match(pluginJava, /systemTm\.checkServerTrusted\(chain,\s*authType\)/);
+  assert.match(pluginJava, /HttpsURLConnection\.getDefaultHostnameVerifier\(\)\.verify\(hostname,\s*session\)/);
+  assert.match(pluginJava, /isPrivateLanIp/);
+
+  const workflowYml = fs.readFileSync(
+    path.join(root, '.github', 'workflows', 'build-android-apk.yml'),
+    'utf8'
+  );
+  // Must NOT sign release APK with androiddebugkey alias
+  assert.doesNotMatch(workflowYml, /ANDROID_KEY_ALIAS=androiddebugkey/);
+  assert.match(workflowYml, /ANDROID_KEY_ALIAS=mossadnet/);
+});
+

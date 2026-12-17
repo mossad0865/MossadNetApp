@@ -89,7 +89,7 @@ jobs:
             fi
             echo "ANDROID_KEYSTORE_FILE=${KS_FILE}" >> "$GITHUB_ENV"
             echo "ANDROID_KEYSTORE_PASSWORD=android" >> "$GITHUB_ENV"
-            echo "ANDROID_KEY_ALIAS=androiddebugkey" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=mossadnet" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_PASSWORD=android" >> "$GITHUB_ENV"
             echo "mode=persistent-project-key" >> "$GITHUB_OUTPUT"
             echo "Using persistent Mossad Net project keystore (android-signing/mossad-net.p12)."

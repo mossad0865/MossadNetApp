@@ -20,14 +20,12 @@ import androidx.core.content.FileProvider;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
-import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.Inet4Address;
@@ -37,8 +35,10 @@ import java.net.NetworkInterface;
 import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -63,6 +63,7 @@ import javax.net.ssl.SSLSession;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509TrustManager;
 
 @CapacitorPlugin(name = "MousaadNetwork")
@@ -71,14 +72,12 @@ public class MousaadNetworkPlugin extends Plugin {
     private static final ExecutorService IO_POOL = Executors.newCachedThreadPool();
     private static final Pattern TITLE_PATTERN =
             Pattern.compile("<title[^>]*>(.*?)</title>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
-    private static final Pattern PING_TIME_PATTERN =
-            Pattern.compile("time[=<]([0-9.]+)\\s*ms", Pattern.CASE_INSENSITIVE);
     private static final Pattern REALM_PATTERN =
             Pattern.compile("realm=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
 
     // Ports used for full single-device / CPE probing (covers MikroTik, Ubiquiti, TP-Link, DD-WRT, OpenWrt, Netis)
     private static final int[] FULL_PROBE_PORTS = new int[]{80, 8080, 443, 8728, 8291, 8081, 8443, 81, 22, 23};
-    // Faster subset used during 254-IP subnet scan (combined with real ICMP ping)
+    // Faster subset used during 254-IP subnet scan (combined with native reachability check)
     private static final int[] SCAN_PROBE_PORTS = new int[]{80, 8080, 443, 8728, 8291, 22, 23, 8081};
 
     private static String safeStr(String value, String fallback) {
@@ -89,32 +88,93 @@ public class MousaadNetworkPlugin extends Plugin {
         return value != null ? value : fallback;
     }
 
-    private static SSLSocketFactory createLenientSslSocketFactory() throws Exception {
-        TrustManager[] trustAll = new TrustManager[]{
+    /**
+     * Checks whether a host string is an explicit private LAN / CGNAT / loopback IPv4 address.
+     * Self-signed local router certificates are ONLY permitted for these local network IPs;
+     * all public internet hosts always enforce full Android system CA & hostname validation.
+     */
+    private static boolean isPrivateLanIp(String host) {
+        if (host == null) return false;
+        String clean = host.trim();
+        String[] parts = clean.split("\\.");
+        if (parts.length != 4) return false;
+        int[] octets = new int[4];
+        for (int i = 0; i < 4; i++) {
+            try {
+                int v = Integer.parseInt(parts[i]);
+                if (v < 0 || v > 255) return false;
+                octets[i] = v;
+            } catch (NumberFormatException ex) {
+                return false;
+            }
+        }
+        int a = octets[0];
+        int b = octets[1];
+        if (a == 10) return true;                          // 10.0.0.0/8 (RFC 1918)
+        if (a == 172 && b >= 16 && b <= 31) return true;   // 172.16.0.0/12 (RFC 1918)
+        if (a == 192 && b == 168) return true;             // 192.168.0.0/16 (RFC 1918)
+        if (a == 100 && b >= 64 && b <= 127) return true;  // 100.64.0.0/10 (WISP CGNAT RFC 6598)
+        if (a == 127) return true;                         // 127.0.0.0/8 (Loopback)
+        if (a == 169 && b == 254) return true;             // 169.254.0.0/16 (Link-local)
+        return false;
+    }
+
+    private static X509TrustManager loadSystemTrustManager() throws Exception {
+        TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init((KeyStore) null);
+        for (TrustManager tm : tmf.getTrustManagers()) {
+            if (tm instanceof X509TrustManager) {
+                return (X509TrustManager) tm;
+            }
+        }
+        throw new IllegalStateException("No system X509TrustManager available");
+    }
+
+    private static SSLSocketFactory createSslSocketFactoryForHost(final String targetHost) throws Exception {
+        if (!isPrivateLanIp(targetHost)) {
+            return (SSLSocketFactory) SSLSocketFactory.getDefault();
+        }
+        final X509TrustManager systemTm = loadSystemTrustManager();
+        TrustManager[] lanBackedManagers = new TrustManager[]{
                 new X509TrustManager() {
                     @Override
-                    public void checkClientTrusted(X509Certificate[] chain, String authType) {
+                    public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                        systemTm.checkClientTrusted(chain, authType);
                     }
 
                     @Override
-                    public void checkServerTrusted(X509Certificate[] chain, String authType) {
+                    public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                        if (chain == null || chain.length == 0 || chain[0] == null) {
+                            throw new CertificateException("Empty server certificate chain");
+                        }
+                        try {
+                            systemTm.checkServerTrusted(chain, authType);
+                        } catch (CertificateException ce) {
+                            if (!isPrivateLanIp(targetHost)) {
+                                throw ce;
+                            }
+                            // Local LAN MikroTik/Ubiquiti/TP-Link routers commonly use self-signed TLS certs.
+                        }
                     }
 
                     @Override
                     public X509Certificate[] getAcceptedIssuers() {
-                        return new X509Certificate[0];
+                        return systemTm.getAcceptedIssuers();
                     }
                 }
         };
         SSLContext sc = SSLContext.getInstance("TLS");
-        sc.init(null, trustAll, new SecureRandom());
+        sc.init(null, lanBackedManagers, new SecureRandom());
         return sc.getSocketFactory();
     }
 
-    private static final HostnameVerifier LENIENT_HOST_VERIFIER = new HostnameVerifier() {
+    private static final HostnameVerifier LAN_AWARE_HOST_VERIFIER = new HostnameVerifier() {
         @Override
         public boolean verify(String hostname, SSLSession session) {
-            return true;
+            if (HttpsURLConnection.getDefaultHostnameVerifier().verify(hostname, session)) {
+                return true;
+            }
+            return isPrivateLanIp(hostname);
         }
     };
 
@@ -306,7 +366,7 @@ public class MousaadNetworkPlugin extends Plugin {
         if (!useTls) {
             return raw;
         }
-        SSLSocketFactory factory = createLenientSslSocketFactory();
+        SSLSocketFactory factory = createSslSocketFactoryForHost(host);
         SSLSocket ssl = (SSLSocket) factory.createSocket(raw, host, port, true);
         ssl.setSoTimeout(timeoutMs);
         ssl.startHandshake();
@@ -487,8 +547,9 @@ public class MousaadNetworkPlugin extends Plugin {
                     conn = (HttpURLConnection) url.openConnection();
                     if (conn instanceof HttpsURLConnection) {
                         HttpsURLConnection https = (HttpsURLConnection) conn;
-                        https.setSSLSocketFactory(createLenientSslSocketFactory());
-                        https.setHostnameVerifier(LENIENT_HOST_VERIFIER);
+                        String targetHost = url.getHost();
+                        https.setSSLSocketFactory(createSslSocketFactoryForHost(targetHost));
+                        https.setHostnameVerifier(LAN_AWARE_HOST_VERIFIER);
                     }
                     conn.setConnectTimeout(timeoutMs);
                     conn.setReadTimeout(timeoutMs);
@@ -582,39 +643,18 @@ public class MousaadNetworkPlugin extends Plugin {
     }
 
     // =========================================================================
-    // Real ICMP Ping + Extended HTTP Fingerprinting (TP-Link, Netis, DD-WRT,
+    // Native Reachability + Extended HTTP Fingerprinting (TP-Link, Netis, DD-WRT,
     // OpenWrt, Ubiquiti, MikroTik, Cambium) + Parallel LAN Scanner
     // =========================================================================
 
-    private static double systemPingMs(String ip) {
-        Process proc = null;
+    private static double probeHostReachabilityMs(String ip, int timeoutMs) {
         try {
             long start = System.nanoTime();
-            proc = new ProcessBuilder("/system/bin/ping", "-c", "1", "-W", "1", ip)
-                    .redirectErrorStream(true)
-                    .start();
-            BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = br.readLine()) != null) {
-                sb.append(line).append('\n');
-            }
-            int code = proc.waitFor();
-            if (code == 0) {
-                Matcher m = PING_TIME_PATTERN.matcher(sb.toString());
-                if (m.find()) {
-                    try {
-                        return Double.parseDouble(m.group(1));
-                    } catch (Exception ignored) {
-                    }
-                }
+            boolean reachable = InetAddress.getByName(ip).isReachable(Math.max(250, Math.min(1200, timeoutMs)));
+            if (reachable) {
                 return Math.max(0.5, (System.nanoTime() - start) / 1_000_000.0);
             }
         } catch (Exception ignored) {
-        } finally {
-            if (proc != null) {
-                proc.destroy();
-            }
         }
         return -1.0;
     }
@@ -681,8 +721,8 @@ public class MousaadNetworkPlugin extends Plugin {
             conn = (HttpURLConnection) url.openConnection();
             if (conn instanceof HttpsURLConnection) {
                 HttpsURLConnection https = (HttpsURLConnection) conn;
-                https.setSSLSocketFactory(createLenientSslSocketFactory());
-                https.setHostnameVerifier(LENIENT_HOST_VERIFIER);
+                https.setSSLSocketFactory(createSslSocketFactoryForHost(host));
+                https.setHostnameVerifier(LAN_AWARE_HOST_VERIFIER);
             }
             conn.setConnectTimeout(1100);
             conn.setReadTimeout(1100);
@@ -722,8 +762,8 @@ public class MousaadNetworkPlugin extends Plugin {
         List<Integer> openPorts = new ArrayList<>();
         double bestLatency = -1.0;
 
-        // 1. Real ICMP ping first (fast and catches TP-Link/Netis/Ubiquiti/OpenWrt even when web port is custom)
-        double pingMs = systemPingMs(ip);
+        // 1. Native ICMP/TCP reachability check (without spawning external shell binaries)
+        double pingMs = probeHostReachabilityMs(ip, timeoutMs);
         if (pingMs >= 0) {
             bestLatency = pingMs;
         }
