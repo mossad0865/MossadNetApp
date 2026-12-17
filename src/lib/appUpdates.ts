@@ -68,11 +68,15 @@ export const DEFAULT_APP_UPDATE_POLICY: AppUpdatePolicy = {
 };
 
 /**
- * Strips leading "v" and returns a clean numeric semver string like "1.2.3",
- * or empty string if invalid.
+ * Strips leading "v", converts Arabic-Indic digits (٠-٩ / ۰-۹) and Arabic decimal separators,
+ * and returns a clean numeric semver string like "1.2.3", or empty string if invalid.
  */
 export function normalizeSemver(raw: unknown): string {
-  const str = String(raw ?? '').trim().replace(/^v/i, '');
+  const normalizedDigits = String(raw ?? '')
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٫،,]/g, '.');
+  const str = normalizedDigits.trim().replace(/^v/i, '');
   const match = str.match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?/);
   if (!match) return '';
   const major = Number.parseInt(match[1], 10);

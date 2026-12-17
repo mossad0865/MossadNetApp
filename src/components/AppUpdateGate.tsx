@@ -54,7 +54,7 @@ export const AppUpdateGate: React.FC<AppUpdateGateProps> = ({
   });
   const [githubRelease, setGithubRelease] = useState<GithubReleaseInfo | null>(null);
   const [dismissedVersion, setDismissedVersion] = useState<string | null>(null);
-  const [adminWebBypassed, setAdminWebBypassed] = useState(false);
+  const [adminBypassed, setAdminBypassed] = useState(false);
 
   const [downloading, setDownloading] = useState(false);
   const [progress, setProgress] = useState<UpdateDownloadProgress | null>(null);
@@ -157,7 +157,7 @@ export const AppUpdateGate: React.FC<AppUpdateGateProps> = ({
   ]);
 
   const isHardBlocked =
-    previewBlocked || (decision.status === 'blocked' && !(adminWebBypassed && isAdmin && runtimeInfo.platform === 'web'));
+    previewBlocked || (decision.status === 'blocked' && !(adminBypassed && isAdmin));
 
   if (isHardBlocked) {
     const targetVer =
@@ -319,17 +319,17 @@ export const AppUpdateGate: React.FC<AppUpdateGateProps> = ({
                 </button>
               )}
 
-              {!previewBlocked && isAdmin && runtimeInfo.platform === 'web' && (
+              {!previewBlocked && isAdmin && (
                 <button
                   type="button"
                   onClick={() => {
-                    setAdminWebBypassed(true);
+                    setAdminBypassed(true);
                     onOpenAdminUpdates?.();
                   }}
                   className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-medium text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 cursor-pointer"
                 >
                   <Sliders className="w-3.5 h-3.5" />
-                  دخول المدير لتعديل سياسة التحديث (الويب فقط)
+                  دخول المدير لتعديل سياسة التحديث
                 </button>
               )}
             </div>

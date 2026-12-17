@@ -375,7 +375,9 @@ export interface NetWatchContextValue {
 
   // App Auto-Update & Version Gate Policy
   appUpdatePolicy: AppUpdatePolicy;
-  saveAppUpdatePolicy: (next: AppUpdatePolicy) => Promise<{ cloudSynced: boolean }>;
+  saveAppUpdatePolicy: (
+    next: AppUpdatePolicy
+  ) => Promise<{ cloudSynced: boolean; cloudError?: string }>;
 }
 
 const NetWatchContext = createContext<NetWatchContextValue | null>(null);
@@ -673,6 +675,62 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const isAdmin = userProfile?.role === 'admin';
   const emailVerified = mode === 'demo' ? true : Boolean(fbUser?.emailVerified);
+
+  // Real-time user role & admin invite listener so promoting an account unlocks Admin pages immediately
+  useEffect(() => {
+    if (mode !== 'firebase' || !authReady || !fbUser) return;
+    const unsubs: Array<() => void> = [];
+    const lowerEmail = (fbUser.email || '').trim().toLowerCase();
+    const isBootEmail = lowerEmail === BOOTSTRAPPED_ADMIN_EMAIL;
+
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'users', fbUser.uid),
+        (snap) => {
+          if (!snap.exists()) return;
+          const d = snap.data();
+          const nextRole: 'admin' | 'viewer' =
+            isBootEmail || d.role === 'admin' ? 'admin' : 'viewer';
+          setUserProfile((prev) => {
+            if (prev && prev.role === nextRole && prev.displayName === (d.displayName || prev.displayName)) {
+              return prev;
+            }
+            return {
+              uid: fbUser.uid,
+              email: String(d.email || fbUser.email || ''),
+              displayName: String(d.displayName || fbUser.displayName || ''),
+              role: nextRole,
+            };
+          });
+        },
+        () => {
+          // Ignore transient offline listener warnings
+        }
+      )
+    );
+
+    if (!isBootEmail && lowerEmail) {
+      unsubs.push(
+        onSnapshot(
+          doc(db, 'adminInvites', lowerEmail),
+          (snap) => {
+            if (!snap.exists()) return;
+            setUserProfile((prev) =>
+              prev && prev.role !== 'admin' ? { ...prev, role: 'admin' } : prev
+            );
+            void updateDoc(doc(db, 'users', fbUser.uid), { role: 'admin' }).catch(() => undefined);
+          },
+          () => {
+            // Ignore when invite doc does not exist
+          }
+        )
+      );
+    }
+
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [mode, authReady, fbUser]);
 
   // Real-time Firestore subscriptions (only when mode === 'firebase' && authReady && fbUser)
   useEffect(() => {
@@ -2981,7 +3039,9 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, [mode, adminVault, portalConfig, portalProfiles, fbUser, userProfile, savePortalConfig, appendAudit]);
 
   const saveAppUpdatePolicy = useCallback(
-    async (next: AppUpdatePolicy): Promise<{ cloudSynced: boolean }> => {
+    async (
+      next: AppUpdatePolicy
+    ): Promise<{ cloudSynced: boolean; cloudError?: string }> => {
       const cleanLatest = normalizeSemver(next.latestVersion) || BUILD_APP_VERSION;
       const cleanMin = normalizeSemver(next.minSupportedVersion) || '1.0.0';
       const cleanRepo = normalizeGithubRepo(next.githubRepo);
@@ -3030,14 +3090,17 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           updatedBy,
           updatedAt: serverTimestamp(),
         });
+        setLastCloudSyncError(null);
         await appendAudit(
           'update_app_policy',
           `تحديث سياسة الإصدارات: آخر نسخة v${sanitized.latestVersion}، أقل نسخة مسموحة v${sanitized.minSupportedVersion}`
         );
         return { cloudSynced: true };
       } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, 'appConfig/updates');
-        return { cloudSynced: false };
+        console.error('saveAppUpdatePolicy Firestore write failed:', err);
+        const cloudError = formatCloudSyncError(err);
+        setLastCloudSyncError(cloudError);
+        return { cloudSynced: false, cloudError };
       }
     },
     [mode, userProfile, appendAudit]

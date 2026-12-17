@@ -11,9 +11,11 @@ import {
   sanitizeReleaseUrl,
 } from './appUpdates';
 
-test('normalizeSemver and compareSemver handle v-prefix and multi-digit patches accurately', () => {
+test('normalizeSemver and compareSemver handle v-prefix, Arabic digits, and multi-digit patches accurately', () => {
   assert.equal(normalizeSemver('v1.0.12'), '1.0.12');
   assert.equal(normalizeSemver('2.3'), '2.3.0');
+  assert.equal(normalizeSemver('١.٠.٢٥'), '1.0.25');
+  assert.equal(normalizeSemver('١،٢٫٣'), '1.2.3');
   assert.equal(normalizeSemver('invalid'), '');
   assert.equal(compareSemver('1.0.2', '1.0.10'), -1);
   assert.equal(compareSemver('v1.0.10', '1.0.10'), 0);
