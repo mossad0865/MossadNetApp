@@ -66,7 +66,15 @@ import { createDemoUserManSnapshot } from '../data/mikrotikDemo';
 import {
   isNativeAndroidNetworkAvailable,
   nativeFetchCustomerPortalUsage,
+  nativeStartBackgroundService,
+  nativeStopBackgroundService,
 } from '../lib/nativeBridge';
+import {
+  applyExplicitLogoutToSavedAuth,
+  loadSavedAuth,
+  loadSavedAuthSync,
+  persistSavedAuth,
+} from '../lib/authPersistence';
 import { pullUserManagerSnapshot } from '../lib/usermanSync';
 import {
   INITIAL_AUTO_SYNC_STATUS,
@@ -130,6 +138,7 @@ const LOCAL_DEVICES_KEY = 'mousaad_local_devices_v1';
 const LOCAL_PORTAL_CONFIG_KEY = 'mousaad_portal_config_v1';
 const LOCAL_PORTAL_PROFILES_KEY = 'mousaad_portal_profiles_v1';
 const LOCAL_APP_UPDATE_POLICY_KEY = 'mousaad_app_update_policy_v1';
+const LOCAL_ANDROID_BG_ENABLED_KEY = 'mossad_android_bg_enabled_v1';
 
 function readLocalJson<T>(key: string, fallback: T): T {
   try {
@@ -293,11 +302,15 @@ export interface NetWatchContextValue {
     cloudError?: string;
   }>;
 
-  loginWithEmail: (email: string, password: string) => Promise<void>;
+  loginWithEmail: (email: string, password: string, remember?: boolean) => Promise<void>;
   loginWithGoogle: () => Promise<void>;
   sendVerificationEmail: () => Promise<void>;
   enterDemoMode: () => void;
-  loginAsCustomer: (identifier: string, password: string) => Promise<PortalProfile>;
+  loginAsCustomer: (
+    identifier: string,
+    password: string,
+    remember?: boolean
+  ) => Promise<PortalProfile>;
   enterDemoCustomerMode: () => void;
   updateCustomerLiveProfile: (patch: Partial<PortalProfile>) => void;
   requestCustomerRefresh: (opts?: { silent?: boolean }) => Promise<{
@@ -364,6 +377,8 @@ export interface NetWatchContextValue {
   autoSyncPrefs: AutoSyncPreferences;
   autoSyncStatus: AutoSyncRuntimeStatus;
   autoSyncSupported: boolean;
+  androidBackgroundEnabled: boolean;
+  setAndroidBackgroundEnabled: (enabled: boolean) => void;
   updateAutoSyncPrefs: (patch: Partial<AutoSyncPreferences>) => AutoSyncPreferences;
   runAutoSyncNow: (opts?: { silent?: boolean }) => Promise<{
     ok: boolean;
@@ -491,6 +506,23 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const autoSyncFailuresRef = useRef<number>(0);
   const initialAutoSyncRanRef = useRef<boolean>(false);
   const lastAutoSyncAtRef = useRef<string | null>(null);
+  const explicitLogoutRef = useRef<boolean>(false);
+  const autoReloginAttemptedRef = useRef<boolean>(false);
+  const loginAsCustomerRef = useRef<
+    ((identifier: string, password: string, remember?: boolean) => Promise<PortalProfile>) | null
+  >(null);
+
+  const [androidBackgroundEnabled, setAndroidBackgroundEnabledState] = useState<boolean>(() => {
+    const saved = readLocalJson<boolean | null>(LOCAL_ANDROID_BG_ENABLED_KEY, null);
+    return typeof saved === 'boolean' ? saved : true;
+  });
+  const setAndroidBackgroundEnabled = useCallback((enabled: boolean) => {
+    setAndroidBackgroundEnabledState(enabled);
+    writeLocalJson(LOCAL_ANDROID_BG_ENABLED_KEY, enabled);
+    if (!enabled) {
+      void nativeStopBackgroundService();
+    }
+  }, []);
 
   useEffect(() => {
     adminVaultRef.current = adminVault;
@@ -666,6 +698,61 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         autoSeededVaultRef.current = false;
         autoSeededConfigRef.current = false;
         autoSeededProfilesRef.current = false;
+
+        const isQueryDemo =
+          typeof window !== 'undefined' &&
+          (() => {
+            const params = new URLSearchParams(window.location.search);
+            return (
+              params.get('autostart') === '1' ||
+              params.get('demo') === '1' ||
+              params.get('customer') === '1'
+            );
+          })();
+
+        // Attempt silent automatic re-login ONCE on startup using saved device credentials
+        // (survives PC reboots via Windows DPAPI and phone restarts via Android SharedPreferences)
+        if (!isQueryDemo && !explicitLogoutRef.current && !autoReloginAttemptedRef.current) {
+          autoReloginAttemptedRef.current = true;
+          try {
+            const saved = await loadSavedAuth();
+            const preferAdmin =
+              saved.admin.autoLogin &&
+              saved.admin.email &&
+              saved.admin.password &&
+              (saved.lastTab === 'admin' || !saved.customer.autoLogin);
+
+            if (preferAdmin) {
+              try {
+                await signInWithEmailAndPassword(auth, saved.admin.email, saved.admin.password);
+                // onAuthStateChanged will immediately fire again with the signed-in user
+                return;
+              } catch {
+                // Silent fallback to login screen if credentials changed or network offline
+              }
+            } else if (
+              saved.customer.autoLogin &&
+              saved.customer.identifier &&
+              saved.customer.password &&
+              loginAsCustomerRef.current
+            ) {
+              try {
+                await loginAsCustomerRef.current(
+                  saved.customer.identifier,
+                  saved.customer.password,
+                  true
+                );
+                setAuthReady(true);
+                return;
+              } catch {
+                // Silent fallback to login screen
+              }
+            }
+          } catch {
+            // Ignore saved-auth load errors
+          }
+        }
+
         setMode((prev) => (prev === 'demo' || prev === 'customer' ? prev : 'unauthenticated'));
       }
       setAuthReady(true);
@@ -1447,7 +1534,11 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, [demoPortalSeed]);
 
   const loginAsCustomer = useCallback(
-    async (identifier: string, password: string): Promise<PortalProfile> => {
+    async (
+      identifier: string,
+      password: string,
+      remember = true
+    ): Promise<PortalProfile> => {
       setAuthError(null);
       const cleanId = normalizePortalIdentifier(identifier);
       const cleanPass = password.trim();
@@ -1462,6 +1553,21 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         throw new Error(msg);
       }
 
+      const saveCustomerAuth = () => {
+        explicitLogoutRef.current = false;
+        const prev = loadSavedAuthSync();
+        void persistSavedAuth({
+          ...prev,
+          lastTab: 'customer',
+          customer: {
+            identifier: identifier.trim(),
+            password: remember ? cleanPass : '',
+            remember,
+            autoLogin: remember,
+          },
+        });
+      };
+
       const accessKey = computePortalAccessKey(cleanId, cleanPass);
 
       // 1. Try Firestore direct lookup by 48-char SHA-256 accessKey (no listing allowed)
@@ -1472,6 +1578,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           if (profile.enabled) {
             setCustomerProfile(profile);
             setMode('customer');
+            saveCustomerAuth();
             return profile;
           }
         }
@@ -1487,6 +1594,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (localMatch) {
         setCustomerProfile(localMatch);
         setMode('customer');
+        saveCustomerAuth();
         return localMatch;
       }
 
@@ -1525,6 +1633,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             };
             setCustomerProfile(liveProfile);
             setMode('customer');
+            saveCustomerAuth();
             return liveProfile;
           }
         } catch {
@@ -1537,6 +1646,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (demoMatch) {
         setCustomerProfile(demoMatch);
         setMode('customer');
+        saveCustomerAuth();
         return demoMatch;
       }
 
@@ -1547,6 +1657,10 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     },
     [portalProfiles, portalConfig, demoPortalSeed]
   );
+
+  useEffect(() => {
+    loginAsCustomerRef.current = loginAsCustomer;
+  }, [loginAsCustomer]);
 
   const updateCustomerLiveProfile = useCallback((patch: Partial<PortalProfile>) => {
     setCustomerProfile((prev) => (prev ? { ...prev, ...patch } : prev));
@@ -1718,33 +1832,50 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [customerProfile, demoPortalSeed]
   );
 
-  const loginWithEmail = useCallback(async (email: string, password: string) => {
-    setAuthError(null);
-    try {
-      await signInWithEmailAndPassword(auth, email.trim(), password);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'فشل تسجيل الدخول.';
-      if (msg.includes('operation-not-allowed')) {
-        setAuthError(
-          'تسجيل الدخول بالبريد وكلمة المرور غير مفعّل بعد في Firebase Console. فعّله من Authentication -> Sign-in method أو استخدم تسجيل الدخول بحساب Google.'
-        );
-      } else if (
-        msg.includes('invalid-credential') ||
-        msg.includes('wrong-password') ||
-        msg.includes('user-not-found')
-      ) {
-        setAuthError('البريد الإلكتروني أو كلمة المرور غير صحيحة.');
-      } else {
-        setAuthError('تعذر تسجيل الدخول. يرجى التحقق من البيانات والمحاولة مرة أخرى.');
+  const loginWithEmail = useCallback(
+    async (email: string, password: string, remember = true) => {
+      setAuthError(null);
+      const cleanEmail = email.trim();
+      try {
+        await signInWithEmailAndPassword(auth, cleanEmail, password);
+        explicitLogoutRef.current = false;
+        const prev = await loadSavedAuth().catch(() => loadSavedAuthSync());
+        await persistSavedAuth({
+          ...prev,
+          lastTab: 'admin',
+          admin: {
+            email: cleanEmail,
+            password: remember ? password : '',
+            remember,
+            autoLogin: remember,
+          },
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'فشل تسجيل الدخول.';
+        if (msg.includes('operation-not-allowed')) {
+          setAuthError(
+            'تسجيل الدخول بالبريد وكلمة المرور غير مفعّل بعد في Firebase Console. فعّله من Authentication -> Sign-in method أو استخدم تسجيل الدخول بحساب Google.'
+          );
+        } else if (
+          msg.includes('invalid-credential') ||
+          msg.includes('wrong-password') ||
+          msg.includes('user-not-found')
+        ) {
+          setAuthError('البريد الإلكتروني أو كلمة المرور غير صحيحة.');
+        } else {
+          setAuthError('تعذر تسجيل الدخول. يرجى التحقق من البيانات والمحاولة مرة أخرى.');
+        }
+        throw err;
       }
-      throw err;
-    }
-  }, []);
+    },
+    []
+  );
 
   const loginWithGoogle = useCallback(async () => {
     setAuthError(null);
     try {
       await signInWithPopup(auth, googleProvider);
+      explicitLogoutRef.current = false;
     } catch (err) {
       setAuthError('تعذر إتمام تسجيل الدخول عبر Google.');
       throw err;
@@ -1757,6 +1888,14 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, []);
 
   const logout = useCallback(async () => {
+    explicitLogoutRef.current = true;
+    try {
+      const currentSaved = await loadSavedAuth().catch(() => loadSavedAuthSync());
+      await persistSavedAuth(applyExplicitLogoutToSavedAuth(currentSaved));
+    } catch {
+      // Non-fatal
+    }
+    void nativeStopBackgroundService();
     if (mode === 'firebase') {
       await signOut(auth);
     }
@@ -2688,12 +2827,18 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           label: `مفعّلة كل ${prefs.intervalMinutes} دقيقة — آخر تحديث: ${changed} متغيّر`,
           lastSyncAt: syncedAtIso,
         });
+        if (isNativeAndroidNetworkAvailable() && androidBackgroundEnabled) {
+          void nativeStartBackgroundService(
+            'Mossad Net — المزامنة التلقائية نشطة',
+            `آخر مزامنة ناجحة (${changed} متغيّر) · رد فوري على العملاء مفعّل`
+          );
+        }
         return { ok: true, changed, total: mapped.length, unchanged, message: msg };
       } finally {
         autoSyncInFlightRef.current = false;
       }
     },
-    [mode, autoSyncSupported, syncPortalProfilesBatch]
+    [mode, autoSyncSupported, syncPortalProfilesBatch, androidBackgroundEnabled]
   );
 
   // Periodic background Auto-Sync scheduler (every 15m or 30m, quota-safe delta-only)
@@ -2772,6 +2917,37 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     adminVault.mikrotikUsername,
     autoSyncSupported,
     runAutoSyncNow,
+  ]);
+
+  // Android true Foreground Service lifecycle: keep syncing & replying in background even when app is closed
+  useEffect(() => {
+    if (!isNativeAndroidNetworkAvailable()) return;
+    const shouldRunBg =
+      mode === 'firebase' &&
+      isAdmin &&
+      androidBackgroundEnabled &&
+      (autoSyncPrefs.enabled || autoSyncPrefs.instantRefreshEnabled);
+
+    if (shouldRunBg) {
+      const intervalLabel = autoSyncPrefs.enabled
+        ? `مزامنة كل ${autoSyncPrefs.intervalMinutes} دقيقة`
+        : 'مراقبة الطلبات';
+      const instantLabel = autoSyncPrefs.instantRefreshEnabled ? ' + رد فوري للعملاء' : '';
+      void nativeStartBackgroundService(
+        'Mossad Net — يعمل في الخلفية',
+        `${intervalLabel}${instantLabel}`
+      );
+    } else if (authReady && (!androidBackgroundEnabled || mode === 'unauthenticated')) {
+      void nativeStopBackgroundService();
+    }
+  }, [
+    mode,
+    isAdmin,
+    authReady,
+    androidBackgroundEnabled,
+    autoSyncPrefs.enabled,
+    autoSyncPrefs.intervalMinutes,
+    autoSyncPrefs.instantRefreshEnabled,
   ]);
 
   const cleanupDuplicatePortalProfiles = useCallback(async (): Promise<{
@@ -3182,6 +3358,8 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       autoSyncPrefs,
       autoSyncStatus,
       autoSyncSupported,
+      androidBackgroundEnabled,
+      setAndroidBackgroundEnabled,
       updateAutoSyncPrefs,
       runAutoSyncNow,
       appUpdatePolicy,
@@ -3252,6 +3430,8 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       autoSyncPrefs,
       autoSyncStatus,
       autoSyncSupported,
+      androidBackgroundEnabled,
+      setAndroidBackgroundEnabled,
       updateAutoSyncPrefs,
       runAutoSyncNow,
       appUpdatePolicy,

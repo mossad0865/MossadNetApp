@@ -105,3 +105,42 @@ test('Android native plugin and workflow satisfy Play Protect security hygiene c
   assert.match(workflowYml, /ANDROID_KEY_ALIAS=mossadnet/);
 });
 
+test('Android native background service, boot receiver, and WebView keepalive are properly configured', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = process.cwd();
+
+  const bgService = fs.readFileSync(
+    path.join(root, 'scripts', 'android-native', 'MossadBackgroundService.java'),
+    'utf8'
+  );
+  assert.match(bgService, /extends Service/);
+  assert.match(bgService, /FOREGROUND_SERVICE_TYPE_DATA_SYNC/);
+  assert.match(bgService, /PARTIAL_WAKE_LOCK/);
+  assert.match(bgService, /return START_STICKY/);
+
+  const bootReceiver = fs.readFileSync(
+    path.join(root, 'scripts', 'android-native', 'MossadBootReceiver.java'),
+    'utf8'
+  );
+  assert.match(bootReceiver, /ACTION_BOOT_COMPLETED/);
+  assert.match(bootReceiver, /MossadBackgroundService\.isEnabledInPrefs/);
+
+  const mainActivity = fs.readFileSync(
+    path.join(root, 'scripts', 'android-native', 'MainActivity.java'),
+    'utf8'
+  );
+  assert.match(mainActivity, /getWebView\(\)\.resumeTimers\(\)/);
+  assert.match(mainActivity, /MossadBackgroundService\.isRunning\(\)/);
+
+  const configureScript = fs.readFileSync(
+    path.join(root, 'scripts', 'configure-android.mjs'),
+    'utf8'
+  );
+  assert.match(configureScript, /FOREGROUND_SERVICE_DATA_SYNC/);
+  assert.match(configureScript, /RECEIVE_BOOT_COMPLETED/);
+  assert.match(configureScript, /MossadBackgroundService/);
+  assert.match(configureScript, /MossadBootReceiver/);
+});
+
+

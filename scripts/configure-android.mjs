@@ -22,6 +22,12 @@ if (fs.existsSync(manifestPath)) {
     'android.permission.ACCESS_NETWORK_STATE',
     'android.permission.ACCESS_WIFI_STATE',
     'android.permission.REQUEST_INSTALL_PACKAGES',
+    'android.permission.FOREGROUND_SERVICE',
+    'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
+    'android.permission.WAKE_LOCK',
+    'android.permission.POST_NOTIFICATIONS',
+    'android.permission.RECEIVE_BOOT_COMPLETED',
+    'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
   ];
   for (const perm of requiredPerms) {
     if (!manifest.includes(perm)) {
@@ -45,8 +51,27 @@ if (fs.existsSync(manifestPath)) {
       '<application\n        android:allowBackup="false"'
     );
   }
+  if (!manifest.includes('MossadBackgroundService')) {
+    const bgComponents = `
+        <service
+            android:name=".MossadBackgroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+        <receiver
+            android:name=".MossadBootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+    </application>`;
+    manifest = manifest.replace('</application>', bgComponents);
+  }
   fs.writeFileSync(manifestPath, manifest, 'utf8');
-  console.log('Patched AndroidManifest.xml (network security config, allowBackup=false, REQUEST_INSTALL_PACKAGES)');
+  console.log('Patched AndroidManifest.xml (network security, background service, boot receiver, REQUEST_INSTALL_PACKAGES)');
 }
 
 // 1b. Write res/xml/network_security_config.xml (strict HTTPS for cloud/GitHub, LAN HTTP permitted for local routers)
@@ -143,17 +168,22 @@ if (fs.existsSync(gradlePath)) {
   );
 }
 
-// 5. Install native Android networking plugin (direct MikroTik TCP API, HTTP, LAN scanner)
+// 5. Install native Android networking plugin & background sync service
 const nativeSrcDir = path.join(rootDir, 'scripts', 'android-native');
 const javaPkgDir = path.join(androidDir, 'app', 'src', 'main', 'java', 'com', 'mousaad', 'networkapp');
 if (fs.existsSync(nativeSrcDir)) {
   fs.mkdirSync(javaPkgDir, { recursive: true });
-  for (const fileName of ['MousaadNetworkPlugin.java', 'MainActivity.java']) {
+  for (const fileName of [
+    'MousaadNetworkPlugin.java',
+    'MainActivity.java',
+    'MossadBackgroundService.java',
+    'MossadBootReceiver.java',
+  ]) {
     const src = path.join(nativeSrcDir, fileName);
     if (fs.existsSync(src)) {
       fs.copyFileSync(src, path.join(javaPkgDir, fileName));
     }
   }
-  console.log('Installed native MousaadNetworkPlugin.java and MainActivity.java');
+  console.log('Installed native Android networking, background service, and boot receiver Java classes');
 }
 

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Eye,
   EyeOff,
@@ -12,6 +12,7 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { useNetWatch } from '../context/NetWatchContext';
+import { loadSavedAuth, loadSavedAuthSync } from '../lib/authPersistence';
 
 type LoginTab = 'customer' | 'admin';
 
@@ -26,19 +27,41 @@ export const LoginScreen: React.FC = () => {
     firebaseReachable,
   } = useNetWatch();
 
-  const [tab, setTab] = useState<LoginTab>('customer');
+  const initialSaved = loadSavedAuthSync();
+  const [tab, setTab] = useState<LoginTab>(initialSaved.lastTab);
 
   // Customer login state
-  const [phoneOrUser, setPhoneOrUser] = useState('');
-  const [customerPass, setCustomerPass] = useState('');
+  const [phoneOrUser, setPhoneOrUser] = useState(initialSaved.customer.identifier);
+  const [customerPass, setCustomerPass] = useState(initialSaved.customer.password);
+  const [rememberCustomer, setRememberCustomer] = useState<boolean>(initialSaved.customer.remember);
   const [showCustomerPass, setShowCustomerPass] = useState(false);
 
   // Admin login state
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
+  const [email, setEmail] = useState(initialSaved.admin.email);
+  const [password, setPassword] = useState(initialSaved.admin.password);
+  const [rememberAdmin, setRememberAdmin] = useState<boolean>(initialSaved.admin.remember);
+  const [showAdminPass, setShowAdminPass] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+
+  // Hydrate remembered credentials from Windows DPAPI or Android SharedPreferences when available
+  useEffect(() => {
+    let active = true;
+    void loadSavedAuth().then((saved) => {
+      if (!active) return;
+      if (saved.lastTab) setTab(saved.lastTab);
+      if (saved.admin.email) setEmail((prev) => prev || saved.admin.email);
+      if (saved.admin.password) setPassword((prev) => prev || saved.admin.password);
+      setRememberAdmin(saved.admin.remember);
+      if (saved.customer.identifier) setPhoneOrUser((prev) => prev || saved.customer.identifier);
+      if (saved.customer.password) setCustomerPass((prev) => prev || saved.customer.password);
+      setRememberCustomer(saved.customer.remember);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleCustomerSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -53,7 +76,7 @@ export const LoginScreen: React.FC = () => {
     }
     setSubmitting(true);
     try {
-      await loginAsCustomer(phoneOrUser, customerPass);
+      await loginAsCustomer(phoneOrUser, customerPass, rememberCustomer);
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : 'تعذر الدخول إلى حساب العميل.');
     } finally {
@@ -70,7 +93,7 @@ export const LoginScreen: React.FC = () => {
     }
     setSubmitting(true);
     try {
-      await loginWithEmail(email, password);
+      await loginWithEmail(email, password, rememberAdmin);
     } catch {
       // handled in context
     } finally {
@@ -216,6 +239,20 @@ export const LoginScreen: React.FC = () => {
                 </p>
               </div>
 
+              <label
+                htmlFor="remember-customer-login"
+                className="flex items-center gap-2.5 text-xs sm:text-sm text-slate-700 dark:text-slate-300 cursor-pointer select-none"
+              >
+                <input
+                  id="remember-customer-login"
+                  type="checkbox"
+                  checked={rememberCustomer}
+                  onChange={(e) => setRememberCustomer(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 dark:border-slate-700 text-sky-600 focus:ring-sky-500 cursor-pointer"
+                />
+                <span>حفظ بيانات الدخول والدخول تلقائياً على هذا الجهاز</span>
+              </label>
+
               <button
                 type="submit"
                 disabled={submitting}
@@ -285,16 +322,38 @@ export const LoginScreen: React.FC = () => {
                   <Lock className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     id="login-password"
-                    type="password"
+                    type={showAdminPass ? 'text' : 'password'}
                     dir="ltr"
                     autoComplete="current-password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="••••••••"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pr-10 pl-3 py-2.5 text-sm text-left text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pr-10 pl-10 py-2.5 text-sm text-left text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500"
                   />
+                  <button
+                    type="button"
+                    onClick={() => setShowAdminPass((s) => !s)}
+                    aria-label={showAdminPass ? 'إخفاء كلمة مرور المدير' : 'إظهار كلمة مرور المدير'}
+                    className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  >
+                    {showAdminPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
                 </div>
               </div>
+
+              <label
+                htmlFor="remember-admin-login"
+                className="flex items-center gap-2.5 text-xs sm:text-sm text-slate-700 dark:text-slate-300 cursor-pointer select-none"
+              >
+                <input
+                  id="remember-admin-login"
+                  type="checkbox"
+                  checked={rememberAdmin}
+                  onChange={(e) => setRememberAdmin(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 dark:border-slate-700 text-sky-600 focus:ring-sky-500 cursor-pointer"
+                />
+                <span>حفظ بيانات الدخول والدخول تلقائياً على هذا الجهاز</span>
+              </label>
 
               <button
                 type="submit"

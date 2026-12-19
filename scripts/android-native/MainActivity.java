@@ -22,10 +22,35 @@ public class MainActivity extends BridgeActivity {
                             null
                         )
                     );
+                } else if (MossadBackgroundService.isRunning()) {
+                    moveTaskToBack(true);
                 } else {
                     finish();
                 }
             }
         });
+    }
+
+    @Override
+    public void onPause() {
+        super.onPause();
+        keepWebViewAliveIfBackgroundActive();
+    }
+
+    @Override
+    public void onStop() {
+        super.onStop();
+        keepWebViewAliveIfBackgroundActive();
+    }
+
+    private void keepWebViewAliveIfBackgroundActive() {
+        if (!MossadBackgroundService.isRunning()) return;
+        try {
+            if (bridge != null && bridge.getWebView() != null) {
+                bridge.getWebView().onResume();
+                bridge.getWebView().resumeTimers();
+            }
+        } catch (Exception ignored) {
+        }
     }
 }

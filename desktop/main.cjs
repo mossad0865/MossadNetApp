@@ -5,8 +5,9 @@ const https = require('node:https');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, shell } = require('electron');
+const { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, safeStorage, shell } = require('electron');
 const { installNode16FetchPolyfill } = require('./fetchPolyfill.cjs');
+const { resolveStartupExecutablePath, syncWindowsStartupScript } = require('./startupHelper.cjs');
 
 // Ensure global fetch() is available on Electron 22's Node 16 runtime (Windows 7 compatible)
 installNode16FetchPolyfill();
@@ -26,11 +27,63 @@ let trayNoticeShown = false;
 let traySyncLabel = 'المزامنة التلقائية مع Firebase نشطة';
 let desktopPrefs = {
   minimizeToTray: true,
-  autoStartWithWindows: false,
+  autoStartWithWindows: true,
 };
 
 function getPrefsFilePath() {
   return path.join(app.getPath('userData'), 'desktop-prefs.json');
+}
+
+function getSavedAuthFilePath() {
+  return path.join(app.getPath('userData'), 'saved-auth.dat');
+}
+
+function readSavedAuthFile() {
+  try {
+    const file = getSavedAuthFilePath();
+    if (!fs.existsSync(file)) return null;
+    const raw = fs.readFileSync(file, 'utf8').trim();
+    if (!raw) return null;
+    const envelope = JSON.parse(raw);
+    if (!envelope || typeof envelope.data !== 'string') return null;
+    if (envelope.enc === 'dpapi') {
+      if (!safeStorage || !safeStorage.isEncryptionAvailable()) return null;
+      const decrypted = safeStorage.decryptString(Buffer.from(envelope.data, 'base64'));
+      return JSON.parse(decrypted);
+    }
+    const decoded = Buffer.from(envelope.data, 'base64').toString('utf8');
+    return JSON.parse(decoded);
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedAuthFile(payload) {
+  try {
+    const json = JSON.stringify(payload || {});
+    fs.mkdirSync(app.getPath('userData'), { recursive: true });
+    let envelope;
+    if (safeStorage && safeStorage.isEncryptionAvailable()) {
+      const encryptedBuf = safeStorage.encryptString(json);
+      envelope = { enc: 'dpapi', data: encryptedBuf.toString('base64') };
+    } else {
+      envelope = { enc: 'b64', data: Buffer.from(json, 'utf8').toString('base64') };
+    }
+    fs.writeFileSync(getSavedAuthFilePath(), JSON.stringify(envelope), 'utf8');
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function clearSavedAuthFile() {
+  try {
+    const file = getSavedAuthFilePath();
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
 }
 
 function loadDesktopPrefs() {
@@ -41,11 +94,17 @@ function loadDesktopPrefs() {
       desktopPrefs = {
         minimizeToTray:
           typeof parsed.minimizeToTray === 'boolean' ? parsed.minimizeToTray : true,
-        autoStartWithWindows: Boolean(parsed.autoStartWithWindows),
+        autoStartWithWindows:
+          typeof parsed.autoStartWithWindows === 'boolean' ? parsed.autoStartWithWindows : true,
       };
+    } else {
+      // First launch: persist default prefs (auto-start + tray background enabled)
+      desktopPrefs = { minimizeToTray: true, autoStartWithWindows: true };
+      fs.mkdirSync(app.getPath('userData'), { recursive: true });
+      fs.writeFileSync(getPrefsFilePath(), JSON.stringify(desktopPrefs, null, 2), 'utf8');
     }
   } catch {
-    desktopPrefs = { minimizeToTray: true, autoStartWithWindows: false };
+    desktopPrefs = { minimizeToTray: true, autoStartWithWindows: true };
   }
   return desktopPrefs;
 }
@@ -53,14 +112,22 @@ function loadDesktopPrefs() {
 function applyAutoStartSetting(enabled) {
   try {
     if (process.platform === 'win32' && app.isPackaged) {
-      app.setLoginItemSettings({
-        openAtLogin: Boolean(enabled),
-        path: process.execPath,
-        args: ['--background'],
-      });
+      const exePath = resolveStartupExecutablePath(process.env, process.execPath);
+      if (exePath) {
+        app.setLoginItemSettings({
+          openAtLogin: Boolean(enabled),
+          path: exePath,
+          args: ['--background'],
+        });
+        syncWindowsStartupScript({
+          enabled: Boolean(enabled),
+          exePath,
+          appDataDir: app.getPath('appData'),
+        });
+      }
     }
   } catch {
-    // Non-fatal on restricted Windows accounts or portable builds
+    // Non-fatal on restricted Windows accounts
   }
 }
 
@@ -348,6 +415,10 @@ function registerDesktopUpdateIpc() {
     }
     return { ok: true };
   });
+
+  ipcMain.handle('mossad:get-saved-auth', () => readSavedAuthFile());
+  ipcMain.handle('mossad:save-auth', (_event, payload) => writeSavedAuthFile(payload));
+  ipcMain.handle('mossad:clear-saved-auth', () => clearSavedAuthFile());
 }
 
 async function createMainWindow() {
@@ -376,6 +447,7 @@ async function createMainWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      backgroundThrottling: false,
     },
   });
 

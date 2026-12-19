@@ -51,6 +51,9 @@ interface MossadDesktopBridge {
     label: string;
     lastSyncAt?: string | null;
   }) => Promise<{ ok: boolean }>;
+  getSavedAuth?: () => Promise<Record<string, unknown> | null>;
+  saveAuth?: (payload: unknown) => Promise<{ ok: boolean }>;
+  clearSavedAuth?: () => Promise<{ ok: boolean }>;
 }
 
 declare global {

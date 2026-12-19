@@ -84,3 +84,62 @@ test('node16Fetch supports GET/POST JSON, custom headers, and manual redirects',
     server.close();
   }
 });
+
+test('Windows startupHelper resolves Portable EXE path and writes/removes MossadNet-AutoStart.vbs cleanly', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const {
+    DESKTOP_PORT_CANDIDATES,
+    resolveStartupExecutablePath,
+    getWindowsStartupScriptPath,
+    buildWindowsStartupVbs,
+    syncWindowsStartupScript,
+  } = require('../desktop/startupHelper.cjs');
+
+  assert.equal(DESKTOP_PORT_CANDIDATES[0], 17845);
+
+  // Portable EXE must prefer PORTABLE_EXECUTABLE_FILE over temp process.execPath
+  assert.equal(
+    resolveStartupExecutablePath(
+      { PORTABLE_EXECUTABLE_FILE: 'D:\\Tools\\Mossad-Net-Portable.exe' },
+      'C:\\Users\\Admin\\AppData\\Local\\Temp\\nsx123\\Mossad Net.exe'
+    ),
+    'D:\\Tools\\Mossad-Net-Portable.exe'
+  );
+  // Installed Setup EXE falls back to process.execPath
+  assert.equal(
+    resolveStartupExecutablePath({}, 'C:\\Program Files\\Mossad Net\\Mossad Net.exe'),
+    'C:\\Program Files\\Mossad Net\\Mossad Net.exe'
+  );
+
+  const vbs = buildWindowsStartupVbs('C:\\Program Files\\Mossad Net\\Mossad Net.exe');
+  assert.match(vbs, /CreateObject\("WScript\.Shell"\)/);
+  assert.match(vbs, /Mossad Net\.exe"" --background", 0, False/);
+
+  const tmpAppData = fs.mkdtempSync(path.join(os.tmpdir(), 'mossad-startup-'));
+  try {
+    const expectedPath = getWindowsStartupScriptPath(tmpAppData);
+    assert.ok(expectedPath.endsWith(path.join('Startup', 'MossadNet-AutoStart.vbs')));
+
+    const created = syncWindowsStartupScript({
+      enabled: true,
+      appDataDir: tmpAppData,
+      exePath: 'C:\\Program Files\\Mossad Net\\Mossad Net.exe',
+    });
+    assert.equal(created.ok, true);
+    assert.equal(fs.existsSync(expectedPath), true);
+    assert.match(fs.readFileSync(expectedPath, 'utf8'), /--background/);
+
+    const removed = syncWindowsStartupScript({
+      enabled: false,
+      appDataDir: tmpAppData,
+      exePath: 'C:\\Program Files\\Mossad Net\\Mossad Net.exe',
+    });
+    assert.equal(removed.ok, true);
+    assert.equal(fs.existsSync(expectedPath), false);
+  } finally {
+    fs.rmSync(tmpAppData, { recursive: true, force: true });
+  }
+});
+

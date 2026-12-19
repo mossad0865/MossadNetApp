@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import {
+  BatteryCharging,
   CheckCircle2,
   Clock,
   Loader2,
   Monitor,
   RefreshCw,
+  Smartphone,
   WifiOff,
   AlertCircle,
   Zap,
@@ -17,6 +19,12 @@ import {
 import type { DesktopBackgroundPrefs } from '../lib/updateInstaller';
 import { isAdminVaultConfigured } from '../lib/adminVault';
 import { formatRelativeArabic } from '../utils/metrics';
+import {
+  isNativeAndroidNetworkAvailable,
+  nativeGetBackgroundServiceStatus,
+  nativeRequestBatteryOptimizationExemption,
+  type AndroidBackgroundStatus,
+} from '../lib/nativeBridge';
 
 interface Props {
   variant?: 'full' | 'compact';
@@ -38,6 +46,8 @@ export const AutoSyncControlCard: React.FC<Props> = ({
     autoSyncPrefs,
     autoSyncStatus,
     autoSyncSupported,
+    androidBackgroundEnabled,
+    setAndroidBackgroundEnabled,
     updateAutoSyncPrefs,
     runAutoSyncNow,
   } = useNetWatch();
@@ -45,10 +55,13 @@ export const AutoSyncControlCard: React.FC<Props> = ({
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [manualFeedback, setManualFeedback] = useState<string | null>(null);
   const isDesktop = typeof window !== 'undefined' && Boolean(window.mossadDesktop?.isDesktop);
+  const isAndroidNative = isNativeAndroidNetworkAvailable();
   const [desktopPrefs, setDesktopPrefs] = useState<DesktopBackgroundPrefs>({
     minimizeToTray: true,
-    autoStartWithWindows: false,
+    autoStartWithWindows: true,
   });
+  const [androidBgStatus, setAndroidBgStatus] = useState<AndroidBackgroundStatus | null>(null);
+  const [requestingBattery, setRequestingBattery] = useState(false);
 
   // Load Windows Desktop Tray / Auto-Start preferences when running inside Windows EXE
   useEffect(() => {
@@ -64,6 +77,28 @@ export const AutoSyncControlCard: React.FC<Props> = ({
       active = false;
     };
   }, [isDesktop]);
+
+  // Load Android native background service & battery optimization status when running inside APK
+  useEffect(() => {
+    if (!isAndroidNative) return;
+    let active = true;
+    const refreshStatus = () => {
+      void nativeGetBackgroundServiceStatus()
+        .then((status) => {
+          if (active && status) setAndroidBgStatus(status);
+        })
+        .catch(() => undefined);
+    };
+    refreshStatus();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') refreshStatus();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isAndroidNative, androidBackgroundEnabled]);
 
   // Tick every second only when an active countdown is visible
   useEffect(() => {
@@ -93,6 +128,25 @@ export const AutoSyncControlCard: React.FC<Props> = ({
       } catch {
         // Ignore IPC error
       }
+    }
+  };
+
+  const handleRequestBatteryExemption = async () => {
+    setRequestingBattery(true);
+    try {
+      const ignored = await nativeRequestBatteryOptimizationExemption();
+      setAndroidBgStatus((prev) =>
+        prev
+          ? { ...prev, batteryOptimizationIgnored: ignored }
+          : {
+              running: androidBackgroundEnabled,
+              enabled: androidBackgroundEnabled,
+              batteryOptimizationIgnored: ignored,
+              sdkInt: 0,
+            }
+      );
+    } finally {
+      setRequestingBattery(false);
     }
   };
 
@@ -408,7 +462,7 @@ export const AutoSyncControlCard: React.FC<Props> = ({
                   تشغيل تلقائي مع بدء ويندوز
                 </label>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  يبدأ تلقائياً في شريط المهام فور فتح جهاز الكمبيوتر (متوافق مع ويندوز 7 و10 و11).
+                  يُثبّت تلقائياً سكريبت تشغيل يومي مع بدء ويندوز (MossadNet-AutoStart) ليفتح في شريط المهام ويبدأ المزامنة بدون أي تدخل.
                 </p>
               </div>
               <button
@@ -430,6 +484,79 @@ export const AutoSyncControlCard: React.FC<Props> = ({
                   }`}
                 />
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Android Native APK Background Service & Battery Exemption Controls */}
+      {isAndroidNative && (
+        <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-3">
+          <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-300">
+            <Smartphone className="w-4 h-4 text-sky-500" />
+            خيارات العمل في خلفية الأندرويد (نسخة الموبايل)
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-center">
+            <div className="flex items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <label
+                  htmlFor="android-bg-service-switch"
+                  className="block text-xs sm:text-sm font-medium text-slate-800 dark:text-slate-200 cursor-pointer"
+                >
+                  استمرار العمل والمزامنة في الخلفية بعد إغلاق التطبيق
+                </label>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  يُبقي الخدمة نشطة في الخلفية حتى عند الخروج من التطبيق للرد الفوري على العملاء ورفع التحديثات تلقائياً.
+                </p>
+              </div>
+              <button
+                id="android-bg-service-switch"
+                type="button"
+                role="switch"
+                aria-checked={androidBackgroundEnabled}
+                aria-label="استمرار العمل والمزامنة في الخلفية بعد إغلاق التطبيق"
+                onClick={() => setAndroidBackgroundEnabled(!androidBackgroundEnabled)}
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                  androidBackgroundEnabled
+                    ? 'bg-emerald-600'
+                    : 'bg-slate-300 dark:bg-slate-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                    androidBackgroundEnabled ? '-translate-x-6' : '-translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="text-xs sm:text-sm font-medium text-slate-800 dark:text-slate-200">
+                  استثناء التطبيق من توفير البطارية
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {androidBgStatus?.batteryOptimizationIgnored
+                    ? 'مُستثنى بالفعل — لن يوقف النظام التطبيق أثناء إغلاق الشاشة.'
+                    : 'يمنع هواتف شاومي وسامسونج وأوبو من إيقاف الخدمة في الخلفية.'}
+                </p>
+              </div>
+              {androidBgStatus?.batteryOptimizationIgnored ? (
+                <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 dark:text-emerald-400 whitespace-nowrap shrink-0">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  مفعّل
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  disabled={requestingBattery}
+                  onClick={() => void handleRequestBatteryExemption()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 hover:bg-sky-100 dark:hover:bg-sky-900/40 text-sky-700 dark:text-sky-300 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <BatteryCharging className="w-3.5 h-3.5 shrink-0" />
+                  {requestingBattery ? 'جاري الفتح...' : 'تفعيل الاستثناء'}
+                </button>
+              )}
             </div>
           </div>
         </div>

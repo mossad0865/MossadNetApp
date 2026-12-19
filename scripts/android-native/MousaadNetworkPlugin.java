@@ -10,12 +10,18 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import android.Manifest;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.PowerManager;
 import android.provider.Settings;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 
 import java.io.BufferedInputStream;
@@ -1146,6 +1152,177 @@ public class MousaadNetworkPlugin extends Plugin {
         });
     }
 
+    private static final String AUTH_PREFS_NAME = "mossad_net_auth_storage";
+
+    @PluginMethod
+    public void setAuthStorage(PluginCall call) {
+        String key = safeStr(call.getString("key", ""), "").trim();
+        String value = call.getString("value", "");
+        if (key.isEmpty()) {
+            call.reject("Missing key");
+            return;
+        }
+        try {
+            SharedPreferences prefs = getContext().getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE);
+            prefs.edit().putString(key, value != null ? value : "").apply();
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            call.resolve(ret);
+        } catch (Exception ex) {
+            call.reject(ex.getMessage() != null ? ex.getMessage() : "Failed saving auth storage");
+        }
+    }
+
+    @PluginMethod
+    public void getAuthStorage(PluginCall call) {
+        String key = safeStr(call.getString("key", ""), "").trim();
+        if (key.isEmpty()) {
+            JSObject ret = new JSObject();
+            ret.put("value", "");
+            call.resolve(ret);
+            return;
+        }
+        try {
+            SharedPreferences prefs = getContext().getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE);
+            String val = prefs.getString(key, "");
+            JSObject ret = new JSObject();
+            ret.put("value", val != null ? val : "");
+            call.resolve(ret);
+        } catch (Exception ex) {
+            JSObject ret = new JSObject();
+            ret.put("value", "");
+            call.resolve(ret);
+        }
+    }
+
+    @PluginMethod
+    public void removeAuthStorage(PluginCall call) {
+        String key = safeStr(call.getString("key", ""), "").trim();
+        try {
+            if (!key.isEmpty()) {
+                SharedPreferences prefs = getContext().getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE);
+                prefs.edit().remove(key).apply();
+            }
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            call.resolve(ret);
+        } catch (Exception ex) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            call.resolve(ret);
+        }
+    }
+
+    private boolean isBatteryOptimizationIgnored(Context ctx) {
+        if (ctx == null) return false;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
+        try {
+            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(ctx.getPackageName());
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    @PluginMethod
+    public void startBackgroundService(PluginCall call) {
+        Context ctx = getContext();
+        String title = safeStr(call.getString("title", "Mossad Net يعمل في الخلفية"), "Mossad Net يعمل في الخلفية");
+        String body = safeStr(
+                call.getString("body", "المزامنة التلقائية مع Firebase والرد الفوري على العملاء نشطان"),
+                "المزامنة التلقائية مع Firebase والرد الفوري على العملاء نشطان"
+        );
+        try {
+            // Request POST_NOTIFICATIONS runtime permission gently on Android 13+ so foreground status notification displays
+            if (Build.VERSION.SDK_INT >= 33 && getActivity() != null) {
+                if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    ActivityCompat.requestPermissions(
+                            getActivity(),
+                            new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                            4402
+                    );
+                }
+            }
+            MossadBackgroundService.setEnabledInPrefs(ctx, true);
+            Intent serviceIntent = new Intent(ctx, MossadBackgroundService.class);
+            serviceIntent.setAction(MossadBackgroundService.ACTION_START);
+            serviceIntent.putExtra(MossadBackgroundService.EXTRA_TITLE, title);
+            serviceIntent.putExtra(MossadBackgroundService.EXTRA_BODY, body);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ctx.startForegroundService(serviceIntent);
+            } else {
+                ctx.startService(serviceIntent);
+            }
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            ret.put("running", true);
+            ret.put("enabled", true);
+            ret.put("batteryOptimizationIgnored", isBatteryOptimizationIgnored(ctx));
+            call.resolve(ret);
+        } catch (Exception ex) {
+            call.reject(ex.getMessage() != null ? ex.getMessage() : "تعذر تشغيل خدمة الخلفية.");
+        }
+    }
+
+    @PluginMethod
+    public void stopBackgroundService(PluginCall call) {
+        Context ctx = getContext();
+        try {
+            MossadBackgroundService.setEnabledInPrefs(ctx, false);
+            Intent stopIntent = new Intent(ctx, MossadBackgroundService.class);
+            stopIntent.setAction(MossadBackgroundService.ACTION_STOP);
+            ctx.startService(stopIntent);
+        } catch (Exception ignored) {
+            try {
+                ctx.stopService(new Intent(ctx, MossadBackgroundService.class));
+            } catch (Exception ignored2) {
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        ret.put("running", false);
+        ret.put("enabled", false);
+        ret.put("batteryOptimizationIgnored", isBatteryOptimizationIgnored(ctx));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getBackgroundServiceStatus(PluginCall call) {
+        Context ctx = getContext();
+        JSObject ret = new JSObject();
+        ret.put("running", MossadBackgroundService.isRunning());
+        ret.put("enabled", MossadBackgroundService.isEnabledInPrefs(ctx));
+        ret.put("batteryOptimizationIgnored", isBatteryOptimizationIgnored(ctx));
+        ret.put("sdkInt", Build.VERSION.SDK_INT);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void requestBatteryOptimizationExemption(PluginCall call) {
+        Context ctx = getContext();
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !isBatteryOptimizationIgnored(ctx)) {
+                try {
+                    Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                    intent.setData(Uri.parse("package:" + ctx.getPackageName()));
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(intent);
+                } catch (Exception primaryEx) {
+                    Intent fallback = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(fallback);
+                }
+            }
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            ret.put("batteryOptimizationIgnored", isBatteryOptimizationIgnored(ctx));
+            call.resolve(ret);
+        } catch (Exception ex) {
+            call.reject(ex.getMessage() != null ? ex.getMessage() : "تعذر فتح إعدادات البطارية.");
+        }
+    }
+
     @PluginMethod
     public void exitApp(PluginCall call) {
         call.resolve();
@@ -1153,7 +1330,12 @@ public class MousaadNetworkPlugin extends Plugin {
             getActivity().runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
-                    getActivity().finishAffinity();
+                    if (MossadBackgroundService.isRunning()) {
+                        // Move app smoothly to background so sync & instant replies stay alive 24/7
+                        getActivity().moveTaskToBack(true);
+                    } else {
+                        getActivity().finishAffinity();
+                    }
                 }
             });
         }

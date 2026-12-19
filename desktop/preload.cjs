@@ -17,4 +17,7 @@ contextBridge.exposeInMainWorld('mossadDesktop', {
   getDesktopPrefs: () => ipcRenderer.invoke('mossad:get-desktop-prefs'),
   setDesktopPrefs: (patch) => ipcRenderer.invoke('mossad:set-desktop-prefs', patch),
   setSyncStatus: (payload) => ipcRenderer.invoke('mossad:set-sync-status', payload),
+  getSavedAuth: () => ipcRenderer.invoke('mossad:get-saved-auth'),
+  saveAuth: (payload) => ipcRenderer.invoke('mossad:save-auth', payload),
+  clearSavedAuth: () => ipcRenderer.invoke('mossad:clear-saved-auth'),
 });

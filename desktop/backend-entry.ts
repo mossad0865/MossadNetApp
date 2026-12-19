@@ -7,15 +7,37 @@ export interface DesktopServerHandle {
   close: () => Promise<void>;
 }
 
+export const DESKTOP_PREFERRED_PORTS = [17845, 17846, 17847, 17848, 0] as const;
+
+async function listenOnFirstAvailablePort(
+  app: Awaited<ReturnType<typeof createApp>>,
+  ports: readonly number[]
+): Promise<ReturnType<typeof app.listen>> {
+  let lastError: unknown = null;
+  for (const candidatePort of ports) {
+    try {
+      const server = await new Promise<ReturnType<typeof app.listen>>((resolve, reject) => {
+        const srv = app.listen(candidatePort, '127.0.0.1', () => {
+          srv.removeListener('error', reject);
+          resolve(srv);
+        });
+        srv.once('error', reject);
+      });
+      return server;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('Failed to bind local Mossad Net desktop server port.');
+}
+
 export async function startDesktopServer(distDir: string): Promise<DesktopServerHandle> {
   process.env.NETWATCH_ALLOW_PRIVATE_LAN = 'true';
 
   const app = await createApp({ distDir, staticOnly: true });
-
-  const server = await new Promise<ReturnType<typeof app.listen>>((resolve, reject) => {
-    const srv = app.listen(0, '127.0.0.1', () => resolve(srv));
-    srv.once('error', reject);
-  });
+  const server = await listenOnFirstAvailablePort(app, DESKTOP_PREFERRED_PORTS);
 
   const addr = server.address() as AddressInfo | null;
   if (!addr || typeof addr === 'string') {

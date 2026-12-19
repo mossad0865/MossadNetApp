@@ -25,6 +25,7 @@
       "main.cjs",
       "preload.cjs",
       "fetchPolyfill.cjs",
+      "startupHelper.cjs",
       "build/**/*",
       "build-resources/icon.ico"
     ],

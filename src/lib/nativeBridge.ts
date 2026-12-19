@@ -96,6 +96,34 @@ interface MousaadNetworkPluginInterface {
     listenerFunc: (data: { percent: number; downloadedBytes: number; totalBytes: number }) => void
   ): Promise<{ remove: () => Promise<void> }>;
 
+  setAuthStorage(options: { key: string; value: string }): Promise<{ ok: boolean }>;
+  getAuthStorage(options: { key: string }): Promise<{ value: string }>;
+  removeAuthStorage(options: { key: string }): Promise<{ ok: boolean }>;
+
+  startBackgroundService(options?: {
+    title?: string;
+    body?: string;
+  }): Promise<{ ok: boolean; running: boolean; enabled: boolean; batteryOptimizationIgnored: boolean }>;
+
+  stopBackgroundService(): Promise<{
+    ok: boolean;
+    running: boolean;
+    enabled: boolean;
+    batteryOptimizationIgnored: boolean;
+  }>;
+
+  getBackgroundServiceStatus(): Promise<{
+    running: boolean;
+    enabled: boolean;
+    batteryOptimizationIgnored: boolean;
+    sdkInt: number;
+  }>;
+
+  requestBatteryOptimizationExemption(): Promise<{
+    ok: boolean;
+    batteryOptimizationIgnored: boolean;
+  }>;
+
   exitApp(): Promise<void>;
 }
 
@@ -115,6 +143,59 @@ export async function nativeExitApp(): Promise<void> {
     await MousaadNetwork.exitApp();
   } catch {
     // Ignore on web
+  }
+}
+
+export interface AndroidBackgroundStatus {
+  running: boolean;
+  enabled: boolean;
+  batteryOptimizationIgnored: boolean;
+  sdkInt: number;
+}
+
+export async function nativeStartBackgroundService(
+  title?: string,
+  body?: string
+): Promise<AndroidBackgroundStatus | null> {
+  if (!isNativeAndroidNetworkAvailable()) return null;
+  try {
+    const res = await MousaadNetwork.startBackgroundService({ title, body });
+    return {
+      running: Boolean(res.running),
+      enabled: Boolean(res.enabled),
+      batteryOptimizationIgnored: Boolean(res.batteryOptimizationIgnored),
+      sdkInt: 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeStopBackgroundService(): Promise<void> {
+  if (!isNativeAndroidNetworkAvailable()) return;
+  try {
+    await MousaadNetwork.stopBackgroundService();
+  } catch {
+    // Ignore on web
+  }
+}
+
+export async function nativeGetBackgroundServiceStatus(): Promise<AndroidBackgroundStatus | null> {
+  if (!isNativeAndroidNetworkAvailable()) return null;
+  try {
+    return await MousaadNetwork.getBackgroundServiceStatus();
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeRequestBatteryOptimizationExemption(): Promise<boolean> {
+  if (!isNativeAndroidNetworkAvailable()) return false;
+  try {
+    const res = await MousaadNetwork.requestBatteryOptimizationExemption();
+    return Boolean(res.batteryOptimizationIgnored);
+  } catch {
+    return false;
   }
 }
 
