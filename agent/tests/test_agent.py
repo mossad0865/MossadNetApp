@@ -111,5 +111,49 @@ class TestDebounceAndAlerts(unittest.TestCase):
         self.assertGreaterEqual(len(clients), 5)
 
 
+class TestEncryptedCloudBackups(unittest.TestCase):
+    def test_encrypt_decrypt_roundtrip_and_telegram_upload(self):
+        import tempfile
+        from pathlib import Path
+        from netwatch_agent.backup_manager import (
+            decrypt_backup_file,
+            encrypt_backup_file,
+            upload_backup_to_cloud,
+        )
+
+        class FakeTelegram:
+            def __init__(self):
+                self.uploads = []
+
+            def send_document(self, path: str, caption: str = "", enabled: bool = True) -> bool:
+                self.uploads.append((path, caption))
+                return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "core_router.rsc"
+            original = b"/system identity set name=MossadNet-Core\n/ip address print\n"
+            src.write_bytes(original)
+
+            enc = encrypt_backup_file(src, "super-secret-wisp-key")
+            self.assertTrue(enc.exists())
+            self.assertNotEqual(enc.read_bytes(), original)
+            self.assertEqual(decrypt_backup_file(enc, "super-secret-wisp-key"), original)
+
+            with self.assertRaises(Exception):
+                decrypt_backup_file(enc, "wrong-key")
+
+            tg = FakeTelegram()
+            res = upload_backup_to_cloud(
+                src,
+                "MossadNet-Core",
+                telegram_notifier=tg,
+                encryption_key="super-secret-wisp-key",
+            )
+            self.assertTrue(res["encrypted"])
+            self.assertTrue(res["telegramSent"])
+            self.assertEqual(len(tg.uploads), 1)
+            self.assertTrue(tg.uploads[0][0].endswith(".rsc.enc"))
+
+
 if __name__ == "__main__":
     unittest.main()

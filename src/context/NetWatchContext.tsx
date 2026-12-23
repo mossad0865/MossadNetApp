@@ -216,6 +216,8 @@ function mapPortalProfileDoc(id: string, data: Record<string, unknown>): PortalP
     framedIp: data.framedIp ? String(data.framedIp) : undefined,
     portalPasswordHint: data.portalPasswordHint ? String(data.portalPasswordHint) : undefined,
     enabled: data.enabled !== false,
+    lat: typeof data.lat === 'number' ? data.lat : undefined,
+    lng: typeof data.lng === 'number' ? data.lng : undefined,
     lastSyncedAt: typeof data.lastSyncedAt === 'string' ? data.lastSyncedAt : toIso(data.lastSyncedAt),
     updatedAt: data.updatedAt ? toIso(data.updatedAt) : undefined,
   };
@@ -345,7 +347,7 @@ export interface NetWatchContextValue {
   // Shared Admin Team management
   inviteAdminEmail: (email: string, note?: string) => Promise<void>;
   revokeAdminInvite: (email: string) => Promise<void>;
-  setTeamUserRole: (uid: string, role: 'admin' | 'viewer') => Promise<void>;
+  setTeamUserRole: (uid: string, role: 'admin' | 'collector' | 'viewer', collectorZone?: string) => Promise<void>;
 
   // Customer Portal admin operations
   savePortalConfig: (next: PortalConfig) => Promise<{ cloudSynced: boolean; cloudError?: string }>;
@@ -642,12 +644,15 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           if (snap.exists()) {
             const data = snap.data();
             const storedRole =
-              data.role === 'admin' || data.role === 'viewer' || data.role === 'pending'
+              data.role === 'admin' ||
+              data.role === 'collector' ||
+              data.role === 'viewer' ||
+              data.role === 'pending'
                 ? data.role
                 : 'pending';
-            const resolvedRole: 'admin' | 'viewer' | 'pending' = shouldBeAdmin
+            const resolvedRole: 'admin' | 'collector' | 'viewer' | 'pending' = shouldBeAdmin
               ? 'admin'
-              : storedRole === 'admin' && !isEmailVerified
+              : (storedRole === 'admin' || storedRole === 'collector') && !isEmailVerified
                 ? 'pending'
                 : storedRole;
             // Promote bootstrapped or invited verified admin doc cleanly so role is synced in Firestore
@@ -664,10 +669,11 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 email: data.email || nextUser.email || '',
                 displayName: data.displayName || nextUser.displayName || '',
                 role: 'pending',
+                ...(data.collectorZone ? { collectorZone: String(data.collectorZone) } : {}),
               });
               setAuthError(
-                !isEmailVerified && (data.role === 'admin' || lowerEmail === BOOTSTRAPPED_ADMIN_EMAIL)
-                  ? 'يرجى تفعيل بريدك الإلكتروني أولاً لتفعيل صلاحيات الإدارة.'
+                !isEmailVerified && (data.role === 'admin' || data.role === 'collector' || lowerEmail === BOOTSTRAPPED_ADMIN_EMAIL)
+                  ? 'يرجى تفعيل بريدك الإلكتروني أولاً لتفعيل صلاحيات الحساب.'
                   : 'حسابك بانتظار موافقة مدير الشبكة (Pending). تواصل مع الإدارة لتفعيل الصلاحيات.'
               );
               setMode('unauthenticated');
@@ -678,6 +684,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 email: data.email || nextUser.email || '',
                 displayName: data.displayName || nextUser.displayName || '',
                 role: resolvedRole,
+                ...(data.collectorZone ? { collectorZone: String(data.collectorZone) } : {}),
               });
               setMode('firebase');
             }
@@ -810,10 +817,20 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         (snap) => {
           if (!snap.exists()) return;
           const d = snap.data();
-          const nextRole: 'admin' | 'viewer' =
-            isBootEmail || d.role === 'admin' ? 'admin' : 'viewer';
+          const nextRole: 'admin' | 'collector' | 'viewer' =
+            isBootEmail || d.role === 'admin'
+              ? 'admin'
+              : d.role === 'collector'
+                ? 'collector'
+                : 'viewer';
+          const nextZone = d.collectorZone ? String(d.collectorZone) : undefined;
           setUserProfile((prev) => {
-            if (prev && prev.role === nextRole && prev.displayName === (d.displayName || prev.displayName)) {
+            if (
+              prev &&
+              prev.role === nextRole &&
+              prev.displayName === (d.displayName || prev.displayName) &&
+              prev.collectorZone === nextZone
+            ) {
               return prev;
             }
             return {
@@ -821,6 +838,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               email: String(d.email || fbUser.email || ''),
               displayName: String(d.displayName || fbUser.displayName || ''),
               role: nextRole,
+              ...(nextZone ? { collectorZone: nextZone } : {}),
             };
           });
         },
@@ -879,6 +897,8 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               enabled: Boolean(data.enabled ?? true),
               maintenanceMode: Boolean(data.maintenanceMode ?? false),
               notes: data.notes ? String(data.notes) : undefined,
+              ...(typeof data.lat === 'number' && Number.isFinite(data.lat) ? { lat: data.lat } : {}),
+              ...(typeof data.lng === 'number' && Number.isFinite(data.lng) ? { lng: data.lng } : {}),
               updatedAt: data.updatedAt ? toIso(data.updatedAt) : undefined,
             };
           });
@@ -1182,6 +1202,10 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 defaultFixedPassword: String(
                   d.defaultFixedPassword ?? DEFAULT_PORTAL_CONFIG.defaultFixedPassword
                 ),
+                ...(d.vodafoneCashNumber ? { vodafoneCashNumber: String(d.vodafoneCashNumber) } : {}),
+                ...(d.instapayHandle ? { instapayHandle: String(d.instapayHandle) } : {}),
+                ...(d.fawryCode ? { fawryCode: String(d.fawryCode) } : {}),
+                ...(d.whatsappSupportPhone ? { whatsappSupportPhone: String(d.whatsappSupportPhone) } : {}),
                 updatedAt: d.updatedAt ? toIso(d.updatedAt) : undefined,
               };
               setPortalConfig(merged);
@@ -1219,6 +1243,10 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   defaultPasswordMode: cleanCfg.defaultPasswordMode || 'fixed',
                   defaultFixedPassword:
                     (cleanCfg.defaultFixedPassword || '0000').trim().slice(0, 32) || '0000',
+                  ...(cleanCfg.vodafoneCashNumber ? { vodafoneCashNumber: cleanCfg.vodafoneCashNumber.trim().slice(0, 32) } : {}),
+                  ...(cleanCfg.instapayHandle ? { instapayHandle: cleanCfg.instapayHandle.trim().slice(0, 80) } : {}),
+                  ...(cleanCfg.fawryCode ? { fawryCode: cleanCfg.fawryCode.trim().slice(0, 40) } : {}),
+                  ...(cleanCfg.whatsappSupportPhone ? { whatsappSupportPhone: cleanCfg.whatsappSupportPhone.trim().slice(0, 32) } : {}),
                   updatedAt: serverTimestamp(),
                 }).catch((err) => {
                   console.warn('Auto-seed portalConfig/main warning:', err);
@@ -1306,9 +1334,12 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 role:
                   data.role === 'admin'
                     ? 'admin'
-                    : data.role === 'pending'
-                      ? 'pending'
-                      : 'viewer',
+                    : data.role === 'collector'
+                      ? 'collector'
+                      : data.role === 'pending'
+                        ? 'pending'
+                        : 'viewer',
+                ...(data.collectorZone ? { collectorZone: String(data.collectorZone) } : {}),
                 createdAt: data.createdAt ? toIso(data.createdAt) : undefined,
               };
             });
@@ -2002,6 +2033,8 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         enabled: Boolean(input.enabled),
         maintenanceMode: Boolean(input.maintenanceMode ?? false),
         ...(input.notes?.trim() ? { notes: input.notes.trim().slice(0, 300) } : {}),
+        ...(typeof input.lat === 'number' && Number.isFinite(input.lat) ? { lat: input.lat } : {}),
+        ...(typeof input.lng === 'number' && Number.isFinite(input.lng) ? { lng: input.lng } : {}),
       };
 
       // Prevent duplicate devices for the exact same IP address: update existing record instead
@@ -2375,6 +2408,16 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         defaultPasswordMode: next.defaultPasswordMode,
         defaultFixedPassword:
           next.defaultFixedPassword.trim().slice(0, 32) || DEFAULT_PORTAL_CONFIG.defaultFixedPassword,
+        ...(next.vodafoneCashNumber?.trim()
+          ? { vodafoneCashNumber: next.vodafoneCashNumber.trim().slice(0, 32) }
+          : {}),
+        ...(next.instapayHandle?.trim()
+          ? { instapayHandle: next.instapayHandle.trim().slice(0, 80) }
+          : {}),
+        ...(next.fawryCode?.trim() ? { fawryCode: next.fawryCode.trim().slice(0, 40) } : {}),
+        ...(next.whatsappSupportPhone?.trim()
+          ? { whatsappSupportPhone: next.whatsappSupportPhone.trim().slice(0, 32) }
+          : {}),
         updatedAt: new Date().toISOString(),
       };
 
@@ -2396,6 +2439,10 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           usermanUrl: clean.usermanUrl,
           defaultPasswordMode: clean.defaultPasswordMode,
           defaultFixedPassword: clean.defaultFixedPassword,
+          ...(clean.vodafoneCashNumber ? { vodafoneCashNumber: clean.vodafoneCashNumber } : {}),
+          ...(clean.instapayHandle ? { instapayHandle: clean.instapayHandle } : {}),
+          ...(clean.fawryCode ? { fawryCode: clean.fawryCode } : {}),
+          ...(clean.whatsappSupportPhone ? { whatsappSupportPhone: clean.whatsappSupportPhone } : {}),
           updatedAt: serverTimestamp(),
         });
         setLastCloudSyncError(null);
@@ -3082,14 +3129,28 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const setTeamUserRole = useCallback(
-    async (uid: string, role: 'admin' | 'viewer') => {
+    async (uid: string, role: 'admin' | 'collector' | 'viewer', collectorZone?: string) => {
       if (!uid) return;
+      const cleanZone = collectorZone?.trim().slice(0, 80) || undefined;
       if (mode === 'demo') {
-        setTeamUsers((prev) => prev.map((u) => (u.uid === uid ? { ...u, role } : u)));
+        setTeamUsers((prev) =>
+          prev.map((u) =>
+            u.uid === uid
+              ? { ...u, role, collectorZone: role === 'collector' ? cleanZone : undefined }
+              : u
+          )
+        );
         return;
       }
-      await updateDoc(doc(db, 'users', uid), { role });
-      await appendAudit('update_user_role', `تغيير صلاحية المستخدم ${uid} إلى ${role}`);
+      const patch: Record<string, unknown> = { role };
+      if (role === 'collector' && cleanZone) {
+        patch.collectorZone = cleanZone;
+      }
+      await updateDoc(doc(db, 'users', uid), patch);
+      await appendAudit(
+        'update_user_role',
+        `تغيير صلاحية المستخدم ${uid} إلى ${role}${cleanZone ? ` (${cleanZone})` : ''}`
+      );
     },
     [mode, appendAudit]
   );

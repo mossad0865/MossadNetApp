@@ -171,6 +171,8 @@ export interface DeviceFormInput {
   enabled: boolean;
   maintenanceMode?: boolean;
   notes?: string;
+  lat?: number;
+  lng?: number;
 }
 
 export function validateDeviceInput(input: DeviceFormInput): string | null {

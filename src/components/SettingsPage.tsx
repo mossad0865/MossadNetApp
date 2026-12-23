@@ -1,6 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { MailPlus, Save, ShieldCheck, Trash2, UserCheck, Users, Wrench } from 'lucide-react';
+import { Bell, MailPlus, Save, ShieldCheck, Trash2, UserCheck, Users, Wrench } from 'lucide-react';
 import { useNetWatch } from '../context/NetWatchContext';
+import {
+  loadSavedFcmToken,
+  loadSavedVapidKey,
+  registerAdminFcmPush,
+  saveVapidKey,
+  showLocalTestNotification,
+} from '../lib/fcmPush';
 import type { NetworkSettings } from '../types/netwatch';
 
 export const SettingsPage: React.FC = () => {
@@ -25,6 +32,11 @@ export const SettingsPage: React.FC = () => {
   const [inviteNote, setInviteNote] = useState('');
   const [inviting, setInviting] = useState(false);
   const [teamErr, setTeamErr] = useState<string | null>(null);
+  const [zoneDrafts, setZoneDrafts] = useState<Record<string, string>>({});
+  const [vapidKey, setVapidKey] = useState<string>(() => loadSavedVapidKey());
+  const [fcmToken, setFcmToken] = useState<string>(() => loadSavedFcmToken());
+  const [fcmBusy, setFcmBusy] = useState(false);
+  const [fcmStatus, setFcmStatus] = useState<string | null>(null);
 
   useEffect(() => {
     setForm(settings);
@@ -432,16 +444,20 @@ export const SettingsPage: React.FC = () => {
                             className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                               member.role === 'admin'
                                 ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
-                                : member.role === 'pending'
-                                  ? 'bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300'
-                                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                                : member.role === 'collector'
+                                  ? 'bg-cyan-100 dark:bg-cyan-950 text-cyan-700 dark:text-cyan-300'
+                                  : member.role === 'pending'
+                                    ? 'bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300'
+                                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                             }`}
                           >
                             {member.role === 'admin'
                               ? 'مدير (Admin)'
-                              : member.role === 'pending'
-                                ? 'بانتظار الموافقة (Pending)'
-                                : 'مشاهد (Viewer)'}
+                              : member.role === 'collector'
+                                ? `محصّل (Collector)${member.collectorZone ? ` · ${member.collectorZone}` : ''}`
+                                : member.role === 'pending'
+                                  ? 'بانتظار الموافقة (Pending)'
+                                  : 'مشاهد (Viewer)'}
                           </span>
                         </div>
                         <div className="text-[11px] font-mono-num text-slate-500" dir="ltr">
@@ -449,7 +465,29 @@ export const SettingsPage: React.FC = () => {
                         </div>
                       </div>
                       {!isSelf && (
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <input
+                            type="text"
+                            placeholder="منطقة المحصّل (مثال: برج 1)"
+                            value={zoneDrafts[member.uid] ?? member.collectorZone ?? ''}
+                            onChange={(e) =>
+                              setZoneDrafts((prev) => ({ ...prev, [member.uid]: e.target.value }))
+                            }
+                            className="w-36 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 text-[11px]"
+                          />
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const zone = (zoneDrafts[member.uid] ?? member.collectorZone ?? '').trim();
+                              await setTeamUserRole(member.uid, 'collector', zone || undefined);
+                              setNotice(
+                                `تم تعيين ${member.email} بصلاحية محصّل (Collector)${zone ? ` لمنطقة: ${zone}` : ''}.`
+                              );
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-cyan-300 dark:border-cyan-700 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-50 dark:hover:bg-cyan-950 font-semibold cursor-pointer"
+                          >
+                            محصّل
+                          </button>
                           {member.role === 'pending' && (
                             <button
                               type="button"
@@ -460,7 +498,7 @@ export const SettingsPage: React.FC = () => {
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950 font-semibold cursor-pointer"
                             >
                               <UserCheck className="w-3.5 h-3.5" />
-                              موافقة كمشاهد
+                              مشاهد
                             </button>
                           )}
                           <button
@@ -487,6 +525,88 @@ export const SettingsPage: React.FC = () => {
               </div>
             </div>
           )}
+
+          {/* Real FCM Push Notifications Registration Card */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Bell className="w-4 h-4 text-sky-500" />
+                <div>
+                  <h4 className="text-xs font-bold text-slate-900 dark:text-white">
+                    إشعارات الطوارئ الفورية (Firebase Cloud Messaging / Push)
+                  </h4>
+                  <p className="text-[11px] text-slate-500">
+                    تصلك إشعارات انقطاع الأبراج وطلبات التجديد حتى لو التطبيق مغلق في الخلفية.
+                  </p>
+                </div>
+              </div>
+              {fcmToken && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
+                  مفعّل ✓
+                </span>
+              )}
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                dir="ltr"
+                placeholder="Firebase Web Push VAPID Key (من Project Settings -> Cloud Messaging)"
+                value={vapidKey}
+                onChange={(e) => {
+                  setVapidKey(e.target.value);
+                  saveVapidKey(e.target.value);
+                }}
+                className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono-num"
+              />
+              <button
+                type="button"
+                disabled={fcmBusy}
+                onClick={async () => {
+                  if (!user?.uid) return;
+                  setFcmBusy(true);
+                  setFcmStatus(null);
+                  try {
+                    const res = await registerAdminFcmPush({
+                      uid: user.uid,
+                      vapidKey,
+                      platform: 'web',
+                    });
+                    if (res.ok && res.token) {
+                      setFcmToken(res.token);
+                      setFcmStatus(res.message || 'تم تسجيل هذا الجهاز بنجاح لاستقبال إشعارات Push الفورية.');
+                    } else {
+                      setFcmStatus(res.message || 'تعذر تفعيل إشعارات Push.');
+                    }
+                  } finally {
+                    setFcmBusy(false);
+                  }
+                }}
+                className="px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer shrink-0"
+              >
+                {fcmBusy ? 'جاري التفعيل...' : 'تفعيل إشعارات Push'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const ok = showLocalTestNotification(
+                    'اختبار تنبيهات Mossad Net',
+                    'إشعارات الطوارئ وطلبات التجديد تعمل بنجاح على هذا الجهاز!'
+                  );
+                  setFcmStatus(
+                    ok
+                      ? 'تم إرسال إشعار تجريبي للمتصفح بنجاح.'
+                      : 'يرجى منح إذن الإشعارات للمتصفح أولاً.'
+                  );
+                }}
+                className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+              >
+                اختبار إشعار
+              </button>
+            </div>
+            {fcmStatus && (
+              <div className="text-[11px] text-sky-700 dark:text-sky-300">{fcmStatus}</div>
+            )}
+          </div>
 
           <div className="rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3 flex items-start gap-2 text-xs text-slate-500 dark:text-slate-400">
             <ShieldCheck className="w-4 h-4 text-sky-500 shrink-0 mt-0.5" />

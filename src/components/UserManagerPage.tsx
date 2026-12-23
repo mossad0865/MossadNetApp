@@ -8,6 +8,7 @@ import {
   Gauge,
   Globe,
   Layers,
+  MessageCircle,
   Plug,
   PlugZap,
   Plus,
@@ -26,6 +27,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
+import { buildVoucherDeliveryMessage, buildWhatsAppUrl } from '../lib/whatsappTemplates';
 import {
   createDemoUserManSnapshot,
   type UserManSnapshot,
@@ -2050,12 +2052,34 @@ export const UserManagerPage: React.FC = () => {
                   </button>
                 </div>
                 <div className="grid grid-cols-2 gap-2 max-h-48 overflow-y-auto">
-                  {generatedBatch.map((c) => (
-                    <div key={c.username} className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 p-2 text-xs font-mono-num" dir="ltr">
-                      <div className="font-bold text-slate-900 dark:text-white">{c.username}</div>
-                      <div className="text-slate-500">Pass: {c.password}</div>
-                    </div>
-                  ))}
+                  {generatedBatch.map((c) => {
+                    const voucherWa = buildWhatsAppUrl(
+                      '',
+                      buildVoucherDeliveryMessage({
+                        wispName: portalConfig.wispName,
+                        username: c.username,
+                        password: c.password,
+                        profile: vProfile,
+                      })
+                    );
+                    return (
+                      <div key={c.username} className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 p-2 text-xs font-mono-num flex items-center justify-between gap-2" dir="ltr">
+                        <div>
+                          <div className="font-bold text-slate-900 dark:text-white">{c.username}</div>
+                          <div className="text-slate-500">Pass: {c.password}</div>
+                        </div>
+                        <a
+                          href={voucherWa}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="إرسال الكارت عبر واتساب"
+                          className="p-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-600 dark:text-emerald-400 shrink-0"
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" />
+                        </a>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}

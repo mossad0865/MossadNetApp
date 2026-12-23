@@ -17,15 +17,17 @@ rules_version = '2';
 //   - uid: string (required, immutable, == uid)
 //   - email: string (required, immutable for non-admins, 3..160)
 //   - displayName: string (optional, <= 100)
-//   - role: string (required, 'admin' | 'viewer' | 'pending'; self-create restricted to 'pending')
+//   - role: string (required, 'admin' | 'collector' | 'viewer' | 'pending'; self-create restricted to 'pending')
+//   - collectorZone: string (optional, <= 80)
 //   - createdAt: timestamp (optional, == request.time on create, immutable for non-admins)
 //
 // Collection: devices/{deviceId}
-//   - Non-secret device inventory (verified admin write, authorized admin/viewer read)
+//   - Non-secret device inventory with optional GPS coordinates (lat/lng)
+//   - Verified admin write; authorized admin/collector/viewer read
 //
 // Collections: deviceState/{deviceId}, metrics/{deviceId}/points/{ts}, clients/{clientId},
 //              alerts/{alertId}, backups/{backupId}, agentStatus/{agentId}
-//   - Agent-only writes via Admin SDK; authorized admin/viewer read
+//   - Agent-only writes via Admin SDK; authorized admin/collector/viewer read
 //
 // Collection: commands/{commandId}
 //   - type: string (required, enum)
@@ -36,23 +38,48 @@ rules_version = '2';
 //   - createdAt: timestamp (required, == request.time)
 //
 // Collection: settings/main, topology/main
-//   - Operational thresholds and topology coordinates (verified admin write, admin/viewer read)
+//   - Operational thresholds and topology coordinates (verified admin write, admin/collector/viewer read)
 //
 // Collection: audit/{auditId}
-//   - Append-only audit log (verified admin create, authorized admin/viewer read)
+//   - Append-only audit log (verified admin create, authorized admin/collector/viewer read)
 //
 // Collection: portalConfig/main
-//   - Customer portal configuration (verified admin read/write)
+//   - Customer portal & payment/WhatsApp configuration (verified admin read/write)
 //
 // Collection: portalProfiles/{accessKey}
 //   - Subscriber status snapshot keyed by 48-char hex SHA-256 accessKey (NO plaintext umPassword)
-//   - Enabled profiles readable by key holder; admin-only list/write
+//   - Optional GPS coordinates (lat/lng); enabled profiles readable by key holder; admin-only list/write
 //
 // Collection: portalRefreshRequests/{accessKey}
 //   - On-demand refresh request per enabled portal profile
 //
 // Collection: appConfig/updates
 //   - Public get for pre-login version gate; verified admin write; HTTPS-only download URLs
+//
+// Collection: routerProfiles/{routerId}
+//   - Multi-router MikroTik inventory (NO plaintext passwords stored)
+//   - Staff (verified admin/collector) read; verified admin write
+//
+// Collection: billingInvoices/{invoiceId}
+//   - Subscriber billing, payments & collector custody tracking
+//   - Staff read/create/update (collectors restricted to own unsettled invoices); admin-only settle & delete
+//
+// Collection: expenses/{expenseId}
+//   - Monthly WISP expenses ledger (verified admin-only read/write)
+//
+// Collection: renewalRequests/{requestId}
+//   - Customer-initiated renewal requests with payment reference
+//   - Staff read/list/review; enabled portal key holder create/get/resubmit own scoped request; admin delete
+//
+// Collection: supportTickets/{ticketId}
+//   - Customer trouble tickets
+//   - Staff read/list/reply; enabled portal key holder create/get/update own scoped ticket; admin delete
+//
+// Collection: announcements/{announcementId}
+//   - Outage & maintenance banners; public get/list restricted to active == true; staff read all; admin write
+//
+// Collection: fcmTokens/{tokenId}
+//   - Admin FCM push notification tokens (verified admin-only read/write, uid == request.auth.uid)
 //
 // ===============================================================
 
@@ -92,6 +119,28 @@ service cloud.firestore {
       return key is string && key.size() == 48 && key.matches('^[a-f0-9]{48}$');
     }
 
+    function isPortalKeyScopedId(docId, accessKey) {
+      return isValidId(docId)
+        && isValidPortalKey(accessKey)
+        && (docId == accessKey || docId.matches('^' + accessKey + '_[a-zA-Z0-9_\\-]+$'));
+    }
+
+    function isValidLat(v) {
+      return v is number && v >= -90 && v <= 90;
+    }
+
+    function isValidLng(v) {
+      return v is number && v >= -180 && v <= 180;
+    }
+
+    function isValidDateOrTimestamp(val) {
+      return val is timestamp || (val is string && val.size() >= 1 && val.size() <= 64);
+    }
+
+    function isValidOptionalDateOrTimestamp(val) {
+      return val is timestamp || (val is string && val.size() <= 64);
+    }
+
     function isValidEmailId(email) {
       return email is string && email.size() >= 3 && email.size() <= 160 && email.matches('^[^/\\s@]+@[^/\\s@]+\\.[^/\\s@]+$');
     }
@@ -123,24 +172,33 @@ service cloud.firestore {
         || isInvitedAdmin();
     }
 
+    function isCollector() {
+      return isSignedIn() && request.auth.token.email_verified == true && hasUserDoc() && userRole() == 'collector';
+    }
+
+    function isStaff() {
+      return isAdmin() || isCollector();
+    }
+
     function isAuthorizedReader() {
-      return isAdmin() || (isSignedIn() && hasUserDoc() && userRole() in ['admin', 'viewer']);
+      return isAdmin() || (isSignedIn() && hasUserDoc() && userRole() in ['admin', 'collector', 'viewer']);
     }
 
     // --- Entity Validation Blueprints ---
     function isValidUser(data, uid) {
       return data.keys().hasAll(['uid', 'email', 'role'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'collectorZone', 'createdAt'])
         && data.uid is string && data.uid == uid && isValidId(data.uid)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
-        && data.role is string && data.role in ['admin', 'viewer', 'pending']
+        && data.role is string && data.role in ['admin', 'collector', 'viewer', 'pending']
         && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 100))
+        && (!('collectorZone' in data) || (data.collectorZone is string && data.collectorZone.size() <= 80))
         && (!('createdAt' in data) || data.createdAt is timestamp);
     }
 
     function isValidDevice(data) {
       return data.keys().hasAll(['name', 'ip', 'type', 'role', 'site', 'pollMode', 'enabled'])
-        && data.keys().hasOnly(['name', 'ip', 'type', 'role', 'site', 'parentId', 'pollMode', 'enabled', 'maintenanceMode', 'notes', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'ip', 'type', 'role', 'site', 'parentId', 'pollMode', 'enabled', 'maintenanceMode', 'notes', 'lat', 'lng', 'updatedAt'])
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
         && data.ip is string && data.ip.size() >= 7 && data.ip.size() <= 45 && data.ip.matches('^[0-9a-fA-F.:]+$')
         && data.type is string && data.type in ['mikrotik', 'ubnt', 'cambium', 'tplink', 'openwrt', 'ddwrt', 'netis', 'other']
@@ -151,6 +209,8 @@ service cloud.firestore {
         && data.enabled is bool
         && (!('maintenanceMode' in data) || data.maintenanceMode is bool)
         && (!('notes' in data) || (data.notes is string && data.notes.size() <= 300))
+        && (!('lat' in data) || isValidLat(data.lat))
+        && (!('lng' in data) || isValidLng(data.lng))
         && (!('updatedAt' in data) || data.updatedAt == request.time);
     }
 
@@ -214,7 +274,7 @@ service cloud.firestore {
 
     function isValidPortalConfig(data) {
       return data.keys().hasAll(['wispName', 'customerPortalUrl', 'defaultPasswordMode'])
-        && data.keys().hasOnly(['wispName', 'supportPhone', 'routerHost', 'routerApiPort', 'usermanUrl', 'customerPortalUrl', 'defaultPasswordMode', 'defaultFixedPassword', 'updatedAt'])
+        && data.keys().hasOnly(['wispName', 'supportPhone', 'routerHost', 'routerApiPort', 'usermanUrl', 'customerPortalUrl', 'defaultPasswordMode', 'defaultFixedPassword', 'vodafoneCashNumber', 'instapayHandle', 'fawryCode', 'whatsappSupportPhone', 'updatedAt'])
         && data.wispName is string && data.wispName.size() >= 1 && data.wispName.size() <= 80
         && (!('supportPhone' in data) || (data.supportPhone is string && data.supportPhone.size() <= 32))
         && (!('routerHost' in data) || (data.routerHost is string && data.routerHost.size() <= 120))
@@ -223,12 +283,16 @@ service cloud.firestore {
         && data.customerPortalUrl is string && data.customerPortalUrl.size() >= 1 && data.customerPortalUrl.size() <= 200
         && data.defaultPasswordMode is string && data.defaultPasswordMode in ['fixed', 'username', 'custom']
         && (!('defaultFixedPassword' in data) || (data.defaultFixedPassword is string && data.defaultFixedPassword.size() <= 32))
+        && (!('vodafoneCashNumber' in data) || (data.vodafoneCashNumber is string && data.vodafoneCashNumber.size() <= 32))
+        && (!('instapayHandle' in data) || (data.instapayHandle is string && data.instapayHandle.size() <= 80))
+        && (!('fawryCode' in data) || (data.fawryCode is string && data.fawryCode.size() <= 40))
+        && (!('whatsappSupportPhone' in data) || (data.whatsappSupportPhone is string && data.whatsappSupportPhone.size() <= 32))
         && (!('updatedAt' in data) || data.updatedAt == request.time);
     }
 
     function isValidPortalProfile(data, accessKey) {
       return data.keys().hasAll(['accessKey', 'customerId', 'fullName', 'umUsername', 'portalUrl', 'status', 'online', 'enabled', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'lastSyncedAt'])
-        && data.keys().hasOnly(['accessKey', 'customerId', 'phone', 'fullName', 'location', 'comment', 'umUsername', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'lastSyncedAt', 'updatedAt'])
+        && data.keys().hasOnly(['accessKey', 'customerId', 'phone', 'fullName', 'location', 'comment', 'umUsername', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'lat', 'lng', 'lastSyncedAt', 'updatedAt'])
         && data.accessKey is string && data.accessKey == accessKey && isValidPortalKey(data.accessKey)
         && data.customerId is string && isValidId(data.customerId)
         && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
@@ -254,6 +318,8 @@ service cloud.firestore {
         && (!('framedIp' in data) || (data.framedIp is string && data.framedIp.size() <= 45))
         && (!('portalPasswordHint' in data) || (data.portalPasswordHint is string && data.portalPasswordHint.size() <= 32))
         && data.enabled is bool
+        && (!('lat' in data) || isValidLat(data.lat))
+        && (!('lng' in data) || isValidLng(data.lng))
         && data.lastSyncedAt is string && data.lastSyncedAt.size() >= 1 && data.lastSyncedAt.size() <= 64
         && (!('updatedAt' in data) || data.updatedAt == request.time);
     }
@@ -315,6 +381,118 @@ service cloud.firestore {
         && (!('updatedAt' in data) || data.updatedAt == request.time);
     }
 
+    function isValidRouterProfile(data) {
+      return data.keys().hasAll(['name', 'host', 'port', 'protocol', 'username', 'usermanUrl', 'usermanVersion', 'isDefault', 'enabled'])
+        && data.keys().hasOnly(['name', 'site', 'host', 'port', 'protocol', 'username', 'usermanUrl', 'usermanVersion', 'isDefault', 'enabled', 'notes', 'updatedAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && (!('site' in data) || (data.site is string && data.site.size() <= 80))
+        && data.host is string && data.host.size() >= 1 && data.host.size() <= 160
+        && data.port is number && data.port >= 1 && data.port <= 65535
+        && data.protocol is string && data.protocol in ['api', 'api-ssl', 'rest-https', 'rest-http']
+        && data.username is string && data.username.size() >= 1 && data.username.size() <= 80
+        && data.usermanUrl is string && data.usermanUrl.size() <= 240
+        && data.usermanVersion is string && data.usermanVersion in ['auto', 'v7', 'v6']
+        && data.isDefault is bool
+        && data.enabled is bool
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 200))
+        && (!('updatedAt' in data) || data.updatedAt == request.time);
+    }
+
+    function isValidBillingInvoice(data) {
+      return data.keys().hasAll(['customerName', 'umUsername', 'amountEgp', 'paidAmountEgp', 'status', 'paymentMethod', 'dueDate', 'settledToAdmin', 'createdAt'])
+        && data.keys().hasOnly(['accessKey', 'customerName', 'phone', 'umUsername', 'packageName', 'amountEgp', 'paidAmountEgp', 'status', 'paymentMethod', 'referenceNumber', 'collectedByUid', 'collectedByName', 'collectorZone', 'settledToAdmin', 'settledAt', 'dueDate', 'paidAt', 'notes', 'createdAt', 'updatedAt'])
+        && (!('accessKey' in data) || data.accessKey == '' || isValidPortalKey(data.accessKey))
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
+        && data.umUsername is string && data.umUsername.size() >= 1 && data.umUsername.size() <= 80
+        && (!('packageName' in data) || (data.packageName is string && data.packageName.size() <= 80))
+        && data.amountEgp is number && data.amountEgp >= 0 && data.amountEgp <= 1000000
+        && data.paidAmountEgp is number && data.paidAmountEgp >= 0 && data.paidAmountEgp <= 1000000
+        && data.status is string && data.status in ['paid', 'partial', 'unpaid', 'overdue']
+        && data.paymentMethod is string && data.paymentMethod in ['cash', 'vodafone_cash', 'instapay', 'fawry', 'bank']
+        && (!('referenceNumber' in data) || (data.referenceNumber is string && data.referenceNumber.size() <= 80))
+        && (!('collectedByUid' in data) || (data.collectedByUid is string && data.collectedByUid.size() <= 128))
+        && (!('collectedByName' in data) || (data.collectedByName is string && data.collectedByName.size() <= 120))
+        && (!('collectorZone' in data) || (data.collectorZone is string && data.collectorZone.size() <= 80))
+        && data.settledToAdmin is bool
+        && (!('settledAt' in data) || isValidOptionalDateOrTimestamp(data.settledAt))
+        && isValidDateOrTimestamp(data.dueDate)
+        && (!('paidAt' in data) || isValidOptionalDateOrTimestamp(data.paidAt))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 300))
+        && isValidDateOrTimestamp(data.createdAt)
+        && (!('updatedAt' in data) || data.updatedAt == request.time || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidExpense(data) {
+      return data.keys().hasAll(['category', 'title', 'amountEgp', 'date', 'createdAt'])
+        && data.keys().hasOnly(['category', 'title', 'amountEgp', 'date', 'notes', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.category is string && data.category in ['bandwidth', 'electricity', 'tower_rent', 'maintenance', 'salaries', 'other']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.amountEgp is number && data.amountEgp >= 0 && data.amountEgp <= 10000000
+        && isValidDateOrTimestamp(data.date)
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 300))
+        && (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 160))
+        && isValidDateOrTimestamp(data.createdAt)
+        && (!('updatedAt' in data) || data.updatedAt == request.time || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidRenewalRequest(data) {
+      return data.keys().hasAll(['accessKey', 'customerName', 'umUsername', 'requestedProfile', 'amountEgp', 'paymentMethod', 'status', 'createdAt'])
+        && data.keys().hasOnly(['accessKey', 'customerName', 'phone', 'umUsername', 'requestedProfile', 'amountEgp', 'paymentMethod', 'paymentReference', 'receiptNote', 'status', 'reviewedBy', 'adminNote', 'createdAt', 'reviewedAt'])
+        && isValidPortalKey(data.accessKey)
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
+        && data.umUsername is string && data.umUsername.size() >= 1 && data.umUsername.size() <= 80
+        && data.requestedProfile is string && data.requestedProfile.size() >= 1 && data.requestedProfile.size() <= 80
+        && data.amountEgp is number && data.amountEgp >= 0 && data.amountEgp <= 1000000
+        && data.paymentMethod is string && data.paymentMethod in ['cash', 'vodafone_cash', 'instapay', 'fawry', 'bank']
+        && (!('paymentReference' in data) || (data.paymentReference is string && data.paymentReference.size() <= 80))
+        && (!('receiptNote' in data) || (data.receiptNote is string && data.receiptNote.size() <= 400))
+        && data.status is string && data.status in ['pending', 'approved', 'rejected']
+        && (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 160))
+        && (!('adminNote' in data) || (data.adminNote is string && data.adminNote.size() <= 300))
+        && isValidDateOrTimestamp(data.createdAt)
+        && (!('reviewedAt' in data) || isValidOptionalDateOrTimestamp(data.reviewedAt));
+    }
+
+    function isValidSupportTicket(data) {
+      return data.keys().hasAll(['accessKey', 'customerName', 'umUsername', 'category', 'description', 'status', 'createdAt'])
+        && data.keys().hasOnly(['accessKey', 'customerName', 'phone', 'umUsername', 'category', 'description', 'status', 'adminReply', 'assignedTo', 'createdAt', 'updatedAt'])
+        && isValidPortalKey(data.accessKey)
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
+        && data.umUsername is string && data.umUsername.size() >= 1 && data.umUsername.size() <= 80
+        && data.category is string && data.category in ['no_internet', 'slow_speed', 'wifi_change', 'billing', 'other']
+        && data.description is string && data.description.size() >= 2 && data.description.size() <= 500
+        && data.status is string && data.status in ['open', 'in_progress', 'resolved']
+        && (!('adminReply' in data) || (data.adminReply is string && data.adminReply.size() <= 500))
+        && (!('assignedTo' in data) || (data.assignedTo is string && data.assignedTo.size() <= 160))
+        && isValidDateOrTimestamp(data.createdAt)
+        && (!('updatedAt' in data) || data.updatedAt == request.time || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidAnnouncement(data) {
+      return data.keys().hasAll(['title', 'message', 'severity', 'active', 'createdAt'])
+        && data.keys().hasOnly(['title', 'message', 'severity', 'affectedSite', 'active', 'expiresAt', 'createdAt', 'updatedAt'])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 600
+        && data.severity is string && data.severity in ['info', 'warning', 'outage']
+        && (!('affectedSite' in data) || (data.affectedSite is string && data.affectedSite.size() <= 80))
+        && data.active is bool
+        && (!('expiresAt' in data) || (data.expiresAt is string && data.expiresAt.size() <= 64))
+        && isValidDateOrTimestamp(data.createdAt)
+        && (!('updatedAt' in data) || data.updatedAt == request.time || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidFcmToken(data) {
+      return data.keys().hasAll(['uid', 'token', 'platform', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'token', 'platform', 'updatedAt'])
+        && data.uid is string && data.uid == request.auth.uid && isValidId(data.uid)
+        && data.token is string && data.token.size() >= 1 && data.token.size() <= 512
+        && data.platform is string && data.platform in ['web', 'android', 'desktop']
+        && (data.updatedAt == request.time || (data.updatedAt is string && data.updatedAt.size() >= 1 && data.updatedAt.size() <= 64));
+    }
+
     // --- Collection Rules ---
 
     // Admin Invites (Admin-managed allowlist for additional Firebase admin accounts sharing the same network)
@@ -361,13 +539,13 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(uid);
     }
 
-    // Devices (Non-secret inventory: admin write, admin/viewer read)
+    // Devices (Non-secret inventory: admin write, admin/collector/viewer read)
     match /devices/{deviceId} {
       allow get: if isValidId(deviceId) && isAuthorizedReader();
       allow list: if isAuthorizedReader();
       allow create: if isSignedIn() && isValidId(deviceId) && isValidDevice(incoming()) && isAdmin();
       allow update: if isSignedIn() && isValidId(deviceId) && isValidDevice(incoming()) && isAdmin()
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'ip', 'type', 'role', 'site', 'parentId', 'pollMode', 'enabled', 'maintenanceMode', 'notes', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'ip', 'type', 'role', 'site', 'parentId', 'pollMode', 'enabled', 'maintenanceMode', 'notes', 'lat', 'lng', 'updatedAt']);
       allow delete: if isValidId(deviceId) && isAdmin();
     }
 
@@ -463,7 +641,7 @@ service cloud.firestore {
       allow list: if false;
       allow create: if isSignedIn() && docId == 'main' && isValidPortalConfig(incoming()) && isAdmin();
       allow update: if isSignedIn() && docId == 'main' && isValidPortalConfig(incoming()) && isAdmin()
-        && incoming().diff(existing()).affectedKeys().hasOnly(['wispName', 'supportPhone', 'routerHost', 'routerApiPort', 'usermanUrl', 'customerPortalUrl', 'defaultPasswordMode', 'defaultFixedPassword', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['wispName', 'supportPhone', 'routerHost', 'routerApiPort', 'usermanUrl', 'customerPortalUrl', 'defaultPasswordMode', 'defaultFixedPassword', 'vodafoneCashNumber', 'instapayHandle', 'fawryCode', 'whatsappSupportPhone', 'updatedAt']);
       allow delete: if false;
     }
 
@@ -474,7 +652,7 @@ service cloud.firestore {
       allow create: if isSignedIn() && isValidPortalKey(accessKey) && isValidPortalProfile(incoming(), accessKey) && isAdmin();
       allow update: if isSignedIn() && isValidPortalKey(accessKey) && isValidPortalProfile(incoming(), accessKey) && isAdmin()
         && incoming().accessKey == existing().accessKey
-        && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'phone', 'fullName', 'location', 'comment', 'umUsername', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'lastSyncedAt', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'phone', 'fullName', 'location', 'comment', 'umUsername', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'lat', 'lng', 'lastSyncedAt', 'updatedAt']);
       allow delete: if isValidPortalKey(accessKey) && isAdmin();
     }
 
@@ -525,6 +703,175 @@ service cloud.firestore {
       allow update: if isSignedIn() && docId == 'updates' && isValidAppUpdatePolicy(incoming()) && isAdmin()
         && incoming().diff(existing()).affectedKeys().hasOnly(['githubRepo', 'latestVersion', 'minSupportedVersion', 'forceUpdate', 'autoCheckGithub', 'autoDownload', 'enforceGithubLatest', 'releaseNotes', 'apkUrl', 'exeUrl', 'portableExeUrl', 'updatedBy', 'updatedAt']);
       allow delete: if false;
+    }
+
+    // Multi-Router MikroTik Inventory (NO plaintext passwords stored; staff read, admin write)
+    match /routerProfiles/{routerId} {
+      allow get: if isValidId(routerId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isSignedIn() && isValidId(routerId) && isValidRouterProfile(incoming()) && isAdmin();
+      allow update: if isSignedIn() && isValidId(routerId) && isValidRouterProfile(incoming()) && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'site', 'host', 'port', 'protocol', 'username', 'usermanUrl', 'usermanVersion', 'isDefault', 'enabled', 'notes', 'updatedAt']);
+      allow delete: if isValidId(routerId) && isAdmin();
+    }
+
+    // Subscriber Billing Invoices & Collector Custody (staff read/create/update; collectors restricted to unsettled self-attributed invoices; admin-only settle & delete)
+    match /billingInvoices/{invoiceId} {
+      allow get: if isValidId(invoiceId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isSignedIn() && isStaff() && isValidId(invoiceId) && isValidBillingInvoice(incoming()) && (
+        isAdmin() ||
+        (
+          isCollector()
+          && 'collectedByUid' in incoming()
+          && incoming().collectedByUid == request.auth.uid
+          && incoming().settledToAdmin == false
+          && !('settledAt' in incoming())
+        )
+      );
+      allow update: if isSignedIn() && isValidId(invoiceId) && isValidBillingInvoice(incoming())
+        && incoming().createdAt == existing().createdAt
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['accessKey', 'customerName', 'phone', 'umUsername', 'packageName', 'amountEgp', 'paidAmountEgp', 'status', 'paymentMethod', 'referenceNumber', 'collectedByUid', 'collectedByName', 'collectorZone', 'settledToAdmin', 'settledAt', 'dueDate', 'paidAt', 'notes', 'updatedAt'])
+          ) || (
+            isCollector()
+            && existing().settledToAdmin == false
+            && incoming().settledToAdmin == false
+            && !('settledAt' in incoming())
+            && 'collectedByUid' in incoming()
+            && incoming().collectedByUid == request.auth.uid
+            && (!('collectedByUid' in existing()) || existing().collectedByUid == '' || existing().collectedByUid == request.auth.uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['customerName', 'phone', 'packageName', 'amountEgp', 'paidAmountEgp', 'status', 'paymentMethod', 'referenceNumber', 'collectedByUid', 'collectedByName', 'collectorZone', 'dueDate', 'paidAt', 'notes', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(invoiceId) && isAdmin();
+    }
+
+    // Monthly Expenses Ledger (Verified admin-only)
+    match /expenses/{expenseId} {
+      allow get: if isValidId(expenseId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && isValidId(expenseId) && isValidExpense(incoming()) && isAdmin();
+      allow update: if isSignedIn() && isValidId(expenseId) && isValidExpense(incoming()) && isAdmin()
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'amountEgp', 'date', 'notes', 'createdBy', 'updatedAt']);
+      allow delete: if isValidId(expenseId) && isAdmin();
+    }
+
+    // Customer-Initiated Renewal Requests (Staff lists & reviews; enabled portal key holder creates & views/resubmits own scoped doc; admin deletes)
+    match /renewalRequests/{requestId} {
+      allow get: if isValidId(requestId) && (
+        isStaff() ||
+        (
+          isValidPortalKey(requestId)
+          && exists(/databases/$(database)/documents/portalProfiles/$(requestId))
+          && get(/databases/$(database)/documents/portalProfiles/$(requestId)).data.enabled == true
+          && (resource == null || existing().accessKey == requestId)
+        ) ||
+        (
+          resource != null
+          && isPortalKeyScopedId(requestId, existing().accessKey)
+          && exists(/databases/$(database)/documents/portalProfiles/$(existing().accessKey))
+          && get(/databases/$(database)/documents/portalProfiles/$(existing().accessKey)).data.enabled == true
+        )
+      );
+      allow list: if isStaff();
+      allow create: if isValidId(requestId)
+        && isValidRenewalRequest(incoming())
+        && incoming().status == 'pending'
+        && !('reviewedBy' in incoming())
+        && !('adminNote' in incoming())
+        && !('reviewedAt' in incoming())
+        && exists(/databases/$(database)/documents/portalProfiles/$(incoming().accessKey))
+        && get(/databases/$(database)/documents/portalProfiles/$(incoming().accessKey)).data.enabled == true
+        && incoming().umUsername == get(/databases/$(database)/documents/portalProfiles/$(incoming().accessKey)).data.umUsername;
+      allow update: if isValidId(requestId)
+        && isValidRenewalRequest(incoming())
+        && incoming().accessKey == existing().accessKey
+        && incoming().umUsername == existing().umUsername
+        && (
+          (
+            isStaff()
+            && incoming().createdAt == existing().createdAt
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'adminNote', 'reviewedAt'])
+          ) || (
+            isPortalKeyScopedId(requestId, existing().accessKey)
+            && incoming().status == 'pending'
+            && exists(/databases/$(database)/documents/portalProfiles/$(incoming().accessKey))
+            && get(/databases/$(database)/documents/portalProfiles/$(incoming().accessKey)).data.enabled == true
+            && incoming().diff(existing()).affectedKeys().hasOnly(['requestedProfile', 'amountEgp', 'paymentMethod', 'paymentReference', 'receiptNote', 'status', 'createdAt'])
+          )
+        );
+      allow delete: if isValidId(requestId) && isAdmin();
+    }
+
+    // Customer Trouble Tickets (Staff lists & responds; enabled portal key holder creates & views/updates own scoped ticket; admin deletes)
+    match /supportTickets/{ticketId} {
+      allow get: if isValidId(ticketId) && (
+        isStaff() ||
+        (
+          isValidPortalKey(ticketId)
+          && exists(/databases/$(database)/documents/portalProfiles/$(ticketId))
+          && get(/databases/$(database)/documents/portalProfiles/$(ticketId)).data.enabled == true
+          && (resource == null || existing().accessKey == ticketId)
+        ) ||
+        (
+          resource != null
+          && isPortalKeyScopedId(ticketId, existing().accessKey)
+          && exists(/databases/$(database)/documents/portalProfiles/$(existing().accessKey))
+          && get(/databases/$(database)/documents/portalProfiles/$(existing().accessKey)).data.enabled == true
+        )
+      );
+      allow list: if isStaff();
+      allow create: if isValidId(ticketId)
+        && isValidSupportTicket(incoming())
+        && incoming().status == 'open'
+        && !('adminReply' in incoming())
+        && !('assignedTo' in incoming())
+        && exists(/databases/$(database)/documents/portalProfiles/$(incoming().accessKey))
+        && get(/databases/$(database)/documents/portalProfiles/$(incoming().accessKey)).data.enabled == true
+        && incoming().umUsername == get(/databases/$(database)/documents/portalProfiles/$(incoming().accessKey)).data.umUsername;
+      allow update: if isValidId(ticketId)
+        && isValidSupportTicket(incoming())
+        && incoming().accessKey == existing().accessKey
+        && incoming().umUsername == existing().umUsername
+        && incoming().createdAt == existing().createdAt
+        && (
+          (
+            isStaff()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminReply', 'assignedTo', 'updatedAt'])
+          ) || (
+            isPortalKeyScopedId(ticketId, existing().accessKey)
+            && incoming().status == 'open'
+            && exists(/databases/$(database)/documents/portalProfiles/$(incoming().accessKey))
+            && get(/databases/$(database)/documents/portalProfiles/$(incoming().accessKey)).data.enabled == true
+            && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'description', 'status', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(ticketId) && isAdmin();
+    }
+
+    // Outage & Maintenance Announcements (Public get/list restricted strictly to active == true; staff reads all; admin writes)
+    match /announcements/{announcementId} {
+      allow get: if isValidId(announcementId) && (isStaff() || (resource != null && existing().active == true));
+      allow list: if isStaff() || resource.data.active == true;
+      allow create: if isSignedIn() && isValidId(announcementId) && isValidAnnouncement(incoming()) && isAdmin();
+      allow update: if isSignedIn() && isValidId(announcementId) && isValidAnnouncement(incoming()) && isAdmin()
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'message', 'severity', 'affectedSite', 'active', 'expiresAt', 'updatedAt']);
+      allow delete: if isValidId(announcementId) && isAdmin();
+    }
+
+    // Admin FCM Push Notification Tokens (Verified admin-only; uid strictly matches caller on create/update)
+    match /fcmTokens/{tokenId} {
+      allow get: if isValidId(tokenId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && isAdmin() && isValidId(tokenId) && isValidFcmToken(incoming());
+      allow update: if isSignedIn() && isAdmin() && isValidId(tokenId) && isValidFcmToken(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'token', 'platform', 'updatedAt']);
+      allow delete: if isSignedIn() && isAdmin() && isValidId(tokenId);
     }
   }
 }

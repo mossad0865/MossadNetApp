@@ -1,11 +1,14 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BarChart3,
   Bell,
   CornerUpLeft,
   CreditCard,
   HardDrive,
+  Headphones,
   LayoutDashboard,
   LogOut,
+  MapPin,
   Menu,
   Moon,
   Network,
@@ -17,6 +20,7 @@ import {
   Sun,
   UserCheck,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import { AppUpdateGate } from './components/AppUpdateGate';
@@ -24,6 +28,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginScreen } from './components/LoginScreen';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { NetWatchProvider, useNetWatch } from './context/NetWatchContext';
+import { WispOpsProvider, useWispOps } from './context/WispOpsContext';
 import {
   EXIT_CONFIRM_WINDOW_MS,
   isAdminVaultConfigured,
@@ -44,6 +49,9 @@ const AppUpdatesPage = lazy(() =>
 const BackupsPage = lazy(() =>
   import('./components/BackupsPage').then((m) => ({ default: m.BackupsPage }))
 );
+const BillingPage = lazy(() =>
+  import('./components/BillingPage').then((m) => ({ default: m.BillingPage }))
+);
 const ClientsPage = lazy(() =>
   import('./components/ClientsPage').then((m) => ({ default: m.ClientsPage }))
 );
@@ -56,14 +64,23 @@ const CustomerPortalView = lazy(() =>
 const DeviceDetailView = lazy(() =>
   import('./components/DeviceDetailView').then((m) => ({ default: m.DeviceDetailView }))
 );
+const GeoMapPage = lazy(() =>
+  import('./components/GeoMapPage').then((m) => ({ default: m.GeoMapPage }))
+);
 const MikrotikExplorerPage = lazy(() =>
   import('./components/MikrotikExplorerPage').then((m) => ({ default: m.MikrotikExplorerPage }))
 );
 const OverviewPage = lazy(() =>
   import('./components/OverviewPage').then((m) => ({ default: m.OverviewPage }))
 );
+const ReportsPage = lazy(() =>
+  import('./components/ReportsPage').then((m) => ({ default: m.ReportsPage }))
+);
 const SettingsPage = lazy(() =>
   import('./components/SettingsPage').then((m) => ({ default: m.SettingsPage }))
+);
+const TicketsRenewalsPage = lazy(() =>
+  import('./components/TicketsRenewalsPage').then((m) => ({ default: m.TicketsRenewalsPage }))
 );
 const TopologyPage = lazy(() =>
   import('./components/TopologyPage').then((m) => ({ default: m.TopologyPage }))
@@ -86,9 +103,13 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'setup', label: 'الإعداد والربط', shortLabel: 'الإعداد', icon: Sliders },
   { id: 'overview', label: 'نظرة عامة', shortLabel: 'الأجهزة', icon: LayoutDashboard },
+  { id: 'billing', label: 'الفواتير والتحصيل', shortLabel: 'التحصيل', icon: Wallet },
+  { id: 'tickets', label: 'الطلبات والدعم', shortLabel: 'الطلبات', icon: Headphones },
   { id: 'mikrotik', label: 'اتصال الميكروتيك', shortLabel: 'الميكروتيك', icon: Router },
   { id: 'userman', label: 'اليوزر مانجر', shortLabel: 'اليوزر مانجر', icon: CreditCard },
   { id: 'portal', label: 'بوابة العملاء', shortLabel: 'البوابة', icon: UserCheck },
+  { id: 'reports', label: 'التقارير الذكية', shortLabel: 'التقارير', icon: BarChart3 },
+  { id: 'geomap', label: 'الخريطة الجغرافية', shortLabel: 'GPS', icon: MapPin },
   { id: 'alerts', label: 'التنبيهات', icon: Bell },
   { id: 'clients', label: 'العملاء', icon: Users },
   { id: 'topology', label: 'خريطة الشبكة', icon: Network },
@@ -97,7 +118,7 @@ const NAV_ITEMS: Array<{
   { id: 'settings', label: 'الإعدادات', icon: Settings },
 ];
 
-const MOBILE_BOTTOM_TABS: ActiveTab[] = ['setup', 'overview', 'userman', 'portal'];
+const MOBILE_BOTTOM_TABS: ActiveTab[] = ['overview', 'billing', 'tickets', 'portal'];
 
 interface ExitGuardToastProps {
   visible: boolean;
@@ -176,6 +197,14 @@ const DashboardShell: React.FC = () => {
     adminVaultCloudLoaded,
     logout,
   } = useNetWatch();
+  const { renewalRequests, supportTickets } = useWispOps();
+
+  const pendingTicketsBadge = useMemo(
+    () =>
+      renewalRequests.filter((r) => r.status === 'pending').length +
+      supportTickets.filter((t) => t.status !== 'resolved').length,
+    [renewalRequests, supportTickets]
+  );
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
   const [tabHistory, setTabHistory] = useState<ActiveTab[]>([]);
@@ -449,6 +478,11 @@ const DashboardShell: React.FC = () => {
                     {activeAlertsCount}
                   </span>
                 )}
+                {item.id === 'tickets' && pendingTicketsBadge > 0 && (
+                  <span className="font-mono-num text-xs font-bold text-emerald-600 dark:text-emerald-400">
+                    {pendingTicketsBadge}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -460,7 +494,11 @@ const DashboardShell: React.FC = () => {
               {user?.displayName || user?.email}
             </div>
             <div className="text-slate-500 dark:text-slate-400">
-              {user?.role === 'admin' ? 'صلاحية: مدير (Admin)' : 'صلاحية: مشاهد (Viewer)'}
+              {user?.role === 'admin'
+                ? 'صلاحية: مدير (Admin)'
+                : user?.role === 'collector'
+                  ? `صلاحية: محصّل (Collector)${user.collectorZone ? ` · ${user.collectorZone}` : ''}`
+                  : 'صلاحية: مشاهد (Viewer)'}
               {mode === 'demo' ? ' · وضع تجريبي' : ''}
             </div>
           </div>
@@ -527,6 +565,11 @@ const DashboardShell: React.FC = () => {
                         {activeAlertsCount}
                       </span>
                     )}
+                    {item.id === 'tickets' && pendingTicketsBadge > 0 && (
+                      <span className="font-mono-num text-xs font-bold text-emerald-600 dark:text-emerald-400">
+                        {pendingTicketsBadge}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -588,12 +631,20 @@ const DashboardShell: React.FC = () => {
               <AdminSetupHubPage onNavigateTab={handleNavClick} />
             ) : activeTab === 'overview' ? (
               <OverviewPage onSelectDevice={handleOpenDevice} />
+            ) : activeTab === 'billing' ? (
+              <BillingPage />
+            ) : activeTab === 'tickets' ? (
+              <TicketsRenewalsPage />
             ) : activeTab === 'mikrotik' ? (
               <MikrotikExplorerPage />
             ) : activeTab === 'userman' ? (
               <UserManagerPage />
             ) : activeTab === 'portal' ? (
               <CustomerPortalAdminPage />
+            ) : activeTab === 'reports' ? (
+              <ReportsPage />
+            ) : activeTab === 'geomap' ? (
+              <GeoMapPage />
             ) : activeTab === 'alerts' ? (
               <AlertsPage onSelectDevice={handleOpenDevice} />
             ) : activeTab === 'clients' ? (
@@ -649,7 +700,7 @@ const DashboardShell: React.FC = () => {
         >
           <div className="relative">
             <Menu className="w-4 h-4 shrink-0" />
-            {activeAlertsCount > 0 && (
+            {(activeAlertsCount > 0 || pendingTicketsBadge > 0) && (
               <span className="absolute -top-1 -left-1.5 w-2 h-2 rounded-full bg-rose-500" />
             )}
           </div>
@@ -676,7 +727,9 @@ export default function App() {
   return (
     <ErrorBoundary>
       <NetWatchProvider>
-        <DashboardShell />
+        <WispOpsProvider>
+          <DashboardShell />
+        </WispOpsProvider>
       </NetWatchProvider>
     </ErrorBoundary>
   );
