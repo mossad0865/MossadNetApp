@@ -30,11 +30,16 @@ test('normalizeGithubRepo extracts owner/repo cleanly and rejects invalid inputs
   assert.equal(normalizeGithubRepo('singleword'), '');
 });
 
-test('sanitizeReleaseUrl enforces https-only URLs', () => {
+test('sanitizeReleaseUrl enforces https-only trusted GitHub URLs', () => {
   assert.equal(
     sanitizeReleaseUrl('https://github.com/mossad/mossad-net/releases/download/v1.2.0/Mossad-Net.apk'),
     'https://github.com/mossad/mossad-net/releases/download/v1.2.0/Mossad-Net.apk'
   );
+  assert.equal(
+    sanitizeReleaseUrl('https://objects.githubusercontent.com/github-production-release-asset/app.apk'),
+    'https://objects.githubusercontent.com/github-production-release-asset/app.apk'
+  );
+  assert.equal(sanitizeReleaseUrl('https://evil.example.com/Mossad-Net.apk'), '');
   assert.equal(sanitizeReleaseUrl('http://insecure.example.com/app.apk'), '');
   assert.equal(sanitizeReleaseUrl('javascript:alert(1)'), '');
 });

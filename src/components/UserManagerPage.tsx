@@ -32,6 +32,7 @@ import {
   type UserManUser,
 } from '../data/mikrotikDemo';
 import {
+  buildBackendApiHeaders,
   formatConnectionError,
   resolveApiBaseUrl,
   shouldUseDirectNativeNetwork,
@@ -272,10 +273,7 @@ export const UserManagerPage: React.FC = () => {
 
       const res = await fetch(`${apiBase}/api/userman/connect`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'NetWatch',
-        },
+        headers: await buildBackendApiHeaders(),
         body: JSON.stringify({
           url: url.trim(),
           version,
@@ -367,11 +365,9 @@ export const UserManagerPage: React.FC = () => {
       }
       const res = await fetch(`${apiBase}/api/userman/data`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'NetWatch',
+        headers: await buildBackendApiHeaders({
           Authorization: `Bearer ${sessionToken}`,
-        },
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'تعذر تحديث بيانات اليوزر مانجر.');
@@ -386,13 +382,12 @@ export const UserManagerPage: React.FC = () => {
 
   const handleDisconnect = () => {
     if (!isDemoSession && !nativeSession && sessionToken) {
-      fetch(`${apiBase}/api/userman/disconnect`, {
-        method: 'POST',
-        headers: {
-          'X-Requested-With': 'NetWatch',
-          Authorization: `Bearer ${sessionToken}`,
-        },
-      }).catch(() => undefined);
+      void buildBackendApiHeaders({ Authorization: `Bearer ${sessionToken}` }).then((headers) =>
+        fetch(`${apiBase}/api/userman/disconnect`, {
+          method: 'POST',
+          headers,
+        }).catch(() => undefined)
+      );
     }
     setNativeSession(null);
     setSessionToken(null);
@@ -642,11 +637,9 @@ export const UserManagerPage: React.FC = () => {
       if (!sessionToken) return {};
       const res = await fetch(`${apiBase}/api/userman/action`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'NetWatch',
+        headers: await buildBackendApiHeaders({
           Authorization: `Bearer ${sessionToken}`,
-        },
+        }),
         body: JSON.stringify({ action, params }),
       });
       const data = await res.json();

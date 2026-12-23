@@ -70,11 +70,14 @@ class MikroTikBackupManager:
             # Optional binary backup
             if include_binary:
                 remote_name = f"netwatch_{stamp}"
-                ssh.exec_command(f"/system backup save name={remote_name}")
+                remote_file = f"{remote_name}.backup"
+                _, b_stdout, _ = ssh.exec_command(f"/system backup save name={remote_name}")
+                # Wait for RouterOS to finish writing the .backup file before SFTP download
+                b_stdout.channel.recv_exit_status()
                 sftp = ssh.open_sftp()
                 try:
                     local_bin = dev_dir / f"{name}_{stamp}.backup"
-                    sftp.get(f"{remote_name}.backup", str(local_bin))
+                    sftp.get(remote_file, str(local_bin))
                     saved_meta.append(
                         {
                             "deviceId": device["id"],
@@ -85,6 +88,10 @@ class MikroTikBackupManager:
                             "sizeBytes": local_bin.stat().st_size,
                         }
                     )
+                    try:
+                        sftp.remove(remote_file)
+                    except OSError:
+                        pass
                 finally:
                     sftp.close()
 

@@ -102,7 +102,32 @@ export function applyExplicitLogoutToSavedAuth(prev: SavedAuthState): SavedAuthS
 }
 
 /**
- * Loads remembered login credentials synchronously from localStorage (fast UI prefill).
+ * Strips all plaintext passwords and disables auto-login before writing non-secret
+ * UI hints to browser `localStorage` (prevents plaintext credential exposure on Web/Desktop/Android).
+ * Full auto-login credentials are ONLY persisted in OS-encrypted native storage
+ * (Windows DPAPI or Android Keystore AES-GCM).
+ */
+export function stripPasswordsForLocalStorage(state: SavedAuthState): SavedAuthState {
+  const clean = sanitizeSavedAuthState(state);
+  return {
+    lastTab: clean.lastTab,
+    admin: {
+      email: clean.admin.email,
+      password: '',
+      remember: clean.admin.remember,
+      autoLogin: false,
+    },
+    customer: {
+      identifier: clean.customer.identifier,
+      password: '',
+      remember: clean.customer.remember,
+      autoLogin: false,
+    },
+  };
+}
+
+/**
+ * Loads remembered login hints synchronously from localStorage (non-secret prefill only).
  */
 export function loadSavedAuthSync(): SavedAuthState {
   if (typeof window === 'undefined' || !window.localStorage) {
@@ -111,17 +136,17 @@ export function loadSavedAuthSync(): SavedAuthState {
   try {
     const raw = window.localStorage.getItem(SAVED_AUTH_LOCAL_KEY);
     if (!raw) return sanitizeSavedAuthState(null);
-    return sanitizeSavedAuthState(JSON.parse(raw));
+    return stripPasswordsForLocalStorage(sanitizeSavedAuthState(JSON.parse(raw)));
   } catch {
     return sanitizeSavedAuthState(null);
   }
 }
 
 /**
- * Loads remembered login state from the strongest persistent store on the current device:
+ * Loads remembered login state from the strongest encrypted store on the current device:
  * 1) Windows Desktop EXE: DPAPI-encrypted `%APPDATA%\Mossad Net\saved-auth.dat`
- * 2) Android Native APK: Private `SharedPreferences` (survives WebView cache clear)
- * 3) Web / fallback: `localStorage`
+ * 2) Android Native APK: Android Keystore AES-GCM encrypted `SharedPreferences`
+ * 3) Web / fallback: non-secret hints only from `localStorage` (Firebase Auth persists its own session in IndexedDB)
  */
 export async function loadSavedAuth(): Promise<SavedAuthState> {
   // 1) Windows Desktop Electron (DPAPI encrypted)
@@ -131,7 +156,10 @@ export async function loadSavedAuth(): Promise<SavedAuthState> {
       if (fromDisk && typeof fromDisk === 'object') {
         const clean = sanitizeSavedAuthState(fromDisk);
         try {
-          window.localStorage.setItem(SAVED_AUTH_LOCAL_KEY, JSON.stringify(clean));
+          window.localStorage.setItem(
+            SAVED_AUTH_LOCAL_KEY,
+            JSON.stringify(stripPasswordsForLocalStorage(clean))
+          );
         } catch {
           // ignore
         }
@@ -142,14 +170,17 @@ export async function loadSavedAuth(): Promise<SavedAuthState> {
     }
   }
 
-  // 2) Android Native SharedPreferences
+  // 2) Android Native Encrypted SharedPreferences
   if (isNativeAndroidNetworkAvailable() && typeof MousaadNetwork.getAuthStorage === 'function') {
     try {
       const res = await MousaadNetwork.getAuthStorage({ key: NATIVE_AUTH_PREF_KEY });
       if (res && typeof res.value === 'string' && res.value.trim()) {
         const clean = sanitizeSavedAuthState(JSON.parse(res.value));
         try {
-          window.localStorage.setItem(SAVED_AUTH_LOCAL_KEY, JSON.stringify(clean));
+          window.localStorage.setItem(
+            SAVED_AUTH_LOCAL_KEY,
+            JSON.stringify(stripPasswordsForLocalStorage(clean))
+          );
         } catch {
           // ignore
         }
@@ -160,20 +191,23 @@ export async function loadSavedAuth(): Promise<SavedAuthState> {
     }
   }
 
-  // 3) LocalStorage fallback
+  // 3) LocalStorage fallback (non-secret hints only)
   return loadSavedAuthSync();
 }
 
 /**
- * Saves remembered login state across localStorage AND native OS storage
- * (Windows DPAPI file on PC, Android SharedPreferences on phone).
+ * Saves remembered login state safely:
+ * - Only non-secret email/phone hints are written to browser `localStorage` (passwords stripped).
+ * - Full credentials (when remember=true) are stored ONLY in OS-encrypted native storage
+ *   (Windows DPAPI on PC, Android Keystore AES-GCM on phone).
  */
 export async function persistSavedAuth(next: SavedAuthState): Promise<SavedAuthState> {
   const clean = sanitizeSavedAuthState(next);
+  const localHints = stripPasswordsForLocalStorage(clean);
 
   if (typeof window !== 'undefined' && window.localStorage) {
     try {
-      window.localStorage.setItem(SAVED_AUTH_LOCAL_KEY, JSON.stringify(clean));
+      window.localStorage.setItem(SAVED_AUTH_LOCAL_KEY, JSON.stringify(localHints));
     } catch {
       // ignore quota errors
     }

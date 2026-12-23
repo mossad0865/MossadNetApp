@@ -12,7 +12,7 @@ export type CommandType =
   | 'backup_now'
   | 'reboot_device';
 export type CommandStatus = 'pending' | 'running' | 'done' | 'failed';
-export type UserRole = 'admin' | 'viewer';
+export type UserRole = 'admin' | 'viewer' | 'pending';
 export type MetricRange = '1h' | '24h' | '7d';
 
 export interface UserProfile {

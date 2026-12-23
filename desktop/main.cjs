@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const https = require('node:https');
 const os = require('node:os');
@@ -38,6 +39,25 @@ function getSavedAuthFilePath() {
   return path.join(app.getPath('userData'), 'saved-auth.dat');
 }
 
+function stripPasswordsFromAuthPayload(payload) {
+  const obj = payload && typeof payload === 'object' ? payload : {};
+  return {
+    lastTab: obj.lastTab === 'admin' ? 'admin' : 'customer',
+    admin: {
+      email: obj.admin && typeof obj.admin.email === 'string' ? obj.admin.email : '',
+      password: '',
+      remember: Boolean(obj.admin && obj.admin.remember),
+      autoLogin: false,
+    },
+    customer: {
+      identifier: obj.customer && typeof obj.customer.identifier === 'string' ? obj.customer.identifier : '',
+      password: '',
+      remember: Boolean(obj.customer && obj.customer.remember),
+      autoLogin: false,
+    },
+  };
+}
+
 function readSavedAuthFile() {
   try {
     const file = getSavedAuthFilePath();
@@ -52,7 +72,7 @@ function readSavedAuthFile() {
       return JSON.parse(decrypted);
     }
     const decoded = Buffer.from(envelope.data, 'base64').toString('utf8');
-    return JSON.parse(decoded);
+    return stripPasswordsFromAuthPayload(JSON.parse(decoded));
   } catch {
     return null;
   }
@@ -60,14 +80,16 @@ function readSavedAuthFile() {
 
 function writeSavedAuthFile(payload) {
   try {
-    const json = JSON.stringify(payload || {});
     fs.mkdirSync(app.getPath('userData'), { recursive: true });
     let envelope;
     if (safeStorage && safeStorage.isEncryptionAvailable()) {
+      const json = JSON.stringify(payload || {});
       const encryptedBuf = safeStorage.encryptString(json);
       envelope = { enc: 'dpapi', data: encryptedBuf.toString('base64') };
     } else {
-      envelope = { enc: 'b64', data: Buffer.from(json, 'utf8').toString('base64') };
+      // Never write plaintext passwords when OS encryption (DPAPI) is unavailable
+      const strippedJson = JSON.stringify(stripPasswordsFromAuthPayload(payload));
+      envelope = { enc: 'hints', data: Buffer.from(strippedJson, 'utf8').toString('base64') };
     }
     fs.writeFileSync(getSavedAuthFilePath(), JSON.stringify(envelope), 'utf8');
     return { ok: true };
@@ -228,14 +250,42 @@ if (!gotLock) {
   });
 }
 
-function downloadHttpsFile(urlStr, destPath, onProgress, maxRedirects = 7) {
+const TRUSTED_UPDATE_HOSTS = new Set([
+  'github.com',
+  'www.github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'github-releases.githubusercontent.com',
+]);
+
+function isTrustedUpdateUrl(urlStr) {
+  if (typeof urlStr !== 'string') return false;
+  try {
+    const parsed = new URL(urlStr.trim());
+    return parsed.protocol === 'https:' && TRUSTED_UPDATE_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function downloadHttpsFile(urlStr, destPath, onProgress, expectedSha256 = '', maxRedirects = 7) {
   return new Promise((resolve, reject) => {
-    if (typeof urlStr !== 'string' || !urlStr.toLowerCase().startsWith('https://')) {
-      reject(new Error('رابط التحديث يجب أن يبدأ بـ https:// فقط.'));
+    if (!isTrustedUpdateUrl(urlStr)) {
+      reject(new Error('رابط التحديث يجب أن يكون HTTPS من نطاقات GitHub الموثوقة فقط.'));
       return;
     }
 
+    const cleanExpectedSha =
+      typeof expectedSha256 === 'string' && /^[a-f0-9]{64}$/i.test(expectedSha256.trim())
+        ? expectedSha256.trim().toLowerCase()
+        : '';
+
     const requestNext = (currentUrl, redirectsLeft) => {
+      if (!isTrustedUpdateUrl(currentUrl)) {
+        reject(new Error('تم رفض رابط أو إعادة توجيه خارج نطاقات GitHub الموثوقة.'));
+        return;
+      }
+
       const req = https.get(
         currentUrl,
         {
@@ -250,8 +300,8 @@ function downloadHttpsFile(urlStr, destPath, onProgress, maxRedirects = 7) {
           if ([301, 302, 303, 307, 308].includes(status)) {
             const loc = res.headers.location;
             res.resume();
-            if (!loc || !String(loc).toLowerCase().startsWith('https://')) {
-              reject(new Error('تم رفض إعادة توجيه غير آمنة أثناء تنزيل التحديث.'));
+            if (!loc || !isTrustedUpdateUrl(String(loc))) {
+              reject(new Error('تم رفض إعادة توجيه غير آمنة أو خارج GitHub أثناء تنزيل التحديث.'));
               return;
             }
             if (redirectsLeft <= 0) {
@@ -270,9 +320,11 @@ function downloadHttpsFile(urlStr, destPath, onProgress, maxRedirects = 7) {
 
           const totalBytes = Number.parseInt(String(res.headers['content-length'] || '0'), 10) || 0;
           let downloadedBytes = 0;
+          let headerBytes = Buffer.alloc(0);
           let checkedPeHeader = false;
           let lastEmit = 0;
           let lastPct = -1;
+          const sha256 = crypto.createHash('sha256');
 
           const out = fs.createWriteStream(destPath);
           const fail = (err) => {
@@ -286,15 +338,19 @@ function downloadHttpsFile(urlStr, destPath, onProgress, maxRedirects = 7) {
           };
 
           res.on('data', (chunk) => {
-            if (!checkedPeHeader && chunk.length >= 2) {
-              // Windows PE executables start with 'MZ' (0x4D 0x5A)
-              if (chunk[0] !== 0x4d || chunk[1] !== 0x5a) {
-                res.destroy();
-                fail(new Error('الملف الذي تم تنزيله ليس ملف تشغيل Windows EXE صالحاً.'));
-                return;
+            if (!checkedPeHeader) {
+              headerBytes = Buffer.concat([headerBytes, chunk]);
+              if (headerBytes.length >= 2) {
+                // Windows PE executables start with 'MZ' (0x4D 0x5A)
+                if (headerBytes[0] !== 0x4d || headerBytes[1] !== 0x5a) {
+                  res.destroy();
+                  fail(new Error('الملف الذي تم تنزيله ليس ملف تشغيل Windows EXE صالحاً.'));
+                  return;
+                }
+                checkedPeHeader = true;
               }
-              checkedPeHeader = true;
             }
+            sha256.update(chunk);
             downloadedBytes += chunk.length;
             const now = Date.now();
             const percent =
@@ -310,9 +366,16 @@ function downloadHttpsFile(urlStr, destPath, onProgress, maxRedirects = 7) {
           out.on('error', fail);
           out.on('finish', () => {
             out.close(() => {
-              if (downloadedBytes < 1024 * 256) {
+              if (downloadedBytes < 1024 * 256 || !checkedPeHeader) {
                 fail(new Error('حجم ملف التحديث غير مكتمل.'));
                 return;
+              }
+              if (cleanExpectedSha) {
+                const actualSha = sha256.digest('hex').toLowerCase();
+                if (actualSha !== cleanExpectedSha) {
+                  fail(new Error('فشل التحقق من سلامة ملف التحديث (عدم تطابق SHA-256).'));
+                  return;
+                }
               }
               if (onProgress) onProgress({ percent: 100, downloadedBytes, totalBytes: downloadedBytes });
               resolve(destPath);
@@ -344,8 +407,9 @@ function registerDesktopUpdateIpc() {
   ipcMain.handle('mossad:download-and-install-update', async (_event, payload) => {
     const rawUrl = payload && typeof payload.url === 'string' ? payload.url.trim() : '';
     const rawVer = payload && typeof payload.version === 'string' ? payload.version.replace(/[^0-9.]/g, '') : 'latest';
+    const expectedSha256 = payload && typeof payload.sha256 === 'string' ? payload.sha256.trim() : '';
     const isPortable = Boolean(process.env.PORTABLE_EXECUTABLE_FILE);
-    const updatesDir = path.join(os.tmpdir(), 'mossad-net-updates');
+    const updatesDir = path.join(app.getPath('userData'), 'updates');
     fs.mkdirSync(updatesDir, { recursive: true });
 
     const fileName = isPortable
@@ -353,29 +417,37 @@ function registerDesktopUpdateIpc() {
       : `Mossad-Net-Setup-${rawVer || 'latest'}.exe`;
     const destPath = path.join(updatesDir, fileName);
 
-    await downloadHttpsFile(rawUrl, destPath, (prog) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('mossad:update-progress', prog);
-      }
-    });
+    await downloadHttpsFile(
+      rawUrl,
+      destPath,
+      (prog) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('mossad:update-progress', prog);
+        }
+      },
+      expectedSha256
+    );
 
-    const helperBat = path.join(updatesDir, `apply-update-${Date.now()}.cmd`);
+    const safeCmdPath = (p) => String(p).replace(/[%"]/g, '');
+    const helperBat = path.join(updatesDir, `apply-update-${crypto.randomBytes(6).toString('hex')}.cmd`);
     if (isPortable && process.env.PORTABLE_EXECUTABLE_FILE) {
-      const targetExe = process.env.PORTABLE_EXECUTABLE_FILE;
+      const targetExe = safeCmdPath(process.env.PORTABLE_EXECUTABLE_FILE);
+      const safeDest = safeCmdPath(destPath);
       const script = [
         '@echo off',
         'ping 127.0.0.1 -n 3 >nul',
-        `copy /Y "${destPath}" "${targetExe}" >nul`,
+        `copy /Y "${safeDest}" "${targetExe}" >nul`,
         `start "" "${targetExe}"`,
-        `del /F /Q "${destPath}" >nul 2>&1`,
+        `del /F /Q "${safeDest}" >nul 2>&1`,
         'del "%~f0" >nul 2>&1',
       ].join('\r\n');
       fs.writeFileSync(helperBat, script, 'utf8');
     } else {
+      const safeDest = safeCmdPath(destPath);
       const script = [
         '@echo off',
         'ping 127.0.0.1 -n 3 >nul',
-        `start "" "${destPath}"`,
+        `start "" "${safeDest}"`,
         'del "%~f0" >nul 2>&1',
       ].join('\r\n');
       fs.writeFileSync(helperBat, script, 'utf8');

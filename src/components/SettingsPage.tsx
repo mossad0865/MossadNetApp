@@ -432,10 +432,16 @@ export const SettingsPage: React.FC = () => {
                             className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                               member.role === 'admin'
                                 ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
-                                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                                : member.role === 'pending'
+                                  ? 'bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300'
+                                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                             }`}
                           >
-                            {member.role === 'admin' ? 'مدير (Admin)' : 'مشاهد (Viewer)'}
+                            {member.role === 'admin'
+                              ? 'مدير (Admin)'
+                              : member.role === 'pending'
+                                ? 'بانتظار الموافقة (Pending)'
+                                : 'مشاهد (Viewer)'}
                           </span>
                         </div>
                         <div className="text-[11px] font-mono-num text-slate-500" dir="ltr">
@@ -443,22 +449,37 @@ export const SettingsPage: React.FC = () => {
                         </div>
                       </div>
                       {!isSelf && (
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const nextRole = member.role === 'admin' ? 'viewer' : 'admin';
-                            await setTeamUserRole(member.uid, nextRole);
-                            setNotice(
-                              nextRole === 'admin'
-                                ? `تمت ترقية ${member.email} إلى مدير شبكة مشترك.`
-                                : `تم تحويل ${member.email} إلى صلاحية مشاهد فقط.`
-                            );
-                          }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold cursor-pointer"
-                        >
-                          <UserCheck className="w-3.5 h-3.5 text-sky-500" />
-                          {member.role === 'admin' ? 'تحويل لمشاهد' : 'ترقية لمدير'}
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          {member.role === 'pending' && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await setTeamUserRole(member.uid, 'viewer');
+                                setNotice(`تمت الموافقة على ${member.email} بصلاحية مشاهد (Viewer).`);
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950 font-semibold cursor-pointer"
+                            >
+                              <UserCheck className="w-3.5 h-3.5" />
+                              موافقة كمشاهد
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const nextRole = member.role === 'admin' ? 'viewer' : 'admin';
+                              await setTeamUserRole(member.uid, nextRole);
+                              setNotice(
+                                nextRole === 'admin'
+                                  ? `تمت ترقية ${member.email} إلى مدير شبكة مشترك.`
+                                  : `تم تحويل ${member.email} إلى صلاحية مشاهد فقط.`
+                              );
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold cursor-pointer"
+                          >
+                            <UserCheck className="w-3.5 h-3.5 text-sky-500" />
+                            {member.role === 'admin' ? 'تحويل لمشاهد' : 'ترقية لمدير'}
+                          </button>
+                        </div>
                       )}
                     </div>
                   );

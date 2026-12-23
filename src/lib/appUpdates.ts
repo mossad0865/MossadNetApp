@@ -129,8 +129,18 @@ export function normalizeGithubRepo(raw: unknown): string {
   return candidate;
 }
 
+const TRUSTED_RELEASE_HOSTS: ReadonlySet<string> = new Set([
+  'github.com',
+  'www.github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'github-releases.githubusercontent.com',
+  'codeload.github.com',
+]);
+
 /**
- * Strictly validates release download URLs: only allows HTTPS URLs (blocks javascript:, file:, http:, etc.).
+ * Strictly validates release download URLs: only allows HTTPS URLs on trusted GitHub hosts
+ * (blocks javascript:, file:, http:, and untrusted third-party domains).
  */
 export function sanitizeReleaseUrl(raw: unknown): string {
   const trimmed = String(raw ?? '').trim();
@@ -138,6 +148,7 @@ export function sanitizeReleaseUrl(raw: unknown): string {
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:') return '';
+    if (!TRUSTED_RELEASE_HOSTS.has(parsed.hostname.toLowerCase())) return '';
     return parsed.toString();
   } catch {
     return '';

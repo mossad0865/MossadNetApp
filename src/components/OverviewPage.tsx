@@ -33,7 +33,7 @@ import {
   formatUptime,
 } from '../utils/metrics';
 import { isNativeAndroidNetworkAvailable, nativeProbeDevice } from '../lib/nativeBridge';
-import { formatConnectionError } from '../lib/apiBase';
+import { buildBackendApiHeaders, formatConnectionError } from '../lib/apiBase';
 import { DeviceFormModal } from './DeviceFormModal';
 import { NetworkScannerModal } from './NetworkScannerModal';
 import { CpeAccessModal } from './CpeAccessModal';
@@ -143,10 +143,7 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
               } else {
                 const res = await fetch('/api/network/probe', {
                   method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    'X-Requested-With': 'NetWatch',
-                  },
+                  headers: await buildBackendApiHeaders(),
                   body: JSON.stringify({ host: dev.ip }),
                 });
                 const data = await res.json();

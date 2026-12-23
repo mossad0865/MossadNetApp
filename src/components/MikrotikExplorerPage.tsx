@@ -34,6 +34,7 @@ import {
 } from '../data/mikrotikDemo';
 import { useNetWatch } from '../context/NetWatchContext';
 import {
+  buildBackendApiHeaders,
   formatConnectionError,
   resolveApiBaseUrl,
   shouldUseDirectNativeNetwork,
@@ -186,10 +187,7 @@ export const MikrotikExplorerPage: React.FC = () => {
 
       const res = await fetch(`${apiBase}/api/mikrotik/connect`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'NetWatch',
-        },
+        headers: await buildBackendApiHeaders(),
         body: JSON.stringify({
           host: host.trim(),
           port: targetPort,
@@ -289,11 +287,9 @@ export const MikrotikExplorerPage: React.FC = () => {
       }
       const res = await fetch(`${apiBase}/api/mikrotik/snapshot`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'NetWatch',
+        headers: await buildBackendApiHeaders({
           Authorization: `Bearer ${sessionToken}`,
-        },
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'تعذر تحديث البيانات.');
@@ -316,13 +312,12 @@ export const MikrotikExplorerPage: React.FC = () => {
 
   const handleDisconnect = async () => {
     if (!isDemoSession && !nativeConfig && sessionToken) {
-      fetch(`${apiBase}/api/mikrotik/disconnect`, {
-        method: 'POST',
-        headers: {
-          'X-Requested-With': 'NetWatch',
-          Authorization: `Bearer ${sessionToken}`,
-        },
-      }).catch(() => undefined);
+      void buildBackendApiHeaders({ Authorization: `Bearer ${sessionToken}` }).then((headers) =>
+        fetch(`${apiBase}/api/mikrotik/disconnect`, {
+          method: 'POST',
+          headers,
+        }).catch(() => undefined)
+      );
     }
     setAutoRefresh(false);
     setNativeConfig(null);
@@ -439,11 +434,9 @@ export const MikrotikExplorerPage: React.FC = () => {
       if (!sessionToken) return;
       const res = await fetch(`${apiBase}/api/mikrotik/action`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'NetWatch',
+        headers: await buildBackendApiHeaders({
           Authorization: `Bearer ${sessionToken}`,
-        },
+        }),
         body: JSON.stringify({ action, params }),
       });
       const data = await res.json();

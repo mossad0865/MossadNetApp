@@ -1,6 +1,6 @@
 import type { LocalAdminVault } from './adminVault';
 import { isAdminVaultConfigured } from './adminVault';
-import { resolveApiBaseUrl, shouldUseDirectNativeNetwork } from './apiBase';
+import { buildBackendApiHeaders, resolveApiBaseUrl, shouldUseDirectNativeNetwork } from './apiBase';
 import {
   nativeConnectUserManager,
   nativeSyncSubscribersToUserManager,
@@ -135,10 +135,7 @@ export async function pushSubscribersToMikrotikUserManager(
     const apiBase = resolveApiBaseUrl(false, '');
     const res = await fetch(`${apiBase}/api/userman/sync-subscribers`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'NetWatch',
-      },
+      headers: await buildBackendApiHeaders(),
       body: JSON.stringify({
         url: cfgRes.url,
         version: cfgRes.version,
@@ -243,10 +240,7 @@ export async function pullUserManagerSnapshot(
       const apiBase = resolveApiBaseUrl(false, '');
       const res = await fetch(`${apiBase}/api/userman/connect`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'NetWatch',
-        },
+        headers: await buildBackendApiHeaders(),
         signal: controller.signal,
         body: JSON.stringify({
           url: cfgRes.url,

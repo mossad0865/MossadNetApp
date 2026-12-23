@@ -10,8 +10,10 @@ import {
 import {
   classifyIpAddress,
   EphemeralSessionStore,
+  FixedWindowRateLimiter,
   generateVoucherCodes,
   parseUserManagerUrl,
+  validatePrivateSubnetPrefix,
   validateTargetHost,
 } from './security.ts';
 
@@ -113,4 +115,30 @@ test('Voucher generator produces unique prefixed codes', () => {
     assert.equal(c.username.length, 11);
     assert.ok(c.password.length >= 4);
   }
+});
+
+test('validatePrivateSubnetPrefix allows RFC1918/CGNAT /24 prefixes and blocks loopback, metadata, public, and invalid octets', () => {
+  assert.deepEqual(validatePrivateSubnetPrefix('192.168.88'), { ok: true, prefix: '192.168.88' });
+  assert.deepEqual(validatePrivateSubnetPrefix('10.0.1.'), { ok: true, prefix: '10.0.1' });
+  assert.deepEqual(validatePrivateSubnetPrefix('172.16.5'), { ok: true, prefix: '172.16.5' });
+  assert.deepEqual(validatePrivateSubnetPrefix('100.64.10'), { ok: true, prefix: '100.64.10' });
+
+  assert.equal(validatePrivateSubnetPrefix('127.0.0').ok, false);
+  assert.equal(validatePrivateSubnetPrefix('169.254.169').ok, false);
+  assert.equal(validatePrivateSubnetPrefix('8.8.8').ok, false);
+  assert.equal(validatePrivateSubnetPrefix('192.168.999').ok, false);
+  assert.equal(validatePrivateSubnetPrefix('192.168').ok, false);
+});
+
+test('FixedWindowRateLimiter throttles requests exceeding window cap and resets after window', () => {
+  const limiter = new FixedWindowRateLimiter(10_000, 2, 100);
+  assert.equal(limiter.allow('ip1', 1000).allowed, true);
+  assert.equal(limiter.allow('ip1', 2000).allowed, true);
+  const blocked = limiter.allow('ip1', 3000);
+  assert.equal(blocked.allowed, false);
+  assert.ok(blocked.retryAfterSec >= 1);
+  // Different IP still allowed
+  assert.equal(limiter.allow('ip2', 3000).allowed, true);
+  // Original IP resets after window expires
+  assert.equal(limiter.allow('ip1', 12000).allowed, true);
 });

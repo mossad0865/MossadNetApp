@@ -1,7 +1,7 @@
 {
-  "name": "react-example",
+  "name": "mossad-net-app",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
+    "lint:rules": "eslint firestore.rules",
     "test": "tsx --test server/mikrotikProtocol.test.ts server/mikrotikIntegration.test.ts src/utils/metrics.test.ts src/lib/customerPortal.test.ts src/lib/adminVault.test.ts src/lib/customerSync.test.ts src/lib/dedup.test.ts src/lib/usermanMeta.test.ts src/lib/appUpdates.test.ts src/lib/cloudSync.test.ts src/lib/autoSyncEngine.test.ts src/lib/authPersistence.test.ts scripts/androidSigning.test.ts scripts/win7Desktop.test.ts",
     "android:sync": "npm run build && (test -d android || npx cap add android) && node scripts/configure-android.mjs && npx cap sync android",
     "android:apk": "npm run android:sync && ANDROID_KEYSTORE_FILE=\"${ANDROID_KEYSTORE_FILE:-$PWD/android-signing/mossad-net.p12}\" ANDROID_KEYSTORE_PASSWORD=\"${ANDROID_KEYSTORE_PASSWORD:-android}\" ANDROID_KEY_ALIAS=\"${ANDROID_KEY_ALIAS:-mossadnet}\" ANDROID_KEY_PASSWORD=\"${ANDROID_KEY_PASSWORD:-android}\" sh -c 'cd android && chmod +x gradlew && ./gradlew assembleRelease'",
@@ -18,15 +19,9 @@
   },
   "dependencies": {
     "@capacitor/android": "8.7.1",
-    "@capacitor/cli": "8.7.1",
     "@capacitor/core": "8.7.1",
-    "@firebase/eslint-plugin-security-rules": "^0.0.2",
-    "@google/genai": "^2.4.0",
-    "@tailwindcss/vite": "^4.3.3",
-    "@vitejs/plugin-react": "^6.1.1",
     "@xyflow/react": "^13.1.0",
     "dotenv": "^17.2.3",
-    "eslint": "^10.17.0",
     "express": "^4.21.2",
     "firebase": "^13.5.0",
     "lucide-react": "^0.546.0",
@@ -34,19 +29,24 @@
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "react-is": "^19.0.0",
-    "recharts": "^3.11.3",
-    "vite": "^8.3.0",
-    "vite-plugin-pwa": "^2.0.0"
+    "recharts": "^3.11.3"
   },
   "devDependencies": {
+    "@capacitor/cli": "8.7.1",
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.1",
     "autoprefixer": "^10.4.21",
     "esbuild": "^0.28.0",
+    "eslint": "^10.17.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "vite": "^8.3.0",
+    "vite-plugin-pwa": "^2.0.0"
   }
 }

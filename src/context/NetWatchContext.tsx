@@ -237,7 +237,6 @@ function serializePortalProfileForFirestore(
     phone: (p.phone || '').trim().slice(0, 32),
     fullName: (p.fullName || p.umUsername || 'مشترك').trim().slice(0, 120) || 'مشترك',
     umUsername: (p.umUsername || 'user').trim().slice(0, 80) || 'user',
-    umPassword: (p.umPassword || '').trim().slice(0, 80),
     portalUrl: sanitizePortalUrl(p.portalUrl || config.customerPortalUrl).slice(0, 200),
     profile: (p.profile || '').trim().slice(0, 80),
     rateLimit: (p.rateLimit || '').trim().slice(0, 64),
@@ -625,9 +624,10 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setFbUser(nextUser);
       if (nextUser) {
         const lowerEmail = (nextUser.email || '').trim().toLowerCase();
-        const isBootEmail = lowerEmail === BOOTSTRAPPED_ADMIN_EMAIL;
+        const isEmailVerified = Boolean(nextUser.emailVerified);
+        const isBootEmail = isEmailVerified && lowerEmail === BOOTSTRAPPED_ADMIN_EMAIL;
         let isInvited = false;
-        if (!isBootEmail && lowerEmail) {
+        if (!isBootEmail && isEmailVerified && lowerEmail) {
           try {
             const invSnap = await getDoc(doc(db, 'adminInvites', lowerEmail));
             isInvited = invSnap.exists();
@@ -641,9 +641,16 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           const snap = await getDoc(userRef);
           if (snap.exists()) {
             const data = snap.data();
-            const resolvedRole: 'admin' | 'viewer' =
-              data.role === 'admin' || shouldBeAdmin ? 'admin' : 'viewer';
-            // Promote bootstrapped or invited admin doc cleanly so role is synced in Firestore
+            const storedRole =
+              data.role === 'admin' || data.role === 'viewer' || data.role === 'pending'
+                ? data.role
+                : 'pending';
+            const resolvedRole: 'admin' | 'viewer' | 'pending' = shouldBeAdmin
+              ? 'admin'
+              : storedRole === 'admin' && !isEmailVerified
+                ? 'pending'
+                : storedRole;
+            // Promote bootstrapped or invited verified admin doc cleanly so role is synced in Firestore
             if (shouldBeAdmin && data.role !== 'admin') {
               try {
                 await updateDoc(userRef, { role: 'admin' });
@@ -651,14 +658,31 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 // Non-fatal
               }
             }
-            setUserProfile({
-              uid: nextUser.uid,
-              email: data.email || nextUser.email || '',
-              displayName: data.displayName || nextUser.displayName || '',
-              role: resolvedRole,
-            });
+            if (resolvedRole === 'pending') {
+              setUserProfile({
+                uid: nextUser.uid,
+                email: data.email || nextUser.email || '',
+                displayName: data.displayName || nextUser.displayName || '',
+                role: 'pending',
+              });
+              setAuthError(
+                !isEmailVerified && (data.role === 'admin' || lowerEmail === BOOTSTRAPPED_ADMIN_EMAIL)
+                  ? 'يرجى تفعيل بريدك الإلكتروني أولاً لتفعيل صلاحيات الإدارة.'
+                  : 'حسابك بانتظار موافقة مدير الشبكة (Pending). تواصل مع الإدارة لتفعيل الصلاحيات.'
+              );
+              setMode('unauthenticated');
+            } else {
+              setAuthError(null);
+              setUserProfile({
+                uid: nextUser.uid,
+                email: data.email || nextUser.email || '',
+                displayName: data.displayName || nextUser.displayName || '',
+                role: resolvedRole,
+              });
+              setMode('firebase');
+            }
           } else {
-            const resolvedRole: 'admin' | 'viewer' = shouldBeAdmin ? 'admin' : 'viewer';
+            const resolvedRole: 'admin' | 'pending' = shouldBeAdmin ? 'admin' : 'pending';
             const profilePayload = {
               uid: nextUser.uid,
               email: nextUser.email || 'user@netwatch.local',
@@ -677,8 +701,18 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               displayName: profilePayload.displayName,
               role: resolvedRole,
             });
+            if (resolvedRole === 'pending') {
+              setAuthError(
+                !isEmailVerified && lowerEmail === BOOTSTRAPPED_ADMIN_EMAIL
+                  ? 'يرجى تفعيل بريدك الإلكتروني أولاً للدخول كمدير للشبكة.'
+                  : 'تم تسجيل حسابك بنجاح وهو بانتظار موافقة مدير الشبكة لتفعيل الصلاحيات.'
+              );
+              setMode('unauthenticated');
+            } else {
+              setAuthError(null);
+              setMode('firebase');
+            }
           }
-          setMode('firebase');
         } catch (err) {
           console.error('Failed loading user profile:', err);
           if (shouldBeAdmin) {
@@ -690,7 +724,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             });
             setMode('firebase');
           } else {
-            setAuthError('تعذر قراءة صلاحيات الحساب من Firestore. تأكد من وجود وثيقة المستخدم.');
+            setAuthError('تعذر قراءة صلاحيات الحساب من Firestore. تأكد من تفعيل البريد وموافقة الإدارة.');
           }
         }
       } else {
@@ -1269,7 +1303,12 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 uid: d.id,
                 email: String(data.email ?? ''),
                 displayName: data.displayName ? String(data.displayName) : undefined,
-                role: data.role === 'admin' ? 'admin' : 'viewer',
+                role:
+                  data.role === 'admin'
+                    ? 'admin'
+                    : data.role === 'pending'
+                      ? 'pending'
+                      : 'viewer',
                 createdAt: data.createdAt ? toIso(data.createdAt) : undefined,
               };
             });

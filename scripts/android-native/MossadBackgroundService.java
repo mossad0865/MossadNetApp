@@ -138,6 +138,23 @@ public class MossadBackgroundService extends Service {
     }
 
     @Override
+    public void onTimeout(int startId, int fgsType) {
+        // Android 15+ (API 35+) enforces a 6-hour/24h limit on dataSync foreground services;
+        // stopping cleanly here prevents RemoteServiceException crashes.
+        running = false;
+        releaseWakeLock();
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Exception ignored) {
+        }
+        stopSelf(startId);
+    }
+
+    @Override
     public void onDestroy() {
         running = false;
         releaseWakeLock();
@@ -195,6 +212,8 @@ public class MossadBackgroundService extends Service {
         return builder.build();
     }
 
+    private static final long WAKELOCK_TIMEOUT_MS = 10L * 60L * 1000L;
+
     private void acquireWakeLock() {
         try {
             if (wakeLock == null) {
@@ -205,7 +224,8 @@ public class MossadBackgroundService extends Service {
                 }
             }
             if (wakeLock != null && !wakeLock.isHeld()) {
-                wakeLock.acquire();
+                // Bounded timeout prevents indefinite 24/7 CPU wake-lock battery drain
+                wakeLock.acquire(WAKELOCK_TIMEOUT_MS);
             }
         } catch (Exception ignored) {
         }

@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -14,10 +15,13 @@ import {
   allowPrivateLanFromEnv,
   EphemeralSessionStore,
   extractBearerToken,
+  FixedWindowRateLimiter,
   parseUserManagerUrl,
   sanitizeText,
   validateAndResolveHost,
   validatePort,
+  validatePrivateSubnetPrefix,
+  verifyFirebaseIdToken,
 } from './server/security.ts';
 import {
   detectAndTestUserManager,
@@ -31,6 +35,22 @@ import type { UserManUpsertSubscriberInput } from './src/lib/usermanMeta.ts';
 
 const resolvedDirname =
   typeof __dirname !== 'undefined' ? __dirname : path.dirname(fileURLToPath(import.meta.url));
+
+function resolveFirebaseProjectId(): string {
+  if (process.env.FIREBASE_PROJECT_ID) return process.env.FIREBASE_PROJECT_ID.trim();
+  try {
+    const cfgPath = path.resolve(resolvedDirname, 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
+      if (parsed.projectId) return String(parsed.projectId).trim();
+    }
+  } catch {
+    // fallback below
+  }
+  return 'nth-tranquility-8c43l';
+}
+
+const FIREBASE_PROJECT_ID = resolveFirebaseProjectId();
 
 const ALLOWED_MK_PROTOCOLS: ReadonlySet<string> = new Set([
   'api',
@@ -46,6 +66,8 @@ interface StoredUserManSession {
 
 const mkSessions = new EphemeralSessionStore<MikrotikConnectionConfig>(30 * 60_000, 100);
 const umSessions = new EphemeralSessionStore<StoredUserManSession>(30 * 60_000, 100);
+const connectRateLimiter = new FixedWindowRateLimiter(60_000, 30, 2000);
+const scanRateLimiter = new FixedWindowRateLimiter(60_000, 10, 1000);
 
 const CAPACITOR_ORIGINS: ReadonlySet<string> = new Set([
   'https://localhost',
@@ -56,12 +78,11 @@ const CAPACITOR_ORIGINS: ReadonlySet<string> = new Set([
 function applyScopedCors(req: Request, res: Response): boolean {
   const origin = req.headers.origin;
   if (!origin) return true;
-  const hostHeader = (req.headers['x-forwarded-host'] || req.headers.host || '') as string;
-  const primaryHost = hostHeader.split(',')[0].trim();
+  const hostHeader = String(req.headers.host || '').split(',')[0].trim();
 
   let sameHost = false;
   try {
-    sameHost = Boolean(primaryHost && new URL(origin).host === primaryHost);
+    sameHost = Boolean(hostHeader && new URL(origin).host === hostHeader);
   } catch {
     return false;
   }
@@ -71,14 +92,45 @@ function applyScopedCors(req: Request, res: Response): boolean {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Requested-With, X-Firebase-Token'
+      );
     }
     return true;
   }
   return false;
 }
 
-function requireApiHeader(req: Request, res: Response, next: NextFunction): void {
+function shouldEnforceCloudAuth(): boolean {
+  if (process.env.NETWATCH_REQUIRE_AUTH === 'false') return false;
+  if (process.env.NETWATCH_REQUIRE_AUTH === 'true') return true;
+  // Embedded desktop server binds 127.0.0.1 only; private LAN mode runs locally on the operator's PC
+  if (process.env.MOSSAD_DESKTOP_EMBED === '1') return false;
+  if (allowPrivateLanFromEnv()) return false;
+  // Hosted cloud / production servers MUST require a verified Firebase ID token
+  return Boolean(process.env.K_SERVICE || process.env.NODE_ENV === 'production');
+}
+
+function createRateLimitMiddleware(limiter: FixedWindowRateLimiter, bucket: string) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const check = limiter.allow(`${bucket}:${ip}`);
+    if (!check.allowed) {
+      res.setHeader('Retry-After', String(check.retryAfterSec));
+      res.status(429).json({
+        error: `تم تجاوز الحد المسموح من الطلبات. حاول مرة أخرى بعد ${check.retryAfterSec} ثانية.`,
+      });
+      return;
+    }
+    next();
+  };
+}
+
+const rateLimitConnect = createRateLimitMiddleware(connectRateLimiter, 'connect');
+const rateLimitScan = createRateLimitMiddleware(scanRateLimiter, 'scan');
+
+async function requireApiHeader(req: Request, res: Response, next: NextFunction): Promise<void> {
   if (!applyScopedCors(req, res)) {
     res.status(403).json({ error: 'طلب غير مصرح به من مصدر خارجي.' });
     return;
@@ -90,6 +142,19 @@ function requireApiHeader(req: Request, res: Response, next: NextFunction): void
   if (req.method !== 'GET' && req.headers['x-requested-with'] !== 'NetWatch') {
     res.status(403).json({ error: 'رأس الأمان X-Requested-With مطلوب.' });
     return;
+  }
+  if (shouldEnforceCloudAuth()) {
+    const fbHeader = req.headers['x-firebase-token'];
+    const fbToken = typeof fbHeader === 'string' ? fbHeader.trim() : '';
+    if (!fbToken) {
+      res.status(401).json({ error: 'يجب تسجيل الدخول بحساب مصادق عليه للوصول إلى الخادم السحابي.' });
+      return;
+    }
+    const verified = await verifyFirebaseIdToken(fbToken, FIREBASE_PROJECT_ID);
+    if (!verified || !verified.emailVerified) {
+      res.status(401).json({ error: 'رمز المصادقة غير صالح أو منتهي الصلاحية أو البريد غير مفعّل.' });
+      return;
+    }
   }
   next();
 }
@@ -117,7 +182,7 @@ export async function createApp(options: CreateAppOptions = {}) {
   });
 
   // --- MikroTik Direct Connection API ---
-  app.post('/api/mikrotik/connect', requireApiHeader, async (req: Request, res: Response) => {
+  app.post('/api/mikrotik/connect', requireApiHeader, rateLimitConnect, async (req: Request, res: Response) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
       const protocolRaw = String(body.protocol ?? 'api');
@@ -231,7 +296,7 @@ export async function createApp(options: CreateAppOptions = {}) {
   });
 
   // --- MikroTik User Manager Direct API ---
-  app.post('/api/userman/connect', requireApiHeader, async (req: Request, res: Response) => {
+  app.post('/api/userman/connect', requireApiHeader, rateLimitConnect, async (req: Request, res: Response) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
       const parsed = parseUserManagerUrl(String(body.url ?? ''));
@@ -353,7 +418,7 @@ export async function createApp(options: CreateAppOptions = {}) {
     res.json({ ok: true });
   });
 
-  app.post('/api/userman/sync-subscribers', requireApiHeader, async (req: Request, res: Response) => {
+  app.post('/api/userman/sync-subscribers', requireApiHeader, rateLimitConnect, async (req: Request, res: Response) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
       const parsed = parseUserManagerUrl(String(body.url ?? ''));
@@ -435,22 +500,20 @@ export async function createApp(options: CreateAppOptions = {}) {
   // --- Direct Device Probe & LAN Subnet Scanner (for Local / Self-Hosted Server) ---
   const tcpProbePort = (host: string, port: number, timeoutMs: number): Promise<number | null> =>
     new Promise((resolve) => {
-      import('node:net').then(({ default: net }) => {
-        const sock = new net.Socket();
-        const start = Date.now();
-        let settled = false;
-        const finish = (val: number | null) => {
-          if (settled) return;
-          settled = true;
-          sock.destroy();
-          resolve(val);
-        };
-        sock.setTimeout(timeoutMs);
-        sock.once('connect', () => finish(Math.max(0.5, Date.now() - start)));
-        sock.once('timeout', () => finish(null));
-        sock.once('error', () => finish(null));
-        sock.connect(port, host);
-      });
+      const sock = new net.Socket();
+      const start = Date.now();
+      let settled = false;
+      const finish = (val: number | null) => {
+        if (settled) return;
+        settled = true;
+        sock.destroy();
+        resolve(val);
+      };
+      sock.setTimeout(timeoutMs);
+      sock.once('connect', () => finish(Math.max(0.5, Date.now() - start)));
+      sock.once('timeout', () => finish(null));
+      sock.once('error', () => finish(null));
+      sock.connect(port, host);
     });
 
   const probeHostServer = async (ip: string, timeoutMs = 800) => {
@@ -554,7 +617,7 @@ export async function createApp(options: CreateAppOptions = {}) {
     };
   };
 
-  app.post('/api/network/probe', requireApiHeader, async (req: Request, res: Response) => {
+  app.post('/api/network/probe', requireApiHeader, rateLimitConnect, async (req: Request, res: Response) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
       const hostCheck = await validateAndResolveHost(String(body.host ?? ''), allowPrivateLanFromEnv());
@@ -569,7 +632,7 @@ export async function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  app.post('/api/network/scan', requireApiHeader, async (req: Request, res: Response) => {
+  app.post('/api/network/scan', requireApiHeader, rateLimitScan, async (req: Request, res: Response) => {
     try {
       if (!allowPrivateLanFromEnv()) {
         res.status(400).json({
@@ -580,11 +643,12 @@ export async function createApp(options: CreateAppOptions = {}) {
         return;
       }
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const prefix = String(body.subnetPrefix ?? '').trim();
-      if (!/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(prefix)) {
-        res.status(400).json({ error: 'صيغة نطاق الشبكة غير صحيحة. مثال: 192.168.88' });
+      const prefixCheck = validatePrivateSubnetPrefix(body.subnetPrefix);
+      if (!prefixCheck.ok) {
+        res.status(400).json({ error: prefixCheck.error });
         return;
       }
+      const prefix = prefixCheck.prefix;
       const ips = Array.from({ length: 254 }, (_, i) => `${prefix}.${i + 1}`);
       const found: Array<Awaited<ReturnType<typeof probeHostServer>>> = [];
       const BATCH = 32;

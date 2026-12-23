@@ -1,5 +1,29 @@
 import { Capacitor } from '@capacitor/core';
+import { auth } from './firebase';
 import { isNativeAndroidNetworkAvailable } from './nativeBridge';
+
+/**
+ * Returns standard headers for Express backend /api/* calls, attaching the current
+ * verified Firebase ID Token (`X-Firebase-Token`) whenever an admin is signed in.
+ */
+export async function buildBackendApiHeaders(
+  extra: Record<string, string> = {}
+): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'NetWatch',
+    ...extra,
+  };
+  try {
+    const token = await auth.currentUser?.getIdToken();
+    if (token) {
+      headers['X-Firebase-Token'] = token;
+    }
+  } catch {
+    // Non-fatal in demo / offline / local-bridge modes
+  }
+  return headers;
+}
 
 /**
  * Returns the base URL for /api/* requests when using Web / Local Bridge mode.

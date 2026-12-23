@@ -298,3 +298,177 @@ export function generateVoucherCodes(
   }
   return result;
 }
+
+/**
+ * Validates a /24 IPv4 subnet prefix (e.g. "192.168.88") and guarantees every octet
+ * is 0..255 and the subnet falls strictly within private RFC1918 / CGNAT ranges
+ * (blocking loopback 127.x, cloud metadata 169.254.x, and public internet ranges).
+ */
+export function validatePrivateSubnetPrefix(
+  rawPrefix: unknown
+): { ok: true; prefix: string } | { ok: false; error: string } {
+  const prefix = String(rawPrefix ?? '').trim().replace(/\.$/, '');
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(prefix);
+  if (!m) {
+    return { ok: false, error: 'صيغة نطاق الشبكة غير صحيحة. مثال: 192.168.88' };
+  }
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3])];
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return { ok: false, error: 'أرقام نطاق الشبكة يجب أن تكون بين 0 و 255.' };
+  }
+  const normalized = `${octets[0]}.${octets[1]}.${octets[2]}`;
+  const kind = classifyIpAddress(`${normalized}.1`);
+  if (kind !== 'private') {
+    return {
+      ok: false,
+      error: 'يُسمح بمسح الشبكات الخاصة فقط (192.168.x أو 10.x أو 172.16-31.x أو 100.64-127.x).',
+    };
+  }
+  return { ok: true, prefix: normalized };
+}
+
+/**
+ * Lightweight bounded in-memory fixed-window rate limiter per client key (IP + route bucket).
+ */
+export class FixedWindowRateLimiter {
+  private readonly hits = new Map<string, { count: number; resetAt: number }>();
+  private readonly windowMs: number;
+  private readonly maxHits: number;
+  private readonly maxKeys: number;
+
+  constructor(windowMs = 60_000, maxHits = 30, maxKeys = 2000) {
+    this.windowMs = windowMs;
+    this.maxHits = maxHits;
+    this.maxKeys = maxKeys;
+  }
+
+  allow(key: string, now = Date.now()): { allowed: boolean; retryAfterSec: number } {
+    if (this.hits.size >= this.maxKeys) {
+      for (const [k, v] of this.hits.entries()) {
+        if (now >= v.resetAt) this.hits.delete(k);
+      }
+      if (this.hits.size >= this.maxKeys) {
+        const oldest = this.hits.keys().next().value;
+        if (oldest) this.hits.delete(oldest);
+      }
+    }
+    const existing = this.hits.get(key);
+    if (!existing || now >= existing.resetAt) {
+      this.hits.set(key, { count: 1, resetAt: now + this.windowMs });
+      return { allowed: true, retryAfterSec: 0 };
+    }
+    if (existing.count >= this.maxHits) {
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
+      };
+    }
+    existing.count += 1;
+    return { allowed: true, retryAfterSec: 0 };
+  }
+}
+
+const FIREBASE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+
+let cachedCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
+
+async function fetchGoogleFirebaseCerts(): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (cachedCerts && now < cachedCerts.expiresAt) {
+    return cachedCerts.certs;
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const res = await fetch(FIREBASE_CERTS_URL, { signal: ctrl.signal });
+    if (!res.ok) {
+      throw new Error(`Failed loading Firebase certs (${res.status})`);
+    }
+    const certs = (await res.json()) as Record<string, string>;
+    const cc = res.headers.get('cache-control') || '';
+    const maxAgeMatch = /max-age=(\d+)/i.exec(cc);
+    const maxAgeSec = maxAgeMatch ? Math.max(60, Math.min(86400, Number(maxAgeMatch[1]))) : 3600;
+    cachedCerts = { certs, expiresAt: now + maxAgeSec * 1000 };
+    return certs;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function decodeBase64UrlJson(segment: string): Record<string, unknown> | null {
+  try {
+    const padLen = (4 - (segment.length % 4)) % 4;
+    const base64 = segment.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat(padLen);
+    const parsed = JSON.parse(Buffer.from(base64, 'base64').toString('utf8'));
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface VerifiedFirebaseToken {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+}
+
+/**
+ * Cryptographically verifies a Firebase Auth ID Token (RS256) against Google's
+ * public X.509 certificates without requiring firebase-admin.
+ */
+export async function verifyFirebaseIdToken(
+  idToken: string,
+  expectedProjectId: string
+): Promise<VerifiedFirebaseToken | null> {
+  if (!idToken || typeof idToken !== 'string' || !expectedProjectId) return null;
+  const parts = idToken.trim().split('.');
+  if (parts.length !== 3) return null;
+
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = decodeBase64UrlJson(headerB64);
+  const payload = decodeBase64UrlJson(payloadB64);
+  if (!header || !payload) return null;
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) return null;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const exp = Number(payload.exp);
+  const iat = Number(payload.iat);
+  const iss = String(payload.iss ?? '');
+  const aud = String(payload.aud ?? '');
+  const sub = String(payload.sub ?? '');
+
+  if (!Number.isFinite(exp) || exp <= nowSec) return null;
+  if (!Number.isFinite(iat) || iat > nowSec + 300) return null;
+  if (aud !== expectedProjectId) return null;
+  if (iss !== `https://securetoken.google.com/${expectedProjectId}`) return null;
+  if (!sub || sub.length > 128) return null;
+
+  try {
+    const certs = await fetchGoogleFirebaseCerts();
+    const pem = certs[header.kid];
+    if (!pem) return null;
+
+    const padLen = (4 - (sigB64.length % 4)) % 4;
+    const sigBuf = Buffer.from(
+      sigB64.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat(padLen),
+      'base64'
+    );
+    const verified = crypto.verify(
+      'RSA-SHA256',
+      Buffer.from(`${headerB64}.${payloadB64}`, 'utf8'),
+      pem,
+      sigBuf
+    );
+    if (!verified) return null;
+
+    return {
+      uid: sub,
+      email: typeof payload.email === 'string' ? payload.email.toLowerCase() : '',
+      emailVerified: payload.email_verified === true,
+    };
+  } catch {
+    return null;
+  }
+}
+

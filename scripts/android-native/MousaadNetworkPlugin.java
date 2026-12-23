@@ -62,6 +62,14 @@ import java.util.concurrent.Future;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
@@ -994,11 +1002,36 @@ public class MousaadNetworkPlugin extends Plugin {
         }
     }
 
+    private static boolean isTrustedReleaseUrl(String rawUrl) {
+        if (rawUrl == null) return false;
+        try {
+            URL u = new URL(rawUrl.trim());
+            if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
+            String host = u.getHost() != null ? u.getHost().toLowerCase(Locale.US) : "";
+            return "github.com".equals(host)
+                    || "www.github.com".equals(host)
+                    || "objects.githubusercontent.com".equals(host)
+                    || "release-assets.githubusercontent.com".equals(host)
+                    || "github-releases.githubusercontent.com".equals(host);
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    private static String bytesToHexLower(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            sb.append(String.format(Locale.US, "%02x", b & 0xff));
+        }
+        return sb.toString();
+    }
+
     @PluginMethod
     public void downloadAndInstallApk(final PluginCall call) {
         final String rawUrl = safeStr(call.getString("url", ""), "").trim();
-        if (!rawUrl.toLowerCase(Locale.US).startsWith("https://")) {
-            call.reject("رابط التحديث يجب أن يبدأ بـ https:// فقط.");
+        final String expectedSha256 = safeStr(call.getString("sha256", ""), "").trim().toLowerCase(Locale.US);
+        if (!isTrustedReleaseUrl(rawUrl)) {
+            call.reject("رابط التحديث يجب أن يكون HTTPS من نطاقات GitHub الموثوقة فقط.");
             return;
         }
 
@@ -1015,6 +1048,9 @@ public class MousaadNetworkPlugin extends Plugin {
                     int status = 0;
 
                     while (redirects < 7) {
+                        if (!isTrustedReleaseUrl(currentUrl)) {
+                            throw new IOException("تم رفض رابط أو إعادة توجيه خارج نطاقات GitHub الموثوقة.");
+                        }
                         URL urlObj = new URL(currentUrl);
                         conn = (HttpURLConnection) urlObj.openConnection();
                         conn.setConnectTimeout(15000);
@@ -1030,8 +1066,8 @@ public class MousaadNetworkPlugin extends Plugin {
                             if (nextLoc == null || nextLoc.trim().isEmpty()) {
                                 throw new IOException("رابط إعادة التوجيه فارغ.");
                             }
-                            if (!nextLoc.toLowerCase(Locale.US).startsWith("https://")) {
-                                throw new IOException("تم رفض إعادة توجيه غير آمنة.");
+                            if (!isTrustedReleaseUrl(nextLoc)) {
+                                throw new IOException("تم رفض إعادة توجيه غير آمنة أو خارج GitHub.");
                             }
                             currentUrl = nextLoc.trim();
                             redirects++;
@@ -1054,22 +1090,31 @@ public class MousaadNetworkPlugin extends Plugin {
                         apkFile.delete();
                     }
 
+                    MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
                     in = new BufferedInputStream(conn.getInputStream());
                     fos = new FileOutputStream(apkFile);
                     byte[] buf = new byte[16384];
+                    byte[] headerBuf = new byte[4];
+                    int headerLen = 0;
                     long downloaded = 0;
                     long lastEmitMs = 0;
                     int lastPercent = -1;
                     boolean checkedHeader = false;
                     int n;
                     while ((n = in.read(buf)) != -1) {
-                        if (!checkedHeader && n >= 4) {
-                            // APK files are ZIP archives starting with PK\x03\x04
-                            if (buf[0] != 0x50 || buf[1] != 0x4B || buf[2] != 0x03 || buf[3] != 0x04) {
-                                throw new IOException("الملف الذي تم تنزيله ليس ملف APK صالحاً.");
+                        if (!checkedHeader) {
+                            int toCopy = Math.min(4 - headerLen, n);
+                            System.arraycopy(buf, 0, headerBuf, headerLen, toCopy);
+                            headerLen += toCopy;
+                            if (headerLen >= 4) {
+                                // APK files are ZIP archives starting with PK\x03\x04
+                                if (headerBuf[0] != 0x50 || headerBuf[1] != 0x4B || headerBuf[2] != 0x03 || headerBuf[3] != 0x04) {
+                                    throw new IOException("الملف الذي تم تنزيله ليس ملف APK صالحاً.");
+                                }
+                                checkedHeader = true;
                             }
-                            checkedHeader = true;
                         }
+                        sha256.update(buf, 0, n);
                         fos.write(buf, 0, n);
                         downloaded += n;
                         long now = System.currentTimeMillis();
@@ -1092,8 +1137,17 @@ public class MousaadNetworkPlugin extends Plugin {
                     in.close();
                     in = null;
 
-                    if (apkFile.length() < 65536) {
+                    if (apkFile.length() < 65536 || !checkedHeader) {
+                        apkFile.delete();
                         throw new IOException("حجم ملف التحديث غير مكتمل.");
+                    }
+
+                    if (expectedSha256.length() == 64 && expectedSha256.matches("^[a-f0-9]{64}$")) {
+                        String actualSha256 = bytesToHexLower(sha256.digest());
+                        if (!expectedSha256.equals(actualSha256)) {
+                            apkFile.delete();
+                            throw new IOException("فشل التحقق من سلامة ملف APK (عدم تطابق SHA-256).");
+                        }
                     }
 
                     JSObject doneProg = new JSObject();
@@ -1153,6 +1207,67 @@ public class MousaadNetworkPlugin extends Plugin {
     }
 
     private static final String AUTH_PREFS_NAME = "mossad_net_auth_storage";
+    private static final String AUTH_KEYSTORE_ALIAS = "mossad_net_auth_aes_v1";
+    private static final String AUTH_ENC_PREFIX = "enc_v1:";
+
+    private static SecretKey getOrCreateAuthSecretKey() throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (ks.containsAlias(AUTH_KEYSTORE_ALIAS)) {
+            KeyStore.Entry entry = ks.getEntry(AUTH_KEYSTORE_ALIAS, null);
+            if (entry instanceof KeyStore.SecretKeyEntry) {
+                return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+            }
+        }
+        KeyGenerator keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder(
+                AUTH_KEYSTORE_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT
+        )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build();
+        keyGen.init(spec);
+        return keyGen.generateKey();
+    }
+
+    private static String encryptAuthValue(String plaintext) throws Exception {
+        if (plaintext == null || plaintext.isEmpty()) return "";
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            throw new IllegalStateException("Android Keystore AES-GCM requires API 23+");
+        }
+        SecretKey key = getOrCreateAuthSecretKey();
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, key);
+        byte[] iv = cipher.getIV();
+        byte[] ct = cipher.doFinal(plaintext.getBytes(StandardCharsets.UTF_8));
+        byte[] combined = new byte[1 + iv.length + ct.length];
+        combined[0] = (byte) iv.length;
+        System.arraycopy(iv, 0, combined, 1, iv.length);
+        System.arraycopy(ct, 0, combined, 1 + iv.length, ct.length);
+        return AUTH_ENC_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP);
+    }
+
+    private static String decryptAuthValue(String stored) throws Exception {
+        if (stored == null || stored.isEmpty()) return "";
+        if (!stored.startsWith(AUTH_ENC_PREFIX)) {
+            // Backward compatibility for pre-encryption stored values
+            return stored;
+        }
+        byte[] combined = Base64.decode(stored.substring(AUTH_ENC_PREFIX.length()), Base64.NO_WRAP);
+        if (combined.length < 14) return "";
+        int ivLen = combined[0] & 0xFF;
+        if (ivLen <= 0 || 1 + ivLen >= combined.length) return "";
+        byte[] iv = new byte[ivLen];
+        byte[] ct = new byte[combined.length - 1 - ivLen];
+        System.arraycopy(combined, 1, iv, 0, ivLen);
+        System.arraycopy(combined, 1 + ivLen, ct, 0, ct.length);
+        SecretKey key = getOrCreateAuthSecretKey();
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, iv));
+        return new String(cipher.doFinal(ct), StandardCharsets.UTF_8);
+    }
 
     @PluginMethod
     public void setAuthStorage(PluginCall call) {
@@ -1163,13 +1278,14 @@ public class MousaadNetworkPlugin extends Plugin {
             return;
         }
         try {
+            String toStore = (value != null && !value.isEmpty()) ? encryptAuthValue(value) : "";
             SharedPreferences prefs = getContext().getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE);
-            prefs.edit().putString(key, value != null ? value : "").apply();
+            prefs.edit().putString(key, toStore).apply();
             JSObject ret = new JSObject();
             ret.put("ok", true);
             call.resolve(ret);
         } catch (Exception ex) {
-            call.reject(ex.getMessage() != null ? ex.getMessage() : "Failed saving auth storage");
+            call.reject(ex.getMessage() != null ? ex.getMessage() : "Failed saving encrypted auth storage");
         }
     }
 
@@ -1184,7 +1300,8 @@ public class MousaadNetworkPlugin extends Plugin {
         }
         try {
             SharedPreferences prefs = getContext().getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE);
-            String val = prefs.getString(key, "");
+            String raw = prefs.getString(key, "");
+            String val = raw != null && !raw.isEmpty() ? decryptAuthValue(raw) : "";
             JSObject ret = new JSObject();
             ret.put("value", val != null ? val : "");
             call.resolve(ret);
