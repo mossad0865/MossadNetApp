@@ -1,5 +1,7 @@
 import {
   runMikrotikCommand,
+  withMikrotikBinarySession,
+  type BinaryApiSession,
   type MikrotikConnectionConfig,
   type MikrotikProtocolMode,
 } from './mikrotikClient.ts';
@@ -151,9 +153,9 @@ function toMikrotikConfig(cfg: UserManConnectionConfig): MikrotikConnectionConfi
   };
 }
 
-async function probeWebUrl(cfg: UserManConnectionConfig): Promise<boolean> {
+async function probeWebUrl(cfg: UserManConnectionConfig, timeoutMs = 1800): Promise<boolean> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4500);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(cfg.url, {
       method: 'GET',
@@ -172,28 +174,56 @@ export async function detectAndTestUserManager(
   cfg: UserManConnectionConfig
 ): Promise<{ version: 'v7' | 'v6'; webReachable: boolean }> {
   const mkCfg = toMikrotikConfig(cfg);
-  const webReachable = await probeWebUrl(cfg);
+  const webProbePromise = probeWebUrl(cfg, 1800);
 
-  if (cfg.preferredVersion === 'v7' || cfg.preferredVersion === 'auto') {
-    try {
-      await runMikrotikCommand(
-        mkCfg,
-        cfg.transport === 'rest' ? '/user-manager/user' : '/user-manager/user/print'
-      );
-      return { version: 'v7', webReachable };
-    } catch (err) {
-      if (cfg.preferredVersion === 'v7') throw err;
+  if (cfg.transport === 'rest') {
+    if (cfg.preferredVersion === 'v7' || cfg.preferredVersion === 'auto') {
+      try {
+        await runMikrotikCommand(mkCfg, '/user-manager/user', undefined, 'GET', 10000);
+        return { version: 'v7', webReachable: await webProbePromise };
+      } catch (err) {
+        if (cfg.preferredVersion === 'v7') throw err;
+      }
     }
+    const v6Cfg: MikrotikConnectionConfig = {
+      ...mkCfg,
+      protocol: cfg.useApiTls ? 'api-ssl' : 'api',
+      port: cfg.apiPort,
+    };
+    await withMikrotikBinarySession(
+      v6Cfg,
+      async (session) => {
+        await session.command(['/tool/user-manager/user/print', '=count-only='], 10000);
+      },
+      10000
+    );
+    return { version: 'v6', webReachable: await webProbePromise };
   }
 
-  // Try RouterOS v6 User Manager via API
-  const v6Cfg: MikrotikConnectionConfig = {
+  // Binary API: detect v7 vs v6 over ONE single TCP session using lightweight =count-only=
+  const apiCfg: MikrotikConnectionConfig = {
     ...mkCfg,
     protocol: cfg.useApiTls ? 'api-ssl' : 'api',
     port: cfg.apiPort,
   };
-  await runMikrotikCommand(v6Cfg, '/tool/user-manager/user/print');
-  return { version: 'v6', webReachable };
+  const version = await withMikrotikBinarySession<'v7' | 'v6'>(
+    apiCfg,
+    async (session) => {
+      if (cfg.preferredVersion === 'v7' || cfg.preferredVersion === 'auto') {
+        try {
+          await session.command(['/user-manager/user/print', '=count-only='], 10000);
+          return 'v7';
+        } catch (err) {
+          if (cfg.preferredVersion === 'v7') throw err;
+        }
+      }
+      await session.command(['/tool/user-manager/user/print', '=count-only='], 10000);
+      return 'v6';
+    },
+    10000
+  );
+
+  return { version, webReachable: await webProbePromise };
 }
 
 export async function fetchUserManagerSnapshot(
@@ -210,50 +240,74 @@ export async function fetchUserManagerSnapshot(
       : toMikrotikConfig(cfg);
   const isRest = mkCfg.protocol === 'rest-http' || mkCfg.protocol === 'rest-https';
 
-  const safeList = async (v7Api: string, v7Rest: string, v6Api: string) => {
-    try {
-      if (detectedVersion === 'v7') {
-        return await runMikrotikCommand(mkCfg, isRest ? v7Rest : v7Api);
-      }
-      return await runMikrotikCommand(mkCfg, v6Api);
-    } catch {
-      return [];
-    }
-  };
+  const webProbePromise = probeWebUrl(cfg, 1500);
 
-  const [webReachable, userRows, profileRows, userProfileRows, sessionRows, routerRows, limitRows, profLimRows] =
-    await Promise.all([
-      probeWebUrl(cfg),
-      safeList('/user-manager/user/print', '/user-manager/user', '/tool/user-manager/user/print'),
-      safeList(
-        '/user-manager/profile/print',
-        '/user-manager/profile',
-        '/tool/user-manager/profile/print'
-      ),
-      detectedVersion === 'v7'
-        ? safeList('/user-manager/user-profile/print', '/user-manager/user-profile', '')
-        : Promise.resolve([]),
-      safeList(
-        '/user-manager/session/print',
-        '/user-manager/session',
-        '/tool/user-manager/session/print'
-      ),
-      safeList(
-        '/user-manager/router/print',
-        '/user-manager/router',
-        '/tool/user-manager/router/print'
-      ),
-      safeList(
-        '/user-manager/limitation/print',
-        '/user-manager/limitation',
-        '/tool/user-manager/profile/limitation/print'
-      ),
-      safeList(
-        '/user-manager/profile-limitation/print',
-        '/user-manager/profile-limitation',
-        '/tool/user-manager/profile/profile-limitation/print'
-      ),
-    ]);
+  let userRows: Record<string, unknown>[] = [];
+  let profileRows: Record<string, unknown>[] = [];
+  let userProfileRows: Record<string, unknown>[] = [];
+  let sessionRows: Record<string, unknown>[] = [];
+  let routerRows: Record<string, unknown>[] = [];
+  let limitRows: Record<string, unknown>[] = [];
+  let profLimRows: Record<string, unknown>[] = [];
+
+  if (isRest) {
+    const safeRest = async (restPath: string, timeoutMs = 12000) => {
+      try {
+        return await runMikrotikCommand(mkCfg, restPath, undefined, 'GET', timeoutMs);
+      } catch {
+        return [];
+      }
+    };
+    [userRows, profileRows, userProfileRows, sessionRows, routerRows, limitRows, profLimRows] =
+      await Promise.all([
+        safeRest('/user-manager/user', 15000),
+        safeRest('/user-manager/profile'),
+        safeRest('/user-manager/user-profile', 15000),
+        safeRest('/user-manager/session?active=true', 8000),
+        safeRest('/user-manager/router'),
+        safeRest('/user-manager/limitation'),
+        safeRest('/user-manager/profile-limitation'),
+      ]);
+  } else {
+    // Reuse a SINGLE TCP Binary API session (prevents concurrent login storms & firewall drops)
+    await withMikrotikBinarySession(
+      mkCfg,
+      async (session: BinaryApiSession) => {
+        const safeCmd = async (words: string[], timeoutMs = 15000): Promise<Record<string, unknown>[]> => {
+          try {
+            return await session.command(words, timeoutMs);
+          } catch {
+            return [];
+          }
+        };
+
+        if (detectedVersion === 'v7') {
+          userRows = await safeCmd(['/user-manager/user/print'], 18000);
+          profileRows = await safeCmd(['/user-manager/profile/print'], 12000);
+          userProfileRows = await safeCmd(['/user-manager/user-profile/print'], 15000);
+          // Fetch active sessions only so huge historical session logs never time out the connection
+          sessionRows = await safeCmd(['/user-manager/session/print', '?active=true'], 8000);
+          routerRows = await safeCmd(['/user-manager/router/print'], 10000);
+          limitRows = await safeCmd(['/user-manager/limitation/print'], 10000);
+          profLimRows = await safeCmd(['/user-manager/profile-limitation/print'], 10000);
+        } else {
+          userRows = await safeCmd(['/tool/user-manager/user/print'], 18000);
+          profileRows = await safeCmd(['/tool/user-manager/profile/print'], 12000);
+          // On RouterOS v6, filter active sessions first (?active=true / ?active=yes) to avoid pulling 100k+ historical rows
+          sessionRows = await safeCmd(['/tool/user-manager/session/print', '?active=true'], 6000);
+          if (sessionRows.length === 0) {
+            sessionRows = await safeCmd(['/tool/user-manager/session/print', '?active=yes'], 5000);
+          }
+          routerRows = await safeCmd(['/tool/user-manager/router/print'], 10000);
+          limitRows = await safeCmd(['/tool/user-manager/profile/limitation/print'], 10000);
+          profLimRows = await safeCmd(['/tool/user-manager/profile/profile-limitation/print'], 10000);
+        }
+      },
+      18000
+    );
+  }
+
+  const webReachable = await webProbePromise;
 
   const limitations: UserManLimitation[] = limitRows.map((l, idx) => ({
     id: String(l['.id'] ?? `uml-${idx}`),

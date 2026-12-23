@@ -128,6 +128,8 @@ export const UserManagerPage: React.FC = () => {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'disabled'>('all');
   const [profileFilter, setProfileFilter] = useState<string>('all');
+  const [usersPage, setUsersPage] = useState(1);
+  const USERS_PAGE_SIZE = 50;
 
   // Add / Edit User Modal
   const [userModalOpen, setUserModalOpen] = useState(false);
@@ -236,6 +238,7 @@ export const UserManagerPage: React.FC = () => {
     setLoading(true);
     try {
       const parsedPort = Number(apiPort) || 8728;
+      const useApiTls = adminVault.mikrotikProtocol === 'api-ssl' || parsedPort === 8729;
       if (usingNativeDirect) {
         const parsed = parseUserManUrlClient(url.trim());
         const cfg: NativeUserManConfig = {
@@ -245,7 +248,7 @@ export const UserManagerPage: React.FC = () => {
           apiPort: parsedPort,
           basePath: parsed.basePath,
           useHttps: parsed.useHttps,
-          useApiTls: false,
+          useApiTls,
           username: username.trim(),
           password,
           preferredVersion: version,
@@ -281,6 +284,7 @@ export const UserManagerPage: React.FC = () => {
           version,
           transport,
           apiPort: parsedPort,
+          useApiTls,
           username: username.trim(),
           password,
           insecureTls: true,
@@ -757,6 +761,27 @@ export const UserManagerPage: React.FC = () => {
     [snapshot, statusFilter, profileFilter, q]
   );
 
+  const activeSessionCountByUser = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of snapshot?.sessions ?? []) {
+      if (s.active && s.user) {
+        counts.set(s.user, (counts.get(s.user) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [snapshot?.sessions]);
+
+  const totalUserPages = Math.max(1, Math.ceil(filteredUsers.length / USERS_PAGE_SIZE));
+  const safeUsersPage = Math.min(usersPage, totalUserPages);
+  const pagedUsers = useMemo(
+    () => filteredUsers.slice((safeUsersPage - 1) * USERS_PAGE_SIZE, safeUsersPage * USERS_PAGE_SIZE),
+    [filteredUsers, safeUsersPage]
+  );
+
+  useEffect(() => {
+    setUsersPage(1);
+  }, [search, statusFilter, profileFilter]);
+
   const selectedUser = useMemo(
     () => (selectedUserId && snapshot ? snapshot.users.find((u) => u.id === selectedUserId) ?? null : null),
     [selectedUserId, snapshot]
@@ -1175,13 +1200,13 @@ export const UserManagerPage: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {filteredUsers.map((u) => {
+                    {pagedUsers.map((u) => {
                       const ownerLabel =
                         u.fullName ||
                         [u.firstName, u.lastName].filter(Boolean).join(' ') ||
                         u.comment ||
                         '—';
-                      const userSessionCount = snapshot.sessions.filter((s) => s.user === u.name && s.active).length;
+                      const userSessionCount = activeSessionCountByUser.get(u.name) ?? 0;
                       return (
                         <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
                           <td className="py-2.5 px-3">
@@ -1308,6 +1333,34 @@ export const UserManagerPage: React.FC = () => {
                   </tbody>
                 </table>
               </div>
+              {filteredUsers.length > USERS_PAGE_SIZE && (
+                <div className="px-4 py-2.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
+                  <span>
+                    عرض {(safeUsersPage - 1) * USERS_PAGE_SIZE + 1}–{Math.min(safeUsersPage * USERS_PAGE_SIZE, filteredUsers.length)} من أصل {filteredUsers.length} مشترك
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={safeUsersPage <= 1}
+                      onClick={() => setUsersPage((p) => Math.max(1, p - 1))}
+                      className="px-2.5 py-1 rounded-md border border-slate-300 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
+                    >
+                      السابق
+                    </button>
+                    <span className="font-mono-num">
+                      {safeUsersPage} / {totalUserPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safeUsersPage >= totalUserPages}
+                      onClick={() => setUsersPage((p) => Math.min(totalUserPages, p + 1))}
+                      className="px-2.5 py-1 rounded-md border border-slate-300 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
+                    >
+                      التالي
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

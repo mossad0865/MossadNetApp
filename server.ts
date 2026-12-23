@@ -79,10 +79,15 @@ function applyScopedCors(req: Request, res: Response): boolean {
   const origin = req.headers.origin;
   if (!origin) return true;
   const hostHeader = String(req.headers.host || '').split(',')[0].trim();
+  const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
 
   let sameHost = false;
   try {
-    sameHost = Boolean(hostHeader && new URL(origin).host === hostHeader);
+    const originHost = new URL(origin).host;
+    sameHost = Boolean(
+      (hostHeader && originHost === hostHeader) ||
+      (forwardedHost && originHost === forwardedHost)
+    );
   } catch {
     return false;
   }
@@ -670,8 +675,51 @@ export async function createApp(options: CreateAppOptions = {}) {
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+    });
+    // HMR is disabled in middlewareMode; serve a lightweight /@vite/client stub
+    // that preserves dev CSS injection without opening a failing WebSocket.
+    app.get('/@vite/client', (_req: Request, res: Response) => {
+      res.type('application/javascript').send(`
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    document.head.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url) { return url; }
+export class ErrorOverlay {}
+`);
     });
     app.use(vite.middlewares);
   } else {

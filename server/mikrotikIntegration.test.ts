@@ -22,6 +22,8 @@ import {
 
 interface MockRouterOptions {
   legacyMd5?: boolean;
+  legacyTrapOnInlineLogin?: boolean;
+  trapLegacyWireless?: boolean;
   usermanVersion?: 'v7' | 'v6';
 }
 
@@ -81,16 +83,22 @@ async function startMockRouterOSServer(opts: MockRouterOptions = {}) {
       for (const s of sentences) {
         const cmd = s.type;
         if (cmd === '/login') {
-          if (opts.legacyMd5 && !s.attrs.response) {
+          if (opts.legacyTrapOnInlineLogin && s.attrs.name && s.attrs.password) {
+            sock.write(encodeSentence(['!trap', '=message=cannot log in']));
+            sock.write(encodeSentence(['!done']));
+            continue;
+          }
+          if ((opts.legacyMd5 || opts.legacyTrapOnInlineLogin) && !s.attrs.response) {
             sock.write(encodeSentence(['!done', `=ret=${challenge}`]));
             continue;
           }
-          if (opts.legacyMd5 && s.attrs.response) {
+          if ((opts.legacyMd5 || opts.legacyTrapOnInlineLogin) && s.attrs.response) {
             const expected = computeLegacyMd5Response(expectedPass, challenge);
             if (s.attrs.name === 'admin' && s.attrs.response === expected) {
               sock.write(encodeSentence(['!done']));
             } else {
               sock.write(encodeSentence(['!trap', '=message=invalid user name or password']));
+              sock.write(encodeSentence(['!done']));
             }
             continue;
           }
@@ -98,6 +106,7 @@ async function startMockRouterOSServer(opts: MockRouterOptions = {}) {
             sock.write(encodeSentence(['!done']));
           } else {
             sock.write(encodeSentence(['!trap', '=message=invalid user name or password']));
+            sock.write(encodeSentence(['!done']));
           }
           continue;
         }
@@ -139,9 +148,31 @@ async function startMockRouterOSServer(opts: MockRouterOptions = {}) {
             if (l['.id'] === s.attrs['.id']) l.dynamic = 'false';
           }
           sock.write(encodeSentence(['!done']));
+        } else if (cmd === '/interface/wireless/registration-table/print') {
+          if (opts.trapLegacyWireless) {
+            sock.write(encodeSentence(['!trap', '=message=no such command prefix']));
+            sock.write(encodeSentence(['!done']));
+          } else {
+            writeRows(sock, []);
+          }
+        } else if (cmd === '/interface/wifi/registration-table/print') {
+          if (opts.trapLegacyWireless) {
+            writeRows(sock, [
+              {
+                '.id': '*W1',
+                interface: 'wifi1',
+                'mac-address': 'CC:DD:EE:11:22:33',
+                'signal-strength': '-58',
+                uptime: '1h10m',
+              },
+            ]);
+          } else {
+            writeRows(sock, []);
+          }
         } else if (cmd === '/user-manager/user/print') {
           if (opts.usermanVersion === 'v6') {
             sock.write(encodeSentence(['!trap', '=message=no such command prefix']));
+            sock.write(encodeSentence(['!done']));
           } else {
             writeRows(sock, umUsers);
           }
@@ -474,4 +505,34 @@ test('RouterOS v6 syncSubscribersToUserManager persists phone, owner name, locat
     server.close();
   }
 });
+
+test('BinaryApiSession stays synchronized after RouterOS !trap + !done and supports pre-6.43 inline-login trap fallback', async () => {
+  const { server, port } = await startMockRouterOSServer({
+    legacyTrapOnInlineLogin: true,
+    trapLegacyWireless: true,
+    usermanVersion: 'v6',
+  });
+  try {
+    const cfg: MikrotikConnectionConfig = {
+      host: '127.0.0.1',
+      resolvedIp: '127.0.0.1',
+      port,
+      username: 'admin',
+      password: 'routerpass123',
+      protocol: 'api',
+    };
+
+    const snap = await fetchFullMikrotikSnapshot(cfg);
+    assert.equal(snap.identity, 'Mousaad-CCR-Core');
+    // /interface/wireless trapped with !trap + !done, so /interface/wifi + dhcpLeases + monitor-traffic must stay aligned
+    assert.equal(snap.wireless.length, 1);
+    assert.equal(snap.wireless[0].macAddress, 'CC:DD:EE:11:22:33');
+    assert.equal(snap.dhcpLeases.length, 1);
+    assert.equal(snap.dhcpLeases[0].address, '192.168.88.50');
+    assert.equal(snap.interfaces[0].rxBps, 125_000_000);
+  } finally {
+    server.close();
+  }
+});
+
 

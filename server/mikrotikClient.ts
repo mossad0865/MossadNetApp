@@ -157,7 +157,7 @@ export interface MikrotikFullSnapshot {
   }>;
 }
 
-class BinaryApiSession {
+export class BinaryApiSession {
   private socket: net.Socket | tls.TLSSocket | null = null;
   private parser = new SentenceStreamParser();
   private queue: RouterOSSentence[] = [];
@@ -165,6 +165,7 @@ class BinaryApiSession {
     resolve: (rows: Record<string, string>[]) => void;
     reject: (err: Error) => void;
     collected: Record<string, string>[];
+    trapError?: Error;
     timer: ReturnType<typeof setTimeout>;
   }> = [];
 
@@ -220,9 +221,21 @@ class BinaryApiSession {
 
     // Attempt RouterOS 6.43+ login first
     const loginWords = ['/login', `=name=${config.username}`, `=password=${config.password}`];
-    const loginReply = await this.commandRaw(loginWords, timeoutMs);
-    const doneSentence = loginReply.find((s) => s.type === '!done');
-    const trapSentence = loginReply.find((s) => s.type === '!trap' || s.type === '!fatal');
+    let loginReply = await this.commandRaw(loginWords, timeoutMs);
+    let doneSentence = loginReply.find((s) => s.type === '!done');
+    let trapSentence = loginReply.find((s) => s.type === '!trap' || s.type === '!fatal');
+
+    // Legacy pre-6.43 RouterOS may reject inline =name/=password with !trap instead of returning =ret=.
+    // In that case, retry with an empty /login request to obtain the MD5 challenge.
+    if (trapSentence && !doneSentence?.attrs.ret) {
+      const challengeReply = await this.commandRaw(['/login'], timeoutMs);
+      const challengeDone = challengeReply.find((s) => s.type === '!done');
+      if (challengeDone?.attrs.ret) {
+        loginReply = challengeReply;
+        doneSentence = challengeDone;
+        trapSentence = undefined;
+      }
+    }
 
     if (trapSentence) {
       throw new Error(trapSentence.attrs.message || 'فشل تسجيل الدخول: اسم المستخدم أو كلمة المرور غير صحيحة.');
@@ -251,17 +264,26 @@ class BinaryApiSession {
 
     if (sentence.type === '!re') {
       waiter.collected.push(sentence.attrs);
+    } else if (sentence.type === '!trap') {
+      // RouterOS Binary API ALWAYS emits a trailing !done after !trap.
+      // Record the trap error and keep the waiter active until !done arrives so the
+      // trailing !done is consumed by THIS command instead of desynchronizing the next command.
+      waiter.trapError = new Error(sentence.attrs.message || 'رفض راوتر الميكروتيك تنفيذ الأمر.');
     } else if (sentence.type === '!done') {
       this.waiters.shift();
       clearTimeout(waiter.timer);
+      if (waiter.trapError) {
+        waiter.reject(waiter.trapError);
+        return;
+      }
       if (Object.keys(sentence.attrs).length > 0 && waiter.collected.length === 0) {
         waiter.collected.push({ __done: '1', ...sentence.attrs });
       }
       waiter.resolve(waiter.collected);
-    } else if (sentence.type === '!trap' || sentence.type === '!fatal') {
+    } else if (sentence.type === '!fatal') {
       this.waiters.shift();
       clearTimeout(waiter.timer);
-      waiter.reject(new Error(sentence.attrs.message || 'رفض راوتر الميكروتيك تنفيذ الأمر.'));
+      waiter.reject(new Error(sentence.attrs.message || 'أنهى راوتر الميكروتيك الاتصال بشكل غير متوقع.'));
     }
   }
 
@@ -466,6 +488,24 @@ export async function runMikrotikCommand(
   }
 }
 
+/**
+ * Opens a single reusable RouterOS Binary API session so callers like User Manager
+ * can execute multiple commands sequentially without opening a storm of TCP logins.
+ */
+export async function withMikrotikBinarySession<T>(
+  config: MikrotikConnectionConfig,
+  fn: (session: BinaryApiSession) => Promise<T>,
+  timeoutMs = 12000
+): Promise<T> {
+  const session = new BinaryApiSession();
+  try {
+    await session.connect(config, timeoutMs);
+    return await fn(session);
+  } finally {
+    session.close();
+  }
+}
+
 export async function testMikrotikConnection(
   config: MikrotikConnectionConfig
 ): Promise<{ identity: string; version: string; boardName: string }> {
@@ -557,11 +597,11 @@ export async function fetchFullMikrotikSnapshot(
     const queueRows = await safeFetch('/queue/simple/print', '/queue/simple', session);
     const logRows = await safeFetch('/log/print', '/log', session);
 
-    // Fetch live RX/TX bits-per-second via /interface/monitor-traffic (up to 12 running interfaces)
+    // Fetch live RX/TX bits-per-second via /interface/monitor-traffic (up to 8 running interfaces)
     const liveRates = new Map<string, { rxBps: number; txBps: number }>();
     const runningNames = ifaceRows
       .filter((i) => parseRosBool(i.running) && !parseRosBool(i.disabled) && i.name)
-      .slice(0, 12)
+      .slice(0, 8)
       .map((i) => String(i.name));
 
     if (runningNames.length > 0) {
@@ -590,7 +630,28 @@ export async function fetchFullMikrotikSnapshot(
           }
         }
       } catch {
-        // Safe fallback: keep byte counters if monitor-traffic isn't permitted
+        // Batch comma-separated monitor-traffic can fail on some RouterOS versions; fall through to per-interface fallback
+      }
+
+      // Per-interface fallback (up to 6 interfaces) when batch monitor-traffic returned nothing
+      if (liveRates.size === 0 && !isRest && session) {
+        for (const name of runningNames.slice(0, 6)) {
+          try {
+            const rows = await session.command(
+              ['/interface/monitor-traffic', `=interface=${name}`, '=once='],
+              2200
+            );
+            const row = rows[0];
+            if (row) {
+              liveRates.set(name, {
+                rxBps: parseRosNumber(row['rx-bits-per-second'], 0),
+                txBps: parseRosNumber(row['tx-bits-per-second'], 0),
+              });
+            }
+          } catch {
+            // Skip unsupported virtual interface
+          }
+        }
       }
     }
 

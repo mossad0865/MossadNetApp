@@ -301,7 +301,8 @@ async function runNativeRest(
 
 async function runNativeBatch(
   cfg: NativeMikrotikConfig,
-  commands: NativeCommandSpec[]
+  commands: NativeCommandSpec[],
+  timeoutMs = 12000
 ): Promise<NativeBatchItem[]> {
   if (cfg.protocol === 'rest-http' || cfg.protocol === 'rest-https') {
     const out: NativeBatchItem[] = [];
@@ -323,7 +324,7 @@ async function runNativeBatch(
     username: cfg.username,
     password: cfg.password,
     useTls: cfg.protocol === 'api-ssl',
-    timeoutMs: 10000,
+    timeoutMs,
     commands,
   });
   return resp.results ?? [];
@@ -347,12 +348,13 @@ export async function nativeFetchMikrotikSnapshot(
     { path: '/ip/hotspot/user/print' },
     { path: '/ip/hotspot/user/profile/print' },
     { path: '/interface/wireless/registration-table/print' },
+    { path: '/interface/wifi/registration-table/print' },
     { path: '/ip/dhcp-server/lease/print' },
     { path: '/queue/simple/print' },
     { path: '/log/print' },
   ];
 
-  const results = await runNativeBatch(cfg, cmds);
+  const results = await runNativeBatch(cfg, cmds, 15000);
   const rowsAt = (idx: number): Array<Record<string, string>> =>
     results[idx]?.ok && Array.isArray(results[idx].rows) ? results[idx].rows! : [];
 
@@ -374,17 +376,19 @@ export async function nativeFetchMikrotikSnapshot(
   const hsActiveRows = rowsAt(10);
   const hsUserRows = rowsAt(11);
   const hsProfileRows = rowsAt(12);
-  const wirelessRows = rowsAt(13);
-  const dhcpRows = rowsAt(14);
-  const queueRows = rowsAt(15);
-  const logRows = rowsAt(16);
+  const legacyWirelessRows = rowsAt(13);
+  const wifiV7Rows = rowsAt(14);
+  const wirelessRows = legacyWirelessRows.length > 0 ? legacyWirelessRows : wifiV7Rows;
+  const dhcpRows = rowsAt(15);
+  const queueRows = rowsAt(16);
+  const logRows = rowsAt(17);
 
-  // Live traffic rates on up to 12 running interfaces over a quick second batch (API only)
+  // Live traffic rates on up to 6 running interfaces (keeps Android snapshot fast)
   const liveRates = new Map<string, { rxBps: number; txBps: number }>();
   if (cfg.protocol === 'api' || cfg.protocol === 'api-ssl') {
     const runningNames = ifaceRows
       .filter((r) => parseBool(r.running) && !parseBool(r.disabled) && r.name)
-      .slice(0, 12)
+      .slice(0, 6)
       .map((r) => r.name);
     if (runningNames.length > 0) {
       try {
@@ -393,7 +397,8 @@ export async function nativeFetchMikrotikSnapshot(
           runningNames.map((name) => ({
             path: '/interface/monitor-traffic',
             args: [`=interface=${name}`, '=once='],
-          }))
+          })),
+          10000
         );
         runningNames.forEach((name, i) => {
           const row = rateResults[i]?.rows?.[0];
@@ -729,19 +734,19 @@ function toUserManMkConfig(cfg: NativeUserManConfig, version?: 'v7' | 'v6'): Nat
 export async function nativeConnectUserManager(
   cfg: NativeUserManConfig
 ): Promise<{ version: 'v7' | 'v6'; webReachable: boolean; snapshot: UserManSnapshot }> {
-  const webReachable = await nativeProbeUrlReachable(cfg.url);
+  const webProbePromise = nativeProbeUrlReachable(cfg.url);
   let detectedVersion: 'v7' | 'v6' = 'v7';
 
   if (cfg.preferredVersion === 'v7' || cfg.preferredVersion === 'auto') {
     const v7Cfg = toUserManMkConfig(cfg, 'v7');
-    const r7 = await runNativeBatch(v7Cfg, [{ path: '/user-manager/user/print' }]);
+    const r7 = await runNativeBatch(v7Cfg, [{ path: '/user-manager/user/print', args: ['=count-only='] }], 10000);
     if (r7[0]?.ok) {
       detectedVersion = 'v7';
     } else if (cfg.preferredVersion === 'v7') {
       throw new Error(r7[0]?.error || 'تعذر قراءة اليوزر مانجر v7.');
     } else {
       const v6Cfg = toUserManMkConfig(cfg, 'v6');
-      const r6 = await runNativeBatch(v6Cfg, [{ path: '/tool/user-manager/user/print' }]);
+      const r6 = await runNativeBatch(v6Cfg, [{ path: '/tool/user-manager/user/print', args: ['=count-only='] }], 10000);
       if (!r6[0]?.ok) {
         throw new Error(r6[0]?.error || r7[0]?.error || 'تعذر الاتصال باليوزر مانجر (v6 أو v7). تأكد من تفعيل حزمة User Manager ومنفذ API 8728.');
       }
@@ -749,13 +754,14 @@ export async function nativeConnectUserManager(
     }
   } else {
     const v6Cfg = toUserManMkConfig(cfg, 'v6');
-    const r6 = await runNativeBatch(v6Cfg, [{ path: '/tool/user-manager/user/print' }]);
+    const r6 = await runNativeBatch(v6Cfg, [{ path: '/tool/user-manager/user/print', args: ['=count-only='] }], 10000);
     if (!r6[0]?.ok) {
       throw new Error(r6[0]?.error || 'تعذر قراءة اليوزر مانجر v6.');
     }
     detectedVersion = 'v6';
   }
 
+  const webReachable = await webProbePromise;
   const snapshot = await nativeFetchUserManagerSnapshot(cfg, detectedVersion, webReachable);
   return { version: detectedVersion, webReachable, snapshot };
 }
@@ -766,14 +772,15 @@ export async function nativeFetchUserManagerSnapshot(
   knownWebReachable?: boolean
 ): Promise<UserManSnapshot> {
   const mkCfg = toUserManMkConfig(cfg, version);
-  const webReachable = knownWebReachable ?? (await nativeProbeUrlReachable(cfg.url));
+  const webProbePromise =
+    knownWebReachable !== undefined ? Promise.resolve(knownWebReachable) : nativeProbeUrlReachable(cfg.url);
   const cmds: NativeCommandSpec[] =
     version === 'v7'
       ? [
           { path: '/user-manager/user/print' },
           { path: '/user-manager/profile/print' },
           { path: '/user-manager/user-profile/print' },
-          { path: '/user-manager/session/print' },
+          { path: '/user-manager/session/print', args: ['?active=true'] },
           { path: '/user-manager/router/print' },
           { path: '/user-manager/limitation/print' },
           { path: '/user-manager/profile-limitation/print' },
@@ -781,24 +788,24 @@ export async function nativeFetchUserManagerSnapshot(
       : [
           { path: '/tool/user-manager/user/print' },
           { path: '/tool/user-manager/profile/print' },
-          { path: '/tool/user-manager/user/print' },
-          { path: '/tool/user-manager/session/print' },
+          { path: '/tool/user-manager/session/print', args: ['?active=true'] },
           { path: '/tool/user-manager/router/print' },
           { path: '/tool/user-manager/profile/limitation/print' },
           { path: '/tool/user-manager/profile/profile-limitation/print' },
         ];
 
-  const results = await runNativeBatch(mkCfg, cmds);
+  const results = await runNativeBatch(mkCfg, cmds, 18000);
+  const webReachable = await webProbePromise;
   const rowsAt = (idx: number): Array<Record<string, string>> =>
     results[idx]?.ok && Array.isArray(results[idx].rows) ? results[idx].rows! : [];
 
   const userRows = rowsAt(0);
   const profileRows = rowsAt(1);
   const userProfileRows = version === 'v7' ? rowsAt(2) : [];
-  const sessionRows = rowsAt(3);
-  const routerRows = rowsAt(4);
-  const limitRows = rowsAt(5);
-  const profLimRows = rowsAt(6);
+  const sessionRows = version === 'v7' ? rowsAt(3) : rowsAt(2);
+  const routerRows = version === 'v7' ? rowsAt(4) : rowsAt(3);
+  const limitRows = version === 'v7' ? rowsAt(5) : rowsAt(4);
+  const profLimRows = version === 'v7' ? rowsAt(6) : rowsAt(5);
 
   const limitations: UserManLimitation[] = limitRows.map((lim, idx) => ({
     id: lim['.id'] || `uml-${idx}`,

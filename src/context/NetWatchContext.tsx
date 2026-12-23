@@ -869,12 +869,14 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         (snap) => {
           if (!snap.exists()) return;
           const d = snap.data();
-          const nextRole: 'admin' | 'collector' | 'viewer' =
+          const nextRole: 'admin' | 'collector' | 'viewer' | 'pending' =
             isBootEmail || d.role === 'admin'
               ? 'admin'
               : d.role === 'collector'
                 ? 'collector'
-                : 'viewer';
+                : d.role === 'pending'
+                  ? 'pending'
+                  : 'viewer';
           const nextZone = d.collectorZone ? String(d.collectorZone) : undefined;
           setUserProfile((prev) => {
             if (

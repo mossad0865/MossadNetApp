@@ -58,13 +58,21 @@ function readLs<T>(key: string, fallback: T): T {
   }
 }
 
+const lsWriteTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
 function writeLs<T>(key: string, value: T): void {
-  try {
-    if (typeof window === 'undefined') return;
-    window.localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // ignore quota errors
-  }
+  if (typeof window === 'undefined') return;
+  const existingTimer = lsWriteTimers.get(key);
+  if (existingTimer) clearTimeout(existingTimer);
+  const timer = setTimeout(() => {
+    lsWriteTimers.delete(key);
+    try {
+      window.localStorage.setItem(key, JSON.stringify(value));
+    } catch {
+      // ignore quota errors
+    }
+  }, 800);
+  lsWriteTimers.set(key, timer);
 }
 
 function toIso(val: unknown): string {
@@ -450,178 +458,195 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
   }, [mode, customerProfile?.accessKey, customerProfile?.fullName, customerProfile?.umUsername]);
 
-  // Staff (Admin & Collector) real-time Firestore listeners
+  // Staff (Admin & Collector) real-time Firestore listeners (deferred slightly after initial paint for snappier boot)
   useEffect(() => {
     if (mode !== 'firebase' || !isStaff) return;
+    let cancelled = false;
     const unsubs: Array<() => void> = [];
 
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, 'billingInvoices'), limit(500)),
-        (snap) => {
-          const list: BillingInvoice[] = snap.docs.map((d) => {
-            const x = d.data() as Record<string, unknown>;
-            const amountEgp = Number(x.amountEgp ?? 0);
-            const paidAmountEgp = Number(x.paidAmountEgp ?? 0);
-            const dueDate = String(x.dueDate ?? TODAY_ISO);
-            return {
-              id: d.id,
-              accessKey: x.accessKey ? String(x.accessKey) : undefined,
-              customerName: String(x.customerName ?? ''),
-              phone: x.phone ? String(x.phone) : undefined,
-              umUsername: String(x.umUsername ?? ''),
-              packageName: x.packageName ? String(x.packageName) : undefined,
-              amountEgp,
-              paidAmountEgp,
-              status:
-                x.status === 'paid' || x.status === 'partial' || x.status === 'overdue' || x.status === 'unpaid'
-                  ? x.status
-                  : resolveInvoiceStatus(amountEgp, paidAmountEgp, dueDate),
-              paymentMethod: (x.paymentMethod as PaymentMethod) || 'cash',
-              referenceNumber: x.referenceNumber ? String(x.referenceNumber) : undefined,
-              collectedByUid: x.collectedByUid ? String(x.collectedByUid) : undefined,
-              collectedByName: x.collectedByName ? String(x.collectedByName) : undefined,
-              collectorZone: x.collectorZone ? String(x.collectorZone) : undefined,
-              settledToAdmin: Boolean(x.settledToAdmin),
-              settledAt: x.settledAt ? toIso(x.settledAt) : undefined,
-              dueDate,
-              paidAt: x.paidAt ? toIso(x.paidAt) : undefined,
-              notes: x.notes ? String(x.notes) : undefined,
-              createdAt: toIso(x.createdAt),
-              updatedAt: x.updatedAt ? toIso(x.updatedAt) : undefined,
-            };
-          });
-          list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-          setInvoices(list);
-          writeLs(LS_INVOICES, list);
-        },
-        () => {}
-      )
-    );
+    const startTimer = window.setTimeout(() => {
+      if (cancelled) return;
 
-    if (isAdmin) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'expenses'), limit(300)),
+          query(collection(db, 'billingInvoices'), limit(500)),
           (snap) => {
-            const list: ExpenseRecord[] = snap.docs.map((d) => {
+            const list: BillingInvoice[] = snap.docs.map((d) => {
               const x = d.data() as Record<string, unknown>;
+              const amountEgp = Number(x.amountEgp ?? 0);
+              const paidAmountEgp = Number(x.paidAmountEgp ?? 0);
+              const dueDate = String(x.dueDate ?? TODAY_ISO);
               return {
                 id: d.id,
-                category: (x.category as ExpenseRecord['category']) || 'other',
-                title: String(x.title ?? ''),
-                amountEgp: Number(x.amountEgp ?? 0),
-                date: String(x.date ?? TODAY_ISO),
+                accessKey: x.accessKey ? String(x.accessKey) : undefined,
+                customerName: String(x.customerName ?? ''),
+                phone: x.phone ? String(x.phone) : undefined,
+                umUsername: String(x.umUsername ?? ''),
+                packageName: x.packageName ? String(x.packageName) : undefined,
+                amountEgp,
+                paidAmountEgp,
+                status:
+                  x.status === 'paid' || x.status === 'partial' || x.status === 'overdue' || x.status === 'unpaid'
+                    ? x.status
+                    : resolveInvoiceStatus(amountEgp, paidAmountEgp, dueDate),
+                paymentMethod: (x.paymentMethod as PaymentMethod) || 'cash',
+                referenceNumber: x.referenceNumber ? String(x.referenceNumber) : undefined,
+                collectedByUid: x.collectedByUid ? String(x.collectedByUid) : undefined,
+                collectedByName: x.collectedByName ? String(x.collectedByName) : undefined,
+                collectorZone: x.collectorZone ? String(x.collectorZone) : undefined,
+                settledToAdmin: Boolean(x.settledToAdmin),
+                settledAt: x.settledAt ? toIso(x.settledAt) : undefined,
+                dueDate,
+                paidAt: x.paidAt ? toIso(x.paidAt) : undefined,
                 notes: x.notes ? String(x.notes) : undefined,
-                createdBy: x.createdBy ? String(x.createdBy) : undefined,
                 createdAt: toIso(x.createdAt),
                 updatedAt: x.updatedAt ? toIso(x.updatedAt) : undefined,
               };
             });
-            list.sort((a, b) => b.date.localeCompare(a.date));
-            setExpenses(list);
-            writeLs(LS_EXPENSES, list);
+            list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+            setInvoices(list);
+            writeLs(LS_INVOICES, list);
           },
-          () => {}
+          (err) => {
+            console.warn('[WispOps] billingInvoices listener error:', err.message);
+          }
         )
       );
-    }
 
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, 'renewalRequests'), limit(200)),
-        (snap) => {
-          const list: RenewalRequest[] = snap.docs.map((d) => {
-            const x = d.data() as Record<string, unknown>;
-            return {
-              id: d.id,
-              accessKey: String(x.accessKey ?? d.id),
-              customerName: String(x.customerName ?? ''),
-              phone: x.phone ? String(x.phone) : undefined,
-              umUsername: String(x.umUsername ?? ''),
-              requestedProfile: String(x.requestedProfile ?? ''),
-              amountEgp: Number(x.amountEgp ?? 0),
-              paymentMethod: (x.paymentMethod as PaymentMethod) || 'vodafone_cash',
-              paymentReference: x.paymentReference ? String(x.paymentReference) : undefined,
-              receiptNote: x.receiptNote ? String(x.receiptNote) : undefined,
-              status: x.status === 'approved' || x.status === 'rejected' ? x.status : 'pending',
-              reviewedBy: x.reviewedBy ? String(x.reviewedBy) : undefined,
-              adminNote: x.adminNote ? String(x.adminNote) : undefined,
-              createdAt: toIso(x.createdAt),
-              reviewedAt: x.reviewedAt ? toIso(x.reviewedAt) : undefined,
-            };
-          });
-          list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-          setRenewalRequests(list);
-          writeLs(LS_RENEWALS, list);
-        },
-        () => {}
-      )
-    );
+      if (isAdmin) {
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, 'expenses'), limit(300)),
+            (snap) => {
+              const list: ExpenseRecord[] = snap.docs.map((d) => {
+                const x = d.data() as Record<string, unknown>;
+                return {
+                  id: d.id,
+                  category: (x.category as ExpenseRecord['category']) || 'other',
+                  title: String(x.title ?? ''),
+                  amountEgp: Number(x.amountEgp ?? 0),
+                  date: String(x.date ?? TODAY_ISO),
+                  notes: x.notes ? String(x.notes) : undefined,
+                  createdBy: x.createdBy ? String(x.createdBy) : undefined,
+                  createdAt: toIso(x.createdAt),
+                  updatedAt: x.updatedAt ? toIso(x.updatedAt) : undefined,
+                };
+              });
+              list.sort((a, b) => b.date.localeCompare(a.date));
+              setExpenses(list);
+              writeLs(LS_EXPENSES, list);
+            },
+            (err) => {
+              console.warn('[WispOps] expenses listener error:', err.message);
+            }
+          )
+        );
+      }
 
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, 'supportTickets'), limit(200)),
-        (snap) => {
-          const list: SupportTicket[] = snap.docs.map((d) => {
-            const x = d.data() as Record<string, unknown>;
-            return {
-              id: d.id,
-              accessKey: String(x.accessKey ?? d.id),
-              customerName: String(x.customerName ?? ''),
-              phone: x.phone ? String(x.phone) : undefined,
-              umUsername: String(x.umUsername ?? ''),
-              category: (x.category as TicketCategory) || 'other',
-              description: String(x.description ?? ''),
-              status: x.status === 'in_progress' || x.status === 'resolved' ? x.status : 'open',
-              adminReply: x.adminReply ? String(x.adminReply) : undefined,
-              assignedTo: x.assignedTo ? String(x.assignedTo) : undefined,
-              createdAt: toIso(x.createdAt),
-              updatedAt: x.updatedAt ? toIso(x.updatedAt) : undefined,
-            };
-          });
-          list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-          setSupportTickets(list);
-          writeLs(LS_TICKETS, list);
-        },
-        () => {}
-      )
-    );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'renewalRequests'), limit(200)),
+          (snap) => {
+            const list: RenewalRequest[] = snap.docs.map((d) => {
+              const x = d.data() as Record<string, unknown>;
+              return {
+                id: d.id,
+                accessKey: String(x.accessKey ?? d.id),
+                customerName: String(x.customerName ?? ''),
+                phone: x.phone ? String(x.phone) : undefined,
+                umUsername: String(x.umUsername ?? ''),
+                requestedProfile: String(x.requestedProfile ?? ''),
+                amountEgp: Number(x.amountEgp ?? 0),
+                paymentMethod: (x.paymentMethod as PaymentMethod) || 'vodafone_cash',
+                paymentReference: x.paymentReference ? String(x.paymentReference) : undefined,
+                receiptNote: x.receiptNote ? String(x.receiptNote) : undefined,
+                status: x.status === 'approved' || x.status === 'rejected' ? x.status : 'pending',
+                reviewedBy: x.reviewedBy ? String(x.reviewedBy) : undefined,
+                adminNote: x.adminNote ? String(x.adminNote) : undefined,
+                createdAt: toIso(x.createdAt),
+                reviewedAt: x.reviewedAt ? toIso(x.reviewedAt) : undefined,
+              };
+            });
+            list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+            setRenewalRequests(list);
+            writeLs(LS_RENEWALS, list);
+          },
+          (err) => {
+            console.warn('[WispOps] renewalRequests listener error:', err.message);
+          }
+        )
+      );
 
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, 'routerProfiles'), limit(50)),
-        (snap) => {
-          const list: RouterProfile[] = snap.docs.map((d) => {
-            const x = d.data() as Record<string, unknown>;
-            return {
-              id: d.id,
-              name: String(x.name ?? d.id),
-              site: x.site ? String(x.site) : undefined,
-              host: String(x.host ?? '10.10.10.1'),
-              port: Number(x.port ?? 8728),
-              protocol:
-                x.protocol === 'api-ssl' || x.protocol === 'rest-https' || x.protocol === 'rest-http'
-                  ? x.protocol
-                  : 'api',
-              username: String(x.username ?? 'admin'),
-              usermanUrl: String(x.usermanUrl ?? `http://${x.host ?? '10.10.10.1'}/userman`),
-              usermanVersion:
-                x.usermanVersion === 'v7' || x.usermanVersion === 'v6' ? x.usermanVersion : 'auto',
-              isDefault: Boolean(x.isDefault),
-              enabled: x.enabled !== false,
-              notes: x.notes ? String(x.notes) : undefined,
-              updatedAt: x.updatedAt ? toIso(x.updatedAt) : undefined,
-            };
-          });
-          setRouterProfiles(list);
-          writeLs(LS_ROUTERS, list);
-        },
-        () => {}
-      )
-    );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'supportTickets'), limit(200)),
+          (snap) => {
+            const list: SupportTicket[] = snap.docs.map((d) => {
+              const x = d.data() as Record<string, unknown>;
+              return {
+                id: d.id,
+                accessKey: String(x.accessKey ?? d.id),
+                customerName: String(x.customerName ?? ''),
+                phone: x.phone ? String(x.phone) : undefined,
+                umUsername: String(x.umUsername ?? ''),
+                category: (x.category as TicketCategory) || 'other',
+                description: String(x.description ?? ''),
+                status: x.status === 'in_progress' || x.status === 'resolved' ? x.status : 'open',
+                adminReply: x.adminReply ? String(x.adminReply) : undefined,
+                assignedTo: x.assignedTo ? String(x.assignedTo) : undefined,
+                createdAt: toIso(x.createdAt),
+                updatedAt: x.updatedAt ? toIso(x.updatedAt) : undefined,
+              };
+            });
+            list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+            setSupportTickets(list);
+            writeLs(LS_TICKETS, list);
+          },
+          (err) => {
+            console.warn('[WispOps] supportTickets listener error:', err.message);
+          }
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'routerProfiles'), limit(50)),
+          (snap) => {
+            const list: RouterProfile[] = snap.docs.map((d) => {
+              const x = d.data() as Record<string, unknown>;
+              return {
+                id: d.id,
+                name: String(x.name ?? d.id),
+                site: x.site ? String(x.site) : undefined,
+                host: String(x.host ?? '10.10.10.1'),
+                port: Number(x.port ?? 8728),
+                protocol:
+                  x.protocol === 'api-ssl' || x.protocol === 'rest-https' || x.protocol === 'rest-http'
+                    ? x.protocol
+                    : 'api',
+                username: String(x.username ?? 'admin'),
+                usermanUrl: String(x.usermanUrl ?? `http://${x.host ?? '10.10.10.1'}/userman`),
+                usermanVersion:
+                  x.usermanVersion === 'v7' || x.usermanVersion === 'v6' ? x.usermanVersion : 'auto',
+                isDefault: Boolean(x.isDefault),
+                enabled: x.enabled !== false,
+                notes: x.notes ? String(x.notes) : undefined,
+                updatedAt: x.updatedAt ? toIso(x.updatedAt) : undefined,
+              };
+            });
+            setRouterProfiles(list);
+            writeLs(LS_ROUTERS, list);
+          },
+          (err) => {
+            console.warn('[WispOps] routerProfiles listener error:', err.message);
+          }
+        )
+      );
+    }, 800);
 
     return () => {
+      cancelled = true;
+      window.clearTimeout(startTimer);
       for (const u of unsubs) u();
     };
   }, [mode, isStaff, isAdmin]);
@@ -717,28 +742,23 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return next;
       });
       if (mode === 'firebase' && isStaff) {
-        const payload: Record<string, unknown> = {
-          customerName: updated.customerName.slice(0, 120),
-          umUsername: updated.umUsername.slice(0, 80),
-          amountEgp: updated.amountEgp,
+        // Use updateDoc WITHOUT createdAt so Firestore Timestamp immutability rule (incoming().createdAt == existing().createdAt) passes
+        const patch: Record<string, unknown> = {
           paidAmountEgp: updated.paidAmountEgp,
           status: updated.status,
           paymentMethod: updated.paymentMethod,
-          dueDate: updated.dueDate,
-          settledToAdmin: updated.settledToAdmin,
-          createdAt: existing.createdAt,
           updatedAt: serverTimestamp(),
         };
-        if (updated.accessKey) payload.accessKey = updated.accessKey;
-        if (updated.phone) payload.phone = updated.phone;
-        if (updated.packageName) payload.packageName = updated.packageName;
-        if (updated.referenceNumber) payload.referenceNumber = updated.referenceNumber;
-        if (updated.collectedByUid) payload.collectedByUid = updated.collectedByUid;
-        if (updated.collectedByName) payload.collectedByName = updated.collectedByName;
-        if (updated.collectorZone) payload.collectorZone = updated.collectorZone;
-        if (updated.paidAt) payload.paidAt = updated.paidAt;
-        if (updated.notes) payload.notes = updated.notes;
-        await setDoc(doc(db, 'billingInvoices', invoiceId), payload, { merge: true });
+        if (isAdmin) {
+          patch.settledToAdmin = updated.settledToAdmin;
+        }
+        if (updated.referenceNumber !== undefined) patch.referenceNumber = updated.referenceNumber.slice(0, 80);
+        if (updated.collectedByUid) patch.collectedByUid = updated.collectedByUid;
+        if (updated.collectedByName) patch.collectedByName = updated.collectedByName.slice(0, 120);
+        if (updated.collectorZone) patch.collectorZone = updated.collectorZone.slice(0, 80);
+        if (updated.paidAt) patch.paidAt = updated.paidAt;
+        if (updated.notes !== undefined) patch.notes = updated.notes.slice(0, 300);
+        await updateDoc(doc(db, 'billingInvoices', invoiceId), patch);
       }
     },
     [invoices, mode, isStaff, isAdmin, user]
@@ -879,17 +899,17 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setCustomerRenewalRequest(reqObj);
       setRenewalRequests((prev) => [reqObj, ...prev.filter((r) => r.id !== reqObj.id)]);
       if (mode === 'customer') {
+        const updatePatch: Record<string, unknown> = {
+          requestedProfile: reqObj.requestedProfile,
+          amountEgp: reqObj.amountEgp,
+          paymentMethod: reqObj.paymentMethod,
+          paymentReference: reqObj.paymentReference || '',
+          receiptNote: reqObj.receiptNote || '',
+          status: 'pending',
+          createdAt: serverTimestamp(),
+        };
         if (isResubmit) {
-          const patch: Record<string, unknown> = {
-            requestedProfile: reqObj.requestedProfile,
-            amountEgp: reqObj.amountEgp,
-            paymentMethod: reqObj.paymentMethod,
-            paymentReference: reqObj.paymentReference || '',
-            receiptNote: reqObj.receiptNote || '',
-            status: 'pending',
-            createdAt: serverTimestamp(),
-          };
-          await updateDoc(doc(db, 'renewalRequests', reqObj.id), patch);
+          await updateDoc(doc(db, 'renewalRequests', reqObj.id), updatePatch);
         } else {
           const payload: Record<string, unknown> = {
             accessKey: reqObj.accessKey,
@@ -904,7 +924,12 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
           if (reqObj.phone) payload.phone = reqObj.phone.slice(0, 32);
           if (reqObj.paymentReference) payload.paymentReference = reqObj.paymentReference;
           if (reqObj.receiptNote) payload.receiptNote = reqObj.receiptNote;
-          await setDoc(doc(db, 'renewalRequests', reqObj.id), payload);
+          try {
+            await setDoc(doc(db, 'renewalRequests', reqObj.id), payload);
+          } catch {
+            // Document may already exist from a prior reviewed submission -> use allowed update fields
+            await updateDoc(doc(db, 'renewalRequests', reqObj.id), updatePatch);
+          }
         }
       }
     },
@@ -980,13 +1005,14 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setCustomerSupportTicket(ticket);
       setSupportTickets((prev) => [ticket, ...prev.filter((t) => t.id !== ticket.id)]);
       if (mode === 'customer') {
+        const updatePatch = {
+          category: ticket.category,
+          description: ticket.description,
+          status: 'open',
+          updatedAt: serverTimestamp(),
+        };
         if (isUpdate) {
-          await updateDoc(doc(db, 'supportTickets', ticket.id), {
-            category: ticket.category,
-            description: ticket.description,
-            status: 'open',
-            updatedAt: serverTimestamp(),
-          });
+          await updateDoc(doc(db, 'supportTickets', ticket.id), updatePatch);
         } else {
           const payload: Record<string, unknown> = {
             accessKey: ticket.accessKey,
@@ -999,7 +1025,12 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
             updatedAt: serverTimestamp(),
           };
           if (ticket.phone) payload.phone = ticket.phone.slice(0, 32);
-          await setDoc(doc(db, 'supportTickets', ticket.id), payload);
+          try {
+            await setDoc(doc(db, 'supportTickets', ticket.id), payload);
+          } catch {
+            // Document may already exist from a prior ticket -> use allowed update fields
+            await updateDoc(doc(db, 'supportTickets', ticket.id), updatePatch);
+          }
         }
       }
     },
@@ -1155,11 +1186,13 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const safeLat = Math.max(-90, Math.min(90, Number(lat.toFixed(6))));
       const safeLng = Math.max(-180, Math.min(180, Number(lng.toFixed(6))));
       if (mode === 'firebase' && isAdmin) {
+        // Single atomic Firestore update; NetWatchContext's live devices listener updates local state automatically
         await updateDoc(doc(db, 'devices', deviceId), {
           lat: safeLat,
           lng: safeLng,
           updatedAt: serverTimestamp(),
         });
+        return;
       }
       await saveDevice(
         {
