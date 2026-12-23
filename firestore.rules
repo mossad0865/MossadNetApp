@@ -150,7 +150,9 @@ service cloud.firestore {
     }
 
     function isBootstrappedAdmin() {
-      return hasVerifiedEmail() && request.auth.token.email.lower() == 'mohs76766@gmail.com';
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'mohs76766@gmail.com';
     }
 
     function isInvitedAdmin() {
