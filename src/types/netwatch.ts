@@ -12,7 +12,7 @@ export type CommandType =
   | 'backup_now'
   | 'reboot_device';
 export type CommandStatus = 'pending' | 'running' | 'done' | 'failed';
-export type UserRole = 'admin' | 'viewer' | 'pending';
+export type UserRole = 'admin' | 'collector' | 'viewer' | 'pending';
 export type MetricRange = '1h' | '24h' | '7d';
 
 export interface UserProfile {
@@ -20,6 +20,7 @@ export interface UserProfile {
   email: string;
   displayName?: string;
   role: UserRole;
+  collectorZone?: string;
   createdAt?: string;
 }
 
@@ -42,6 +43,8 @@ export interface Device {
   enabled: boolean;
   maintenanceMode?: boolean;
   notes?: string;
+  lat?: number;
+  lng?: number;
   updatedAt?: string;
 }
 
@@ -178,6 +181,10 @@ export interface PortalConfig {
   customerPortalUrl: string;
   defaultPasswordMode: PortalPasswordMode;
   defaultFixedPassword: string;
+  vodafoneCashNumber?: string;
+  instapayHandle?: string;
+  fawryCode?: string;
+  whatsappSupportPhone?: string;
   updatedAt?: string;
 }
 
@@ -208,8 +215,121 @@ export interface PortalProfile {
   framedIp?: string;
   portalPasswordHint?: string;
   enabled: boolean;
+  lat?: number;
+  lng?: number;
   lastSyncedAt: string;
   updatedAt?: string;
+}
+
+export type PaymentMethod = 'cash' | 'vodafone_cash' | 'instapay' | 'fawry' | 'bank';
+export type BillingStatus = 'paid' | 'partial' | 'unpaid' | 'overdue';
+export type ExpenseCategory = 'bandwidth' | 'electricity' | 'tower_rent' | 'maintenance' | 'salaries' | 'other';
+export type TicketCategory = 'no_internet' | 'slow_speed' | 'wifi_change' | 'billing' | 'other';
+export type TicketStatus = 'open' | 'in_progress' | 'resolved';
+
+export interface BillingInvoice {
+  id: string;
+  accessKey?: string;
+  customerName: string;
+  phone?: string;
+  umUsername: string;
+  packageName?: string;
+  amountEgp: number;
+  paidAmountEgp: number;
+  status: BillingStatus;
+  paymentMethod: PaymentMethod;
+  referenceNumber?: string;
+  collectedByUid?: string;
+  collectedByName?: string;
+  collectorZone?: string;
+  settledToAdmin: boolean;
+  settledAt?: string;
+  dueDate: string;
+  paidAt?: string;
+  notes?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface ExpenseRecord {
+  id: string;
+  category: ExpenseCategory;
+  title: string;
+  amountEgp: number;
+  date: string;
+  notes?: string;
+  createdBy?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface RenewalRequest {
+  id: string;
+  accessKey: string;
+  customerName: string;
+  phone?: string;
+  umUsername: string;
+  requestedProfile: string;
+  amountEgp: number;
+  paymentMethod: PaymentMethod;
+  paymentReference?: string;
+  receiptNote?: string;
+  status: 'pending' | 'approved' | 'rejected';
+  reviewedBy?: string;
+  adminNote?: string;
+  createdAt: string;
+  reviewedAt?: string;
+}
+
+export interface SupportTicket {
+  id: string;
+  accessKey: string;
+  customerName: string;
+  phone?: string;
+  umUsername: string;
+  category: TicketCategory;
+  description: string;
+  status: TicketStatus;
+  adminReply?: string;
+  assignedTo?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface NetworkAnnouncement {
+  id: string;
+  title: string;
+  message: string;
+  severity: 'info' | 'warning' | 'outage';
+  affectedSite?: string;
+  active: boolean;
+  createdAt: string;
+  expiresAt?: string;
+  updatedAt?: string;
+}
+
+export interface RouterProfile {
+  id: string;
+  name: string;
+  site?: string;
+  host: string;
+  port: number;
+  protocol: 'api' | 'api-ssl' | 'rest-https' | 'rest-http';
+  username: string;
+  usermanUrl: string;
+  usermanVersion: 'auto' | 'v7' | 'v6';
+  isDefault: boolean;
+  enabled: boolean;
+  notes?: string;
+  updatedAt?: string;
+}
+
+export interface FcmTokenRecord {
+  id: string;
+  uid: string;
+  token: string;
+  platform: 'web' | 'android' | 'desktop';
+  updatedAt: string;
 }
 
 export interface AppUpdatePolicy {
@@ -234,6 +354,10 @@ export type ActiveTab =
   | 'mikrotik'
   | 'userman'
   | 'portal'
+  | 'billing'
+  | 'tickets'
+  | 'geomap'
+  | 'reports'
   | 'alerts'
   | 'clients'
   | 'topology'
@@ -292,4 +416,42 @@ export const COMMAND_TYPE_LABELS: Record<CommandType, string> = {
   change_profile: 'تغيير باقة السرعة',
   backup_now: 'نسخ احتياطي فوري',
   reboot_device: 'إعادة تشغيل الجهاز',
+};
+
+export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
+  cash: 'نقدي (كاش)',
+  vodafone_cash: 'فودافون كاش',
+  instapay: 'إنستاباي (InstaPay)',
+  fawry: 'فوري (Fawry)',
+  bank: 'تحويل بنكي',
+};
+
+export const BILLING_STATUS_LABELS: Record<BillingStatus, string> = {
+  paid: 'مدفوع',
+  partial: 'دفع جزئي',
+  unpaid: 'غير مدفوع',
+  overdue: 'متأخر',
+};
+
+export const EXPENSE_CATEGORY_LABELS: Record<ExpenseCategory, string> = {
+  bandwidth: 'اشتراك خط الإنترنت الرئيسي',
+  electricity: 'كهرباء ومولدات',
+  tower_rent: 'إيجار أبراج ومواقع',
+  maintenance: 'صيانة وقطع غيار',
+  salaries: 'رواتب وعمولات',
+  other: 'مصروفات أخرى',
+};
+
+export const TICKET_CATEGORY_LABELS: Record<TicketCategory, string> = {
+  no_internet: 'الإنترنت فاصل',
+  slow_speed: 'السرعة بطيئة / تقطيع',
+  wifi_change: 'تغيير اسم/كلمة مرور الواي فاي',
+  billing: 'استفسار عن الفاتورة أو الباقة',
+  other: 'مشكلة أخرى',
+};
+
+export const TICKET_STATUS_LABELS: Record<TicketStatus, string> = {
+  open: 'جديد',
+  in_progress: 'جاري المتابعة',
+  resolved: 'تم الحل',
 };

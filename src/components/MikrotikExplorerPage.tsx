@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Cpu,
   Download,
   Eye,
@@ -19,6 +20,7 @@ import {
   ScrollText,
   Search,
   Server,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
   Unplug,
@@ -33,6 +35,7 @@ import {
   type MikrotikProtocolMode,
 } from '../data/mikrotikDemo';
 import { useNetWatch } from '../context/NetWatchContext';
+import { useWispOps } from '../context/WispOpsContext';
 import {
   buildBackendApiHeaders,
   formatConnectionError,
@@ -45,6 +48,12 @@ import {
   type NativeMikrotikConfig,
 } from '../lib/nativeBridge';
 import { isAdminVaultConfigured } from '../lib/adminVault';
+import {
+  detectMacCloningAndSharing,
+  evaluateLiveWirelessCcq,
+  evaluateTowerSignalHealth,
+} from '../lib/mikrotikHealth';
+import { loadLocalRouterSecretsMap } from '../lib/multiRouter';
 import { formatBps, formatBytes } from '../utils/metrics';
 import { CpeAccessModal } from './CpeAccessModal';
 
@@ -65,7 +74,32 @@ const PROTOCOL_DEFAULT_PORT: Record<MikrotikProtocolMode, number> = {
 };
 
 export const MikrotikExplorerPage: React.FC = () => {
-  const { saveDevice, isAdmin, portalConfig, adminVault, saveAdminVault } = useNetWatch();
+  const {
+    devices,
+    deviceStates,
+    clients,
+    saveDevice,
+    isAdmin,
+    portalConfig,
+    adminVault,
+    saveAdminVault,
+  } = useNetWatch();
+  const {
+    routerProfiles,
+    activeRouterId,
+    saveRouterProfile,
+    deleteRouterProfile,
+    selectActiveRouter,
+  } = useWispOps();
+
+  // Multi-router manager inline form
+  const [addRouterOpen, setAddRouterOpen] = useState(false);
+  const [newRouterName, setNewRouterName] = useState('');
+  const [newRouterSite, setNewRouterSite] = useState('');
+  const [newRouterHost, setNewRouterHost] = useState('');
+  const [newRouterPort, setNewRouterPort] = useState('8728');
+  const [newRouterUser, setNewRouterUser] = useState('admin');
+  const [newRouterPass, setNewRouterPass] = useState('');
 
   // Connection form state (pre-filled automatically from local encrypted device vault)
   const [host, setHost] = useState(
@@ -576,6 +610,63 @@ export const MikrotikExplorerPage: React.FC = () => {
         ]
       : [];
 
+  const macAlerts = useMemo(
+    () => detectMacCloningAndSharing({ snapshot, fleetClients: clients }),
+    [snapshot, clients]
+  );
+
+  const towerSignalWarnings = useMemo(
+    () => evaluateTowerSignalHealth(devices, deviceStates),
+    [devices, deviceStates]
+  );
+
+  const liveWirelessWarnings = useMemo(
+    () => evaluateLiveWirelessCcq(snapshot),
+    [snapshot]
+  );
+
+  const handleSwitchRouter = async (routerId: string) => {
+    const target = routerProfiles.find((r) => r.id === routerId);
+    if (!target) return;
+    await selectActiveRouter(routerId);
+    const localSecret = loadLocalRouterSecretsMap()[routerId];
+    setHost(target.host);
+    setPort(String(target.port));
+    setProtocol(target.protocol);
+    setUsername(target.username);
+    if (localSecret?.mikrotikPassword) {
+      setPassword(localSecret.mikrotikPassword);
+    }
+    setSnapshot(null);
+    setToast(`تم التبديل إلى الراوتر: ${target.name} (${target.host}). اضغط "اتصال" لقراءة بياناته.`);
+  };
+
+  const handleAddRouter = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newRouterName.trim() || !newRouterHost.trim()) return;
+    await saveRouterProfile(
+      {
+        name: newRouterName.trim(),
+        site: newRouterSite.trim() || undefined,
+        host: newRouterHost.trim(),
+        port: Number(newRouterPort) || 8728,
+        protocol: 'api',
+        username: newRouterUser.trim() || 'admin',
+        usermanUrl: `http://${newRouterHost.trim()}/userman`,
+        usermanVersion: 'auto',
+        isDefault: routerProfiles.length === 0,
+        enabled: true,
+      },
+      newRouterPass ? { mikrotikPassword: newRouterPass } : undefined
+    );
+    setNewRouterName('');
+    setNewRouterSite('');
+    setNewRouterHost('');
+    setNewRouterPass('');
+    setAddRouterOpen(false);
+    setToast('تمت إضافة الراوتر الجديد إلى قائمة أجهزة الميكروتيك (كلمة المرور محفوظة محلياً فقط).');
+  };
+
   return (
     <div className="space-y-5">
       {toast && (
@@ -587,6 +678,190 @@ export const MikrotikExplorerPage: React.FC = () => {
           <button type="button" onClick={() => setToast(null)} aria-label="إغلاق الإشعار">
             <X className="w-4 h-4" />
           </button>
+        </div>
+      )}
+
+      {/* Multi-Router Switcher & Inventory Bar */}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
+            <Router className="w-4 h-4 text-sky-500" />
+            <span>إدارة تعدد الروترات (Multi-Router — {routerProfiles.length})</span>
+          </div>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setAddRouterOpen((v) => !v)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              إضافة راوتر / فرع
+            </button>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {routerProfiles.length === 0 ? (
+            <span className="text-xs text-slate-400">
+              يمكنك حفظ أكثر من راوتر ميكروتيك (فروع أو أبراج منفصلة) والتبديل بينها بضغطة واحدة.
+            </span>
+          ) : (
+            routerProfiles.map((r) => {
+              const isSelected = r.id === activeRouterId || r.host === host;
+              return (
+                <div
+                  key={r.id}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs ${
+                    isSelected
+                      ? 'border-sky-500 bg-sky-50 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 font-bold'
+                      : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchRouter(r.id)}
+                    className="flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <span className={`w-2 h-2 rounded-full ${isSelected ? 'bg-emerald-500' : 'bg-slate-400'}`} />
+                    <span>{r.name}</span>
+                    <span className="text-[10px] font-mono-num opacity-75" dir="ltr">
+                      ({r.host})
+                    </span>
+                  </button>
+                  {isAdmin && routerProfiles.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => deleteRouterProfile(r.id)}
+                      title="حذف الراوتر"
+                      className="p-0.5 text-rose-500 hover:bg-rose-500/10 rounded cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {addRouterOpen && isAdmin && (
+          <form onSubmit={handleAddRouter} className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <input
+              required
+              placeholder="اسم الراوتر / الفرع *"
+              value={newRouterName}
+              onChange={(e) => setNewRouterName(e.target.value)}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs"
+            />
+            <input
+              placeholder="الموقع / البرج"
+              value={newRouterSite}
+              onChange={(e) => setNewRouterSite(e.target.value)}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs"
+            />
+            <input
+              required
+              dir="ltr"
+              placeholder="IP / Host *"
+              value={newRouterHost}
+              onChange={(e) => setNewRouterHost(e.target.value)}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-mono-num"
+            />
+            <input
+              dir="ltr"
+              placeholder="Port (8728)"
+              value={newRouterPort}
+              onChange={(e) => setNewRouterPort(e.target.value)}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-mono-num"
+            />
+            <input
+              dir="ltr"
+              placeholder="Username (admin)"
+              value={newRouterUser}
+              onChange={(e) => setNewRouterUser(e.target.value)}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-mono-num"
+            />
+            <div className="flex gap-1.5">
+              <input
+                type="password"
+                dir="ltr"
+                placeholder="Password (محلي)"
+                value={newRouterPass}
+                onChange={(e) => setNewRouterPass(e.target.value)}
+                className="flex-1 min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-mono-num"
+              />
+              <button
+                type="submit"
+                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer shrink-0"
+              >
+                حفظ
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+
+      {/* Security & Wireless Signal Health Diagnostics Panel */}
+      {(macAlerts.length > 0 || towerSignalWarnings.length > 0 || liveWirelessWarnings.length > 0) && (
+        <div className="rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/25 p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-amber-900 dark:text-amber-200">
+              <ShieldAlert className="w-4 h-4 text-rose-500" />
+              <span>
+                فحص الأمان وجودة الإشارة ({macAlerts.length} تحذير MAC/مشاركة •{' '}
+                {towerSignalWarnings.length + liveWirelessWarnings.length} تنبيه إشارة/CCQ)
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+            {macAlerts.map((al) => (
+              <div
+                key={al.id}
+                className="rounded-lg bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800/60 p-3 flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <div className="font-bold text-rose-700 dark:text-rose-300">
+                    {al.kind === 'duplicate_mac_multi_user'
+                      ? 'اشتباه استنساخ MAC (Duplicate MAC)'
+                      : 'مشاركة حساب على أكثر من جهاز'}
+                  </div>
+                  <div className="text-slate-700 dark:text-slate-300">{al.detail}</div>
+                </div>
+              </div>
+            ))}
+
+            {towerSignalWarnings.map((tw) => (
+              <div
+                key={tw.deviceId}
+                className="rounded-lg bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800/60 p-3 flex items-start gap-2"
+              >
+                <Activity className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <div className="font-bold text-amber-700 dark:text-amber-300">
+                    ضعف إشارة البرج: {tw.deviceName} ({tw.signalDbm} dBm)
+                  </div>
+                  <div className="text-slate-700 dark:text-slate-300">{tw.detail}</div>
+                </div>
+              </div>
+            ))}
+
+            {liveWirelessWarnings.map((lw) => (
+              <div
+                key={`${lw.iface}_${lw.mac}`}
+                className="rounded-lg bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800/60 p-3 flex items-start gap-2"
+              >
+                <Wifi className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <div className="font-bold text-amber-700 dark:text-amber-300 font-mono-num">
+                    {lw.mac} ({lw.iface})
+                  </div>
+                  <div className="text-slate-700 dark:text-slate-300">{lw.reason}</div>
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

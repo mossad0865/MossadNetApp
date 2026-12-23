@@ -8,6 +8,7 @@ import {
   ExternalLink,
   Globe,
   KeyRound,
+  MessageCircle,
   Phone,
   Plus,
   Power,
@@ -31,6 +32,8 @@ import {
   sanitizePortalUrl,
 } from '../lib/customerPortal';
 import { pushSubscribersToMikrotikUserManager } from '../lib/usermanSync';
+import { buildExpiryReminderMessage, buildWhatsAppUrl } from '../lib/whatsappTemplates';
+import { parsePriceEgp } from '../lib/wispBilling';
 import type { PortalConfig, PortalPasswordMode, PortalProfile } from '../types/netwatch';
 import { formatBytes } from '../utils/metrics';
 import { AutoSyncControlCard } from './AutoSyncControlCard';
@@ -603,6 +606,66 @@ export const CustomerPortalAdminPage: React.FC = () => {
               className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
             />
           </div>
+
+          <div>
+            <label htmlFor="pc-vfc" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+              رقم فودافون كاش للتحويلات
+            </label>
+            <input
+              id="pc-vfc"
+              type="text"
+              dir="ltr"
+              value={cfg.vodafoneCashNumber || ''}
+              onChange={(e) => setCfg((c) => ({ ...c, vodafoneCashNumber: e.target.value }))}
+              placeholder="010xxxxxxxx"
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="pc-instapay" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+              حساب إنستاباي (InstaPay)
+            </label>
+            <input
+              id="pc-instapay"
+              type="text"
+              dir="ltr"
+              value={cfg.instapayHandle || ''}
+              onChange={(e) => setCfg((c) => ({ ...c, instapayHandle: e.target.value }))}
+              placeholder="username@instapay"
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="pc-fawry" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+              كود خدمة فوري (اختياري)
+            </label>
+            <input
+              id="pc-fawry"
+              type="text"
+              dir="ltr"
+              value={cfg.fawryCode || ''}
+              onChange={(e) => setCfg((c) => ({ ...c, fawryCode: e.target.value }))}
+              placeholder="788"
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="pc-wa-support" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+              رقم واتساب الدعم والتحصيل
+            </label>
+            <input
+              id="pc-wa-support"
+              type="text"
+              dir="ltr"
+              value={cfg.whatsappSupportPhone || ''}
+              onChange={(e) => setCfg((c) => ({ ...c, whatsappSupportPhone: e.target.value }))}
+              placeholder="2010xxxxxxxx"
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
+            />
+          </div>
         </div>
 
         {/* Password mode */}
@@ -798,6 +861,26 @@ export const CustomerPortalAdminPage: React.FC = () => {
                               <Copy className="w-3.5 h-3.5" />
                             )}
                           </button>
+                          <a
+                            href={buildWhatsAppUrl(
+                              p.phone || '',
+                              buildExpiryReminderMessage({
+                                wispName: cfg.wispName,
+                                customerName: p.fullName,
+                                packageName: p.profile,
+                                endTime: p.endTime,
+                                amountEgp: parsePriceEgp(p.price),
+                                vodafoneCash: cfg.vodafoneCashNumber,
+                                instapay: cfg.instapayHandle,
+                              })
+                            )}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title="إرسال تذكير واتساب بالتجديد"
+                            className="p-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 cursor-pointer"
+                          >
+                            <MessageCircle className="w-3.5 h-3.5" />
+                          </a>
                           <button
                             type="button"
                             onClick={() => handleToggleEnabled(p)}

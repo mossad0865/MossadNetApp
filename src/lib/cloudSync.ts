@@ -106,6 +106,14 @@ export function sanitizePortalProfileForCloud(
     framedIp: trimSlice(raw.framedIp, 45) || undefined,
     portalPasswordHint: trimSlice(raw.portalPasswordHint, 32) || undefined,
     enabled: raw.enabled !== false,
+    lat:
+      typeof raw.lat === 'number' && Number.isFinite(raw.lat) && raw.lat >= -90 && raw.lat <= 90
+        ? raw.lat
+        : undefined,
+    lng:
+      typeof raw.lng === 'number' && Number.isFinite(raw.lng) && raw.lng >= -180 && raw.lng <= 180
+        ? raw.lng
+        : undefined,
     lastSyncedAt,
     updatedAt: raw.updatedAt,
   };
@@ -139,6 +147,8 @@ export function sanitizePortalProfileForCloud(
   if (normalized.uptimeLimit) firestoreData.uptimeLimit = normalized.uptimeLimit;
   if (normalized.framedIp) firestoreData.framedIp = normalized.framedIp;
   if (normalized.portalPasswordHint) firestoreData.portalPasswordHint = normalized.portalPasswordHint;
+  if (normalized.lat !== undefined) firestoreData.lat = normalized.lat;
+  if (normalized.lng !== undefined) firestoreData.lng = normalized.lng;
   if (updatedAtSentinel !== undefined) firestoreData.updatedAt = updatedAtSentinel;
 
   return { profile: normalized, firestoreData };

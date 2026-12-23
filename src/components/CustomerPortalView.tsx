@@ -1,15 +1,20 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
+  Bell,
   Calendar,
   Check,
+  CheckCircle2,
   Clock,
   Copy,
+  CreditCard,
   Download,
   ExternalLink,
   Eye,
   EyeOff,
   Gauge,
+  Headphones,
   LogOut,
   MapPin,
   Moon,
@@ -17,6 +22,7 @@ import {
   Phone,
   Radio,
   RefreshCw,
+  Send,
   ShieldCheck,
   Sun,
   Timer,
@@ -24,6 +30,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import { useNetWatch } from '../context/NetWatchContext';
+import { useWispOps } from '../context/WispOpsContext';
 import { sanitizePortalUrl } from '../lib/customerPortal';
 import {
   CUSTOMER_REFRESH_INTERVAL_OPTIONS,
@@ -33,6 +40,14 @@ import {
   type CustomerAutoRefreshPref,
   type CustomerRefreshIntervalSec,
 } from '../lib/customerSync';
+import { parsePriceEgp } from '../lib/wispBilling';
+import {
+  PAYMENT_METHOD_LABELS,
+  TICKET_CATEGORY_LABELS,
+  TICKET_STATUS_LABELS,
+  type PaymentMethod,
+  type TicketCategory,
+} from '../types/netwatch';
 import { formatBytes, formatRelativeArabic } from '../utils/metrics';
 
 interface Props {
@@ -44,9 +59,18 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
   const {
     customerProfile,
     customerRefreshOrder,
+    portalConfig,
     requestCustomerRefresh,
     logout,
   } = useNetWatch();
+
+  const {
+    announcements,
+    customerRenewalRequest,
+    customerSupportTicket,
+    submitCustomerRenewal,
+    submitCustomerTicket,
+  } = useWispOps();
 
   const [liveLoading, setLiveLoading] = useState(false);
   const [liveStatus, setLiveStatus] = useState<'idle' | 'live' | 'pending' | 'fallback'>('idle');
@@ -54,6 +78,78 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
   const [showCreds, setShowCreds] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const autoLoginFormRef = useRef<HTMLFormElement | null>(null);
+
+  // Customer Renewal & Support Ticket forms
+  const [renewOpen, setRenewOpen] = useState(false);
+  const [renewProfile, setRenewProfile] = useState('');
+  const [renewAmount, setRenewAmount] = useState('');
+  const [renewMethod, setRenewMethod] = useState<PaymentMethod>('vodafone_cash');
+  const [renewRef, setRenewRef] = useState('');
+  const [renewNote, setRenewNote] = useState('');
+  const [renewBusy, setRenewBusy] = useState(false);
+  const [renewFeedback, setRenewFeedback] = useState<string | null>(null);
+
+  const [ticketOpen, setTicketOpen] = useState(false);
+  const [ticketCategory, setTicketCategory] = useState<TicketCategory>('slow_speed');
+  const [ticketDesc, setTicketDesc] = useState('');
+  const [ticketBusy, setTicketBusy] = useState(false);
+  const [ticketFeedback, setTicketFeedback] = useState<string | null>(null);
+
+  const activeAnnouncements = useMemo(
+    () => announcements.filter((a) => a.active),
+    [announcements]
+  );
+
+  useEffect(() => {
+    if (customerProfile) {
+      setRenewProfile((prev) => prev || customerProfile.profile || 'الباقة الشهرية');
+      const parsed = parsePriceEgp(customerProfile.price);
+      setRenewAmount((prev) => prev || (parsed > 0 ? String(parsed) : '200'));
+    }
+  }, [customerProfile]);
+
+  const handleSubmitRenewal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRenewBusy(true);
+    setRenewFeedback(null);
+    try {
+      await submitCustomerRenewal({
+        requestedProfile: renewProfile || customerProfile?.profile || 'الباقة الشهرية',
+        amountEgp: Number(renewAmount) || 0,
+        paymentMethod: renewMethod,
+        paymentReference: renewRef,
+        receiptNote: renewNote,
+      });
+      setRenewFeedback('تم إرسال طلب التجديد للإدارة بنجاح — سيتم تفعيل باقتك فور مراجعة التحويل.');
+      setRenewRef('');
+      setRenewNote('');
+      setRenewOpen(false);
+    } catch {
+      setRenewFeedback('تعذر إرسال الطلب حالياً. تأكد من اتصالك بالإنترنت أو تواصل مع الإدارة عبر واتساب.');
+    } finally {
+      setRenewBusy(false);
+    }
+  };
+
+  const handleSubmitTicket = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (ticketDesc.trim().length < 2) return;
+    setTicketBusy(true);
+    setTicketFeedback(null);
+    try {
+      await submitCustomerTicket({
+        category: ticketCategory,
+        description: ticketDesc.trim(),
+      });
+      setTicketFeedback('تم تسجيل بلاغ الدعم الفني وإرساله للفريق المختص.');
+      setTicketDesc('');
+      setTicketOpen(false);
+    } catch {
+      setTicketFeedback('تعذر إرسال البلاغ حالياً. يرجى المحاولة مرة أخرى.');
+    } finally {
+      setTicketBusy(false);
+    }
+  };
 
   // Auto-refresh preference (persisted per device: 30s / 1m / 5m / 30m)
   const [autoRefresh, setAutoRefresh] = useState<CustomerAutoRefreshPref>(() =>
@@ -267,6 +363,41 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
       </header>
 
       <main className="max-w-3xl mx-auto p-4 sm:p-6 space-y-5">
+        {/* Outage & Maintenance Announcements Banner */}
+        {activeAnnouncements.length > 0 && (
+          <section className="space-y-2.5">
+            {activeAnnouncements.map((ann) => (
+              <div
+                key={ann.id}
+                className={`rounded-2xl border p-4 flex items-start gap-3 ${
+                  ann.severity === 'outage'
+                    ? 'bg-rose-50 dark:bg-rose-950/35 border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-100'
+                    : ann.severity === 'warning'
+                      ? 'bg-amber-50 dark:bg-amber-950/35 border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-100'
+                      : 'bg-sky-50 dark:bg-sky-950/35 border-sky-200 dark:border-sky-800 text-sky-900 dark:text-sky-100'
+                }`}
+              >
+                {ann.severity === 'outage' ? (
+                  <AlertTriangle className="w-5 h-5 text-rose-500 shrink-0 mt-0.5" />
+                ) : (
+                  <Bell className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+                )}
+                <div className="space-y-0.5 min-w-0">
+                  <div className="font-bold text-sm flex flex-wrap items-center gap-2">
+                    <span>{ann.title}</span>
+                    {ann.affectedSite && ann.affectedSite !== 'الكل' && (
+                      <span className="px-2 py-0.5 rounded bg-white/70 dark:bg-slate-900/60 text-[10px] font-semibold">
+                        {ann.affectedSite}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs opacity-90 leading-relaxed">{ann.message}</p>
+                </div>
+              </div>
+            ))}
+          </section>
+        )}
+
         {/* Welcome / Customer Identity + Live Sync & Auto-Refresh Controls */}
         <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-4 shadow-xs">
           <div className="flex flex-wrap items-start justify-between gap-3">
@@ -652,6 +783,247 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                   )}
                 </div>
               </div>
+            )}
+          </div>
+        </section>
+
+        {/* Self-Service Package Renewal & Support Ticket Cards */}
+        <section className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {/* Package Renewal Request */}
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+                  <CreditCard className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    طلب تجديد الباقة
+                  </h3>
+                  <p className="text-[11px] text-slate-500">فودافون كاش / إنستاباي / فوري</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRenewOpen((v) => !v)}
+                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
+              >
+                {renewOpen ? 'إغلاق' : 'طلب تجديد'}
+              </button>
+            </div>
+
+            {(portalConfig.vodafoneCashNumber || portalConfig.instapayHandle || portalConfig.fawryCode) && (
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 p-3 text-xs space-y-1">
+                <div className="text-[11px] font-semibold text-slate-500">بيانات الدفع الإلكتروني:</div>
+                {portalConfig.vodafoneCashNumber && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-600 dark:text-slate-300">فودافون كاش:</span>
+                    <span className="font-mono-num font-bold text-rose-600 dark:text-rose-400" dir="ltr">
+                      {portalConfig.vodafoneCashNumber}
+                    </span>
+                  </div>
+                )}
+                {portalConfig.instapayHandle && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-600 dark:text-slate-300">إنستاباي (InstaPay):</span>
+                    <span className="font-mono-num font-bold text-violet-600 dark:text-violet-400" dir="ltr">
+                      {portalConfig.instapayHandle}
+                    </span>
+                  </div>
+                )}
+                {portalConfig.fawryCode && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-600 dark:text-slate-300">كود فوري:</span>
+                    <span className="font-mono-num font-bold text-amber-600 dark:text-amber-400" dir="ltr">
+                      {portalConfig.fawryCode}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {customerRenewalRequest && (
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 p-3 text-xs space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">
+                    آخر طلب: {customerRenewalRequest.requestedProfile} ({customerRenewalRequest.amountEgp} ج.م)
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      customerRenewalRequest.status === 'approved'
+                        ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                        : customerRenewalRequest.status === 'rejected'
+                          ? 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
+                          : 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                    }`}
+                  >
+                    {customerRenewalRequest.status === 'approved'
+                      ? 'تم الاعتماد ✓'
+                      : customerRenewalRequest.status === 'rejected'
+                        ? 'مرفوض'
+                        : 'قيد المراجعة'}
+                  </span>
+                </div>
+                {customerRenewalRequest.adminNote && (
+                  <div className="text-[11px] text-slate-500">
+                    رد الإدارة: {customerRenewalRequest.adminNote}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {renewFeedback && (
+              <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>{renewFeedback}</span>
+              </div>
+            )}
+
+            {renewOpen && (
+              <form onSubmit={handleSubmitRenewal} className="space-y-2.5 pt-1">
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    required
+                    placeholder="اسم الباقة"
+                    value={renewProfile}
+                    onChange={(e) => setRenewProfile(e.target.value)}
+                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                  />
+                  <input
+                    required
+                    type="number"
+                    min={0}
+                    placeholder="المبلغ (ج.م)"
+                    value={renewAmount}
+                    onChange={(e) => setRenewAmount(e.target.value)}
+                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs font-mono-num"
+                  />
+                </div>
+                <select
+                  value={renewMethod}
+                  onChange={(e) => setRenewMethod(e.target.value as PaymentMethod)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                >
+                  {(['vodafone_cash', 'instapay', 'fawry', 'cash', 'bank'] as PaymentMethod[]).map((m) => (
+                    <option key={m} value={m}>
+                      {PAYMENT_METHOD_LABELS[m]}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  placeholder="رقم التحويل / المرجع أو الرقم المُحوّل منه"
+                  value={renewRef}
+                  onChange={(e) => setRenewRef(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                />
+                <input
+                  placeholder="ملاحظة إضافية (اختياري)"
+                  value={renewNote}
+                  onChange={(e) => setRenewNote(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={renewBusy}
+                  className="w-full inline-flex items-center justify-center gap-1.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  إرسال طلب التجديد للإدارة
+                </button>
+              </form>
+            )}
+          </div>
+
+          {/* Support Ticket Card */}
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-sky-500/15 text-sky-600 dark:text-sky-400 flex items-center justify-center">
+                  <Headphones className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    بلاغ دعم فني / شكوى
+                  </h3>
+                  <p className="text-[11px] text-slate-500">انقطاع، بطء، تغيير واي فاي</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTicketOpen((v) => !v)}
+                className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer"
+              >
+                {ticketOpen ? 'إغلاق' : 'إرسال بلاغ'}
+              </button>
+            </div>
+
+            {customerSupportTicket && (
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 p-3 text-xs space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">
+                    {TICKET_CATEGORY_LABELS[customerSupportTicket.category]}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      customerSupportTicket.status === 'resolved'
+                        ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                        : customerSupportTicket.status === 'in_progress'
+                          ? 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                          : 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
+                    }`}
+                  >
+                    {TICKET_STATUS_LABELS[customerSupportTicket.status]}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  {customerSupportTicket.description}
+                </p>
+                {customerSupportTicket.adminReply && (
+                  <div className="mt-1 rounded-lg bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 px-2.5 py-1.5 text-[11px] text-sky-800 dark:text-sky-200">
+                    <strong>رد الدعم الفني:</strong> {customerSupportTicket.adminReply}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {ticketFeedback && (
+              <div className="rounded-lg bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 px-3 py-2 text-xs text-sky-700 dark:text-sky-300">
+                {ticketFeedback}
+              </div>
+            )}
+
+            {ticketOpen && (
+              <form onSubmit={handleSubmitTicket} className="space-y-2.5 pt-1">
+                <select
+                  value={ticketCategory}
+                  onChange={(e) => setTicketCategory(e.target.value as TicketCategory)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                >
+                  {(['no_internet', 'slow_speed', 'wifi_change', 'billing', 'other'] as TicketCategory[]).map(
+                    (cat) => (
+                      <option key={cat} value={cat}>
+                        {TICKET_CATEGORY_LABELS[cat]}
+                      </option>
+                    )
+                  )}
+                </select>
+                <textarea
+                  required
+                  rows={3}
+                  placeholder="اشرح المشكلة بإيجاز (مثال: اللمبة الحمراء منورة في الراوتر أو السرعة بطيئة)..."
+                  value={ticketDesc}
+                  onChange={(e) => setTicketDesc(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={ticketBusy}
+                  className="w-full inline-flex items-center justify-center gap-1.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  إرسال البلاغ للدعم الفني
+                </button>
+              </form>
             )}
           </div>
         </section>

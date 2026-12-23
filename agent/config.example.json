@@ -7,6 +7,10 @@
   "telegram_chat_id": "REPLACE_WITH_TELEGRAM_CHAT_ID",
   "backup_dir": "C:\\NetWatch\\backups",
   "backup_retention_per_device": 30,
+  "cloud_backup_telegram": true,
+  "cloud_backup_drive_webhook": "",
+  "cloud_backup_interval_days": 7,
+  "cloud_backup_encryption_key": "REPLACE_WITH_LOCAL_SECRET_PASSPHRASE",
   "log_dir": "C:\\NetWatch\\logs",
   "credentials": {
     "default_mikrotik": {

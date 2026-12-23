@@ -180,10 +180,25 @@ class NetWatchRunner:
         hour_now = datetime.now(timezone.utc).hour
         if hour_now == 3 and self.last_backup_day != today_tag:
             self.last_backup_day = today_tag
+            from .backup_manager import upload_backup_to_cloud
+
+            cloud_tg = bool(self.config.get("cloud_backup_telegram", True))
+            drive_webhook = str(self.config.get("cloud_backup_drive_webhook", "") or "")
+            enc_key = str(self.config.get("cloud_backup_encryption_key", "") or "")
             for dev in devices:
                 if dev.get("type") == "mikrotik" and dev.get("enabled", True):
                     try:
                         metas = self.backup_mgr.backup_device(dev, self.poller._cred_for_mikrotik(dev["ip"]))
+                        for m in metas:
+                            local_path = m.pop("localPath", None)
+                            if local_path and (cloud_tg or drive_webhook):
+                                upload_backup_to_cloud(
+                                    Path(local_path),
+                                    dev["name"],
+                                    telegram_notifier=self.telegram if cloud_tg else None,
+                                    drive_webhook_url=drive_webhook,
+                                    encryption_key=enc_key or None,
+                                )
                         self.sync.write_backup_metadata(metas)
                     except Exception as exc:
                         logger.warning("Daily backup failed for %s: %s", dev["name"], exc)
