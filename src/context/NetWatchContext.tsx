@@ -621,121 +621,168 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return () => window.clearInterval(id);
   }, [mode]);
 
-  // Firebase Auth listener
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (nextUser) => {
-      setFbUser(nextUser);
-      if (nextUser) {
-        const lowerEmail = (nextUser.email || '').trim().toLowerCase();
-        const isEmailVerified = Boolean(nextUser.emailVerified);
-        const isBootEmail = lowerEmail === BOOTSTRAPPED_ADMIN_EMAIL;
-        let isInvited = false;
-        if (!isBootEmail && isEmailVerified && lowerEmail) {
-          try {
-            const invSnap = await getDoc(doc(db, 'adminInvites', lowerEmail));
-            isInvited = invSnap.exists();
-          } catch {
-            isInvited = false;
-          }
-        }
-        const shouldBeAdmin = isBootEmail || isInvited;
+  const resolveAuthenticatedUser = useCallback(async (nextUser: FirebaseUser) => {
+    setFbUser(nextUser);
+    const lowerEmail = (nextUser.email || '').trim().toLowerCase();
+    const isEmailVerified = Boolean(nextUser.emailVerified);
+    const isBootEmail = lowerEmail === BOOTSTRAPPED_ADMIN_EMAIL;
+
+    // Primary owner account opens immediately without blocking on Firestore getDoc
+    if (isBootEmail) {
+      setAuthError(null);
+      setUserProfile((prev) => ({
+        uid: nextUser.uid,
+        email: nextUser.email || BOOTSTRAPPED_ADMIN_EMAIL,
+        displayName:
+          prev?.uid === nextUser.uid && prev.displayName
+            ? prev.displayName
+            : nextUser.displayName || 'مدير الشبكة',
+        role: 'admin',
+      }));
+      setMode('firebase');
+      // Sync/promote users/{uid} in background (non-blocking)
+      void (async () => {
         try {
           const userRef = doc(db, 'users', nextUser.uid);
           const snap = await getDoc(userRef);
           if (snap.exists()) {
             const data = snap.data();
-            const storedRole =
-              data.role === 'admin' ||
-              data.role === 'collector' ||
-              data.role === 'viewer' ||
-              data.role === 'pending'
-                ? data.role
-                : 'pending';
-            const resolvedRole: 'admin' | 'collector' | 'viewer' | 'pending' = shouldBeAdmin
-              ? 'admin'
-              : (storedRole === 'admin' || storedRole === 'collector') && !isEmailVerified
-                ? 'pending'
-                : storedRole;
-            // Promote bootstrapped or invited verified admin doc cleanly so role is synced in Firestore
-            if (shouldBeAdmin && data.role !== 'admin') {
-              try {
-                await updateDoc(userRef, { role: 'admin' });
-              } catch {
-                // Non-fatal
-              }
-            }
-            if (resolvedRole === 'pending') {
-              setUserProfile({
-                uid: nextUser.uid,
-                email: data.email || nextUser.email || '',
-                displayName: data.displayName || nextUser.displayName || '',
-                role: 'pending',
-                ...(data.collectorZone ? { collectorZone: String(data.collectorZone) } : {}),
-              });
-              setAuthError(
-                !isEmailVerified && (data.role === 'admin' || data.role === 'collector' || lowerEmail === BOOTSTRAPPED_ADMIN_EMAIL)
-                  ? 'يرجى تفعيل بريدك الإلكتروني أولاً لتفعيل صلاحيات الحساب.'
-                  : 'حسابك بانتظار موافقة مدير الشبكة (Pending). تواصل مع الإدارة لتفعيل الصلاحيات.'
+            if (data.displayName) {
+              setUserProfile((prev) =>
+                prev && prev.uid === nextUser.uid
+                  ? { ...prev, displayName: String(data.displayName) }
+                  : prev
               );
-              setMode('unauthenticated');
-            } else {
-              setAuthError(null);
-              setUserProfile({
-                uid: nextUser.uid,
-                email: data.email || nextUser.email || '',
-                displayName: data.displayName || nextUser.displayName || '',
-                role: resolvedRole,
-                ...(data.collectorZone ? { collectorZone: String(data.collectorZone) } : {}),
-              });
-              setMode('firebase');
+            }
+            if (data.role !== 'admin') {
+              await updateDoc(userRef, { role: 'admin' }).catch(() => undefined);
             }
           } else {
-            const resolvedRole: 'admin' | 'pending' = shouldBeAdmin ? 'admin' : 'pending';
-            const profilePayload = {
-              uid: nextUser.uid,
-              email: nextUser.email || 'user@netwatch.local',
-              displayName: nextUser.displayName || (nextUser.email?.split('@')[0] ?? 'مستخدم'),
-              role: resolvedRole,
-              createdAt: serverTimestamp(),
-            };
-            try {
-              await setDoc(userRef, profilePayload);
-            } catch (writeErr) {
-              console.warn('Could not initialize user doc:', writeErr);
-            }
-            setUserProfile({
-              uid: nextUser.uid,
-              email: profilePayload.email,
-              displayName: profilePayload.displayName,
-              role: resolvedRole,
-            });
-            if (resolvedRole === 'pending') {
-              setAuthError(
-                !isEmailVerified && lowerEmail === BOOTSTRAPPED_ADMIN_EMAIL
-                  ? 'يرجى تفعيل بريدك الإلكتروني أولاً للدخول كمدير للشبكة.'
-                  : 'تم تسجيل حسابك بنجاح وهو بانتظار موافقة مدير الشبكة لتفعيل الصلاحيات.'
-              );
-              setMode('unauthenticated');
-            } else {
-              setAuthError(null);
-              setMode('firebase');
-            }
-          }
-        } catch (err) {
-          console.error('Failed loading user profile:', err);
-          if (shouldBeAdmin) {
-            setUserProfile({
+            await setDoc(userRef, {
               uid: nextUser.uid,
               email: nextUser.email || BOOTSTRAPPED_ADMIN_EMAIL,
               displayName: nextUser.displayName || 'مدير الشبكة',
               role: 'admin',
-            });
-            setMode('firebase');
-          } else {
-            setAuthError('تعذر قراءة صلاحيات الحساب من Firestore. تأكد من تفعيل البريد وموافقة الإدارة.');
+              createdAt: serverTimestamp(),
+            }).catch(() => undefined);
+          }
+        } catch {
+          // Non-fatal background sync
+        }
+      })();
+      return;
+    }
+
+    let isInvited = false;
+    if (isEmailVerified && lowerEmail) {
+      try {
+        const invSnap = await getDoc(doc(db, 'adminInvites', lowerEmail));
+        isInvited = invSnap.exists();
+      } catch {
+        isInvited = false;
+      }
+    }
+    const shouldBeAdmin = isInvited;
+    try {
+      const userRef = doc(db, 'users', nextUser.uid);
+      const snap = await getDoc(userRef);
+      if (snap.exists()) {
+        const data = snap.data();
+        const storedRole =
+          data.role === 'admin' ||
+          data.role === 'collector' ||
+          data.role === 'viewer' ||
+          data.role === 'pending'
+            ? data.role
+            : 'pending';
+        const resolvedRole: 'admin' | 'collector' | 'viewer' | 'pending' = shouldBeAdmin
+          ? 'admin'
+          : (storedRole === 'admin' || storedRole === 'collector') && !isEmailVerified
+            ? 'pending'
+            : storedRole;
+        if (shouldBeAdmin && data.role !== 'admin') {
+          try {
+            await updateDoc(userRef, { role: 'admin' });
+          } catch {
+            // Non-fatal
           }
         }
+        if (resolvedRole === 'pending') {
+          setUserProfile({
+            uid: nextUser.uid,
+            email: data.email || nextUser.email || '',
+            displayName: data.displayName || nextUser.displayName || '',
+            role: 'pending',
+            ...(data.collectorZone ? { collectorZone: String(data.collectorZone) } : {}),
+          });
+          setAuthError(
+            !isEmailVerified && (data.role === 'admin' || data.role === 'collector')
+              ? 'يرجى تفعيل بريدك الإلكتروني أولاً لتفعيل صلاحيات الحساب.'
+              : 'حسابك بانتظار موافقة مدير الشبكة (Pending). تواصل مع الإدارة لتفعيل الصلاحيات.'
+          );
+          setMode('unauthenticated');
+        } else {
+          setAuthError(null);
+          setUserProfile({
+            uid: nextUser.uid,
+            email: data.email || nextUser.email || '',
+            displayName: data.displayName || nextUser.displayName || '',
+            role: resolvedRole,
+            ...(data.collectorZone ? { collectorZone: String(data.collectorZone) } : {}),
+          });
+          setMode('firebase');
+        }
       } else {
+        const resolvedRole: 'admin' | 'pending' = shouldBeAdmin ? 'admin' : 'pending';
+        const profilePayload = {
+          uid: nextUser.uid,
+          email: nextUser.email || 'user@netwatch.local',
+          displayName: nextUser.displayName || (nextUser.email?.split('@')[0] ?? 'مستخدم'),
+          role: resolvedRole,
+          createdAt: serverTimestamp(),
+        };
+        try {
+          await setDoc(userRef, profilePayload);
+        } catch (writeErr) {
+          console.warn('Could not initialize user doc:', writeErr);
+        }
+        setUserProfile({
+          uid: nextUser.uid,
+          email: profilePayload.email,
+          displayName: profilePayload.displayName,
+          role: resolvedRole,
+        });
+        if (resolvedRole === 'pending') {
+          setAuthError('تم تسجيل حسابك بنجاح وهو بانتظار موافقة مدير الشبكة لتفعيل الصلاحيات.');
+          setMode('unauthenticated');
+        } else {
+          setAuthError(null);
+          setMode('firebase');
+        }
+      }
+    } catch (err) {
+      console.error('Failed loading user profile:', err);
+      if (shouldBeAdmin) {
+        setUserProfile({
+          uid: nextUser.uid,
+          email: nextUser.email || '',
+          displayName: nextUser.displayName || 'مدير الشبكة',
+          role: 'admin',
+        });
+        setMode('firebase');
+      } else {
+        setAuthError('تعذر قراءة صلاحيات الحساب من Firestore. تأكد من تفعيل البريد وموافقة الإدارة.');
+      }
+    }
+  }, []);
+
+  // Firebase Auth listener
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (nextUser) => {
+      if (nextUser) {
+        await resolveAuthenticatedUser(nextUser);
+      } else {
+        setFbUser(null);
         setAdminVaultCloudLoaded(false);
         autoSeededVaultRef.current = false;
         autoSeededConfigRef.current = false;
@@ -800,7 +847,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setAuthReady(true);
     });
     return unsub;
-  }, []);
+  }, [resolveAuthenticatedUser]);
 
   const isAdmin = userProfile?.role === 'admin';
   const emailVerified =
@@ -1925,19 +1972,24 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setAuthError(null);
       const cleanEmail = email.trim();
       try {
-        await signInWithEmailAndPassword(auth, cleanEmail, password);
+        const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
         explicitLogoutRef.current = false;
-        const prev = await loadSavedAuth().catch(() => loadSavedAuthSync());
-        await persistSavedAuth({
-          ...prev,
-          lastTab: 'admin',
-          admin: {
-            email: cleanEmail,
-            password: remember ? password : '',
-            remember,
-            autoLogin: remember,
-          },
-        });
+        try {
+          const prev = await loadSavedAuth().catch(() => loadSavedAuthSync());
+          await persistSavedAuth({
+            ...prev,
+            lastTab: 'admin',
+            admin: {
+              email: cleanEmail,
+              password: remember ? password : '',
+              remember,
+              autoLogin: remember,
+            },
+          });
+        } catch {
+          // Non-fatal local persistence error
+        }
+        await resolveAuthenticatedUser(cred.user);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'فشل تسجيل الدخول.';
         if (msg.includes('operation-not-allowed')) {
@@ -1951,24 +2003,25 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ) {
           setAuthError('البريد الإلكتروني أو كلمة المرور غير صحيحة.');
         } else {
-          setAuthError('تعذر تسجيل الدخول. يرجى التحقق من البيانات والمحاولة مرة أخرى.');
+          setAuthError(`تعذر تسجيل الدخول: ${msg}`);
         }
         throw err;
       }
     },
-    []
+    [resolveAuthenticatedUser]
   );
 
   const loginWithGoogle = useCallback(async () => {
     setAuthError(null);
     try {
-      await signInWithPopup(auth, googleProvider);
+      const cred = await signInWithPopup(auth, googleProvider);
       explicitLogoutRef.current = false;
+      await resolveAuthenticatedUser(cred.user);
     } catch (err) {
-      setAuthError('تعذر إتمام تسجيل الدخول عبر Google.');
+      setAuthError('تعذر إتمام تسجيل الدخول عبر Google (في تطبيق الأندرويد استخدم البريد الإلكتروني وكلمة المرور).');
       throw err;
     }
-  }, []);
+  }, [resolveAuthenticatedUser]);
 
   const sendVerificationEmail = useCallback(async () => {
     if (!auth.currentUser) throw new Error('لا يوجد مستخدم مسجّل دخول.');
