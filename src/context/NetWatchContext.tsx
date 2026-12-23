@@ -10,6 +10,7 @@ import {
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -1410,11 +1411,12 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   try {
                     await updateDoc(doc(db, 'portalRefreshRequests', reqDoc.id), {
                       status: 'processing',
+                      completedAt: deleteField(),
                       note: 'جاري سحب القراءة الحية من الميكروتيك...',
                     });
                     claimedIds.push(reqDoc.id);
-                  } catch {
-                    // Another admin device may have updated it first
+                  } catch (claimErr) {
+                    console.warn('portalRefreshRequests claim failed:', reqDoc.id, claimErr);
                   }
                 }
                 if (claimedIds.length === 0) return;
@@ -1430,6 +1432,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   for (const id of claimedIds) {
                     await updateDoc(doc(db, 'portalRefreshRequests', id), {
                       status: 'pending',
+                      completedAt: deleteField(),
                       note: 'بانتظار جهاز إدارة متصل بشبكة الميكروتيك...',
                     }).catch(() => undefined);
                   }
@@ -1500,11 +1503,13 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                     instantRepliesCount: prev.instantRepliesCount + fulfilledCount,
                   }));
                 }
-              } catch {
+              } catch (fulfillErr) {
+                console.warn('portalRefreshRequests fulfill error:', fulfillErr);
                 // Non-fatal: release claims quietly so another device can pick them up
                 for (const id of claimedIds) {
                   await updateDoc(doc(db, 'portalRefreshRequests', id), {
                     status: 'pending',
+                    completedAt: deleteField(),
                   }).catch(() => undefined);
                 }
               } finally {
@@ -1824,10 +1829,19 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             const reqRef = doc(db, 'portalRefreshRequests', current.accessKey);
             const existingReq = await getDoc(reqRef);
             if (existingReq.exists()) {
-              await updateDoc(reqRef, {
-                status: 'pending',
-                requestedAt: serverTimestamp(),
-              });
+              try {
+                await updateDoc(reqRef, {
+                  status: 'pending',
+                  requestedAt: serverTimestamp(),
+                  completedAt: deleteField(),
+                  note: deleteField(),
+                });
+              } catch {
+                await updateDoc(reqRef, {
+                  status: 'pending',
+                  requestedAt: serverTimestamp(),
+                });
+              }
             } else {
               await setDoc(reqRef, {
                 accessKey: current.accessKey,
