@@ -116,7 +116,6 @@ export function sanitizePortalProfileForCloud(
     phone: normalized.phone,
     fullName: normalized.fullName,
     umUsername: normalized.umUsername,
-    umPassword: normalized.umPassword,
     portalUrl: normalized.portalUrl,
     profile: normalized.profile,
     rateLimit: normalized.rateLimit,

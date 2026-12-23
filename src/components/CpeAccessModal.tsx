@@ -22,7 +22,7 @@ import {
   type CpeWifiInfo,
   type NativeDeviceProbe,
 } from '../lib/nativeBridge';
-import { formatConnectionError } from '../lib/apiBase';
+import { buildBackendApiHeaders, formatConnectionError } from '../lib/apiBase';
 import { DEVICE_TYPE_LABELS, type DeviceType } from '../types/netwatch';
 
 interface Props {
@@ -83,10 +83,7 @@ export const CpeAccessModal: React.FC<Props> = ({
       } else {
         const resp = await fetch('/api/network/probe', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'NetWatch',
-          },
+          headers: await buildBackendApiHeaders(),
           body: JSON.stringify({ host: targetIp }),
         });
         const data = await resp.json();

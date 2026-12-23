@@ -92,7 +92,7 @@ jobs:
             echo "ANDROID_KEY_ALIAS=mossadnet" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_PASSWORD=android" >> "$GITHUB_ENV"
             echo "mode=persistent-project-key" >> "$GITHUB_OUTPUT"
-            echo "Using persistent Mossad Net project keystore (android-signing/mossad-net.p12)."
+            echo "::warning::Using public fallback keystore (android-signing/mossad-net.p12). Configure ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD in GitHub Secrets for secure production signing."
           fi
 
       - name: Install dependencies
@@ -100,6 +100,9 @@ jobs:
 
       - name: TypeScript typecheck
         run: npm run lint
+
+      - name: Lint Firestore security rules
+        run: npm run lint:rules
 
       - name: Run full unit and integration test suite
         run: npm test
@@ -109,7 +112,7 @@ jobs:
           APP_VERSION: ${{ steps.meta.outputs.version }}
           ANDROID_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
           VITE_GITHUB_REPO: ${{ github.repository }}
-          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || 'https://ais-pre-ttwff3gpl6fmdaxupeuvh2-132102761216.europe-west1.run.app' }}
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || '' }}
         run: npm run build
 
       - name: Generate and configure Capacitor Android project
@@ -181,8 +184,10 @@ jobs:
           else
             TAG="v1.0.${{ github.run_number }}"
           fi
+          VERSION_CODE=$((1000 + ${{ github.run_number }}))
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
 
       - name: Install root dependencies
         shell: bash
@@ -192,7 +197,7 @@ jobs:
         shell: bash
         env:
           APP_VERSION: ${{ steps.meta.outputs.version }}
-          ANDROID_VERSION_CODE: ${{ github.run_number }}
+          ANDROID_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
           VITE_GITHUB_REPO: ${{ github.repository }}
         run: |
           npm run build

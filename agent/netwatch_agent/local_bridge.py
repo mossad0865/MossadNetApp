@@ -351,6 +351,26 @@ def fetch_lan_userman_snapshot(cfg: Dict[str, Any]) -> Dict[str, Any]:
         api.close()
 
 
+MAX_SESSIONS = 100
+
+
+def _prune_sessions(store: Dict[str, Tuple[Dict[str, Any], float]]) -> None:
+    now = time.time()
+    expired = [k for k, (_, exp) in store.items() if now > exp]
+    for k in expired:
+        store.pop(k, None)
+    while len(store) >= MAX_SESSIONS:
+        oldest = next(iter(store))
+        store.pop(oldest, None)
+
+
+def _store_session(store: Dict[str, Tuple[Dict[str, Any], float]], cfg: Dict[str, Any]) -> str:
+    _prune_sessions(store)
+    tok = secrets.token_hex(32)
+    store[tok] = (cfg, time.time() + SESSION_TTL_SEC)
+    return tok
+
+
 def _get_session(store: Dict[str, Tuple[Dict[str, Any], float]], token: Optional[str]) -> Optional[Dict[str, Any]]:
     if not token or token not in store:
         return None
@@ -371,11 +391,10 @@ def create_bridge_handler(allowed_origins: List[str]):
                 or origin in ("https://localhost", "http://localhost", "capacitor://localhost")
                 or origin.startswith("http://localhost:")
                 or origin.startswith("http://127.0.0.1:")
-                or origin.endswith(".run.app")
             ):
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, X-Firebase-Token")
                 self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
 
         def _json(self, code: int, payload: Dict[str, Any]) -> None:
@@ -415,16 +434,20 @@ def create_bridge_handler(allowed_origins: List[str]):
 
             try:
                 if self.path == "/api/mikrotik/connect":
+                    host = str(body.get("host", "")).strip()
+                    port = int(body.get("port", 8728))
+                    if not host or port < 1 or port > 65535:
+                        self._json(400, {"error": "عنوان الميكروتيك أو رقم المنفذ غير صالح."})
+                        return
                     cfg = {
-                        "host": str(body.get("host", "")).strip(),
-                        "port": int(body.get("port", 8728)),
+                        "host": host,
+                        "port": port,
                         "username": str(body.get("username", "")).strip(),
                         "password": str(body.get("password", "")),
                         "protocol": str(body.get("protocol", "api")),
                     }
                     snap = fetch_lan_mikrotik_snapshot(cfg)
-                    tok = secrets.token_hex(32)
-                    _MK_SESSIONS[tok] = (cfg, time.time() + SESSION_TTL_SEC)
+                    tok = _store_session(_MK_SESSIONS, cfg)
                     self._json(200, {"ok": True, "sessionToken": tok, "snapshot": snap})
                     return
 
@@ -445,18 +468,21 @@ def create_bridge_handler(allowed_origins: List[str]):
                 if self.path == "/api/userman/connect":
                     parsed = urlparse(str(body.get("url", "")))
                     host = parsed.hostname or str(body.get("url", "")).strip()
+                    port = int(body.get("apiPort", 8728))
+                    if not host or port < 1 or port > 65535:
+                        self._json(400, {"error": "رابط اليوزر مانجر أو رقم المنفذ غير صالح."})
+                        return
                     cfg = {
                         "url": str(body.get("url", "")).strip(),
                         "host": host,
-                        "port": int(body.get("apiPort", 8728)),
+                        "port": port,
                         "username": str(body.get("username", "")).strip(),
                         "password": str(body.get("password", "")),
                         "version": str(body.get("version", "auto")),
                         "useApiTls": bool(body.get("useApiTls", False)),
                     }
                     snap = fetch_lan_userman_snapshot(cfg)
-                    tok = secrets.token_hex(32)
-                    _UM_SESSIONS[tok] = (cfg, time.time() + SESSION_TTL_SEC)
+                    tok = _store_session(_UM_SESSIONS, cfg)
                     self._json(200, {"ok": True, "sessionToken": tok, "version": snap["version"], "snapshot": snap})
                     return
 

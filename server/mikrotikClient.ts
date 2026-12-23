@@ -1,3 +1,5 @@
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
 import {
@@ -273,6 +275,13 @@ class BinaryApiSession {
     }
   }
 
+  private drainQueuedSentences(): void {
+    while (this.queue.length > 0 && this.waiters.length > 0) {
+      const next = this.queue.shift();
+      if (next) this.handleSentence(next);
+    }
+  }
+
   private commandRaw(words: string[], timeoutMs = 8000): Promise<RouterOSSentence[]> {
     return new Promise((resolve, reject) => {
       if (!this.socket || this.socket.destroyed) {
@@ -281,7 +290,8 @@ class BinaryApiSession {
       }
       const sentences: RouterOSSentence[] = [];
       const timer = setTimeout(() => {
-        this.waiters.shift();
+        const idx = this.waiters.findIndex((w) => w.timer === timer);
+        if (idx >= 0) this.waiters.splice(idx, 1);
         reject(new Error('انتهت مهلة استجابة الراوتر للأمر.'));
       }, timeoutMs);
 
@@ -310,6 +320,7 @@ class BinaryApiSession {
       });
 
       this.socket.write(encodeSentence(words));
+      this.drainQueuedSentences();
     });
   }
 
@@ -332,6 +343,7 @@ class BinaryApiSession {
       });
 
       this.socket!.write(encodeSentence(words));
+      this.drainQueuedSentences();
     });
   }
 
@@ -344,6 +356,76 @@ class BinaryApiSession {
   }
 }
 
+function sendRouterOsRestRequest(
+  config: MikrotikConnectionConfig,
+  cleanPath: string,
+  method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
+  bodyStr: string | undefined,
+  timeoutMs: number
+): Promise<{ status: number; statusText: string; text: string }> {
+  return new Promise((resolve, reject) => {
+    const isHttps = config.protocol === 'rest-https';
+    const targetHost = config.resolvedIp || config.host;
+    const basic = Buffer.from(`${config.username}:${config.password}`, 'utf8').toString('base64');
+    const headers: Record<string, string | number> = {
+      Host: config.host,
+      Authorization: `Basic ${basic}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (bodyStr !== undefined) {
+      headers['Content-Length'] = Buffer.byteLength(bodyStr, 'utf8');
+    }
+
+    const reqOpts: https.RequestOptions = {
+      host: targetHost,
+      port: config.port,
+      path: `/rest${cleanPath}`,
+      method,
+      headers,
+      timeout: timeoutMs,
+      ...(isHttps
+        ? {
+            servername: net.isIP(config.host) ? undefined : config.host,
+            rejectUnauthorized: !config.insecureTls,
+          }
+        : {}),
+    };
+
+    const req = (isHttps ? https : http).request(reqOpts, (res) => {
+      const chunks: Buffer[] = [];
+      let totalLen = 0;
+      const MAX_BYTES = 10 * 1024 * 1024;
+      res.on('data', (chunk: Buffer) => {
+        totalLen += chunk.length;
+        if (totalLen > MAX_BYTES) {
+          req.destroy(new Error('تجاوزت استجابة RouterOS REST الحد الأقصى للحجم.'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => {
+        resolve({
+          status: res.statusCode || 0,
+          statusText: res.statusMessage || '',
+          text: Buffer.concat(chunks).toString('utf8'),
+        });
+      });
+      res.on('error', reject);
+    });
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`انتهت مهلة الاتصال بـ REST API على ${config.host}:${config.port}`));
+    });
+    req.on('error', reject);
+
+    if (bodyStr !== undefined) {
+      req.write(bodyStr, 'utf8');
+    }
+    req.end();
+  });
+}
+
 export async function runMikrotikCommand(
   config: MikrotikConnectionConfig,
   path: string,
@@ -352,42 +434,20 @@ export async function runMikrotikCommand(
   timeoutMs = 8000
 ): Promise<Record<string, unknown>[]> {
   if (config.protocol === 'rest-http' || config.protocol === 'rest-https') {
-    const scheme = config.protocol === 'rest-https' ? 'https' : 'http';
     const cleanPath = path.startsWith('/') ? path : `/${path}`;
-    const url = `${scheme}://${config.host}:${config.port}/rest${cleanPath}`;
-    const basic = Buffer.from(`${config.username}:${config.password}`, 'utf8').toString('base64');
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const res = await fetch(url, {
-        method,
-        headers: {
-          Authorization: `Basic ${basic}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: method !== 'GET' && method !== 'DELETE' && params ? JSON.stringify(params) : undefined,
-        signal: controller.signal,
-      });
-      if (res.status === 401) {
-        throw new Error('فشل المصادقة (401): اسم المستخدم أو كلمة المرور غير صحيحة.');
-      }
-      if (!res.ok) {
-        const errText = (await res.text().catch(() => '')).slice(0, 200);
-        throw new Error(`خطأ من RouterOS REST (${res.status}): ${errText || res.statusText}`);
-      }
-      const text = await res.text();
-      if (!text.trim()) return [];
-      const parsed = JSON.parse(text);
-      return Array.isArray(parsed) ? parsed : [parsed];
-    } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        throw new Error(`انتهت مهلة الاتصال بـ REST API على ${config.host}:${config.port}`);
-      }
-      throw err;
-    } finally {
-      clearTimeout(timer);
+    const bodyStr =
+      method !== 'GET' && method !== 'DELETE' && params ? JSON.stringify(params) : undefined;
+    const res = await sendRouterOsRestRequest(config, cleanPath, method, bodyStr, timeoutMs);
+    if (res.status === 401) {
+      throw new Error('فشل المصادقة (401): اسم المستخدم أو كلمة المرور غير صحيحة.');
     }
+    if (res.status < 200 || res.status >= 300) {
+      const errText = res.text.slice(0, 200);
+      throw new Error(`خطأ من RouterOS REST (${res.status}): ${errText || res.statusText}`);
+    }
+    if (!res.text.trim()) return [];
+    const parsed = JSON.parse(res.text);
+    return Array.isArray(parsed) ? parsed : [parsed];
   }
 
   // Binary RouterOS API (8728 / 8729)

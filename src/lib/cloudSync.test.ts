@@ -110,6 +110,7 @@ test('sanitizePortalProfileForCloud enforces all firestore.rules constraints and
   assert.equal(res.profile.uptimeUsed, '00:00:00');
   assert.equal(res.firestoreData.portalUrl, 'http://10.10.10.1/user');
   assert.equal('location' in res.firestoreData, false, 'empty optional fields must be omitted');
+  assert.equal('umPassword' in res.firestoreData, false, 'subscriber umPassword must never be written to public portalProfiles');
   assert.equal(res.firestoreData.comment, 'دفع يوم 5');
 
   // Verify Phone 2 customer login with local Egyptian phone + default 0000 produces the EXACT SAME Firestore doc key

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   CornerUpLeft,
@@ -19,23 +19,10 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { AdminSetupHubPage } from './components/AdminSetupHubPage';
-import { AlertsPage } from './components/AlertsPage';
 import { AppUpdateGate } from './components/AppUpdateGate';
-import { AppUpdatesPage } from './components/AppUpdatesPage';
-import { BackupsPage } from './components/BackupsPage';
-import { ClientsPage } from './components/ClientsPage';
-import { CustomerPortalAdminPage } from './components/CustomerPortalAdminPage';
-import { CustomerPortalView } from './components/CustomerPortalView';
-import { DeviceDetailView } from './components/DeviceDetailView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginScreen } from './components/LoginScreen';
-import { MikrotikExplorerPage } from './components/MikrotikExplorerPage';
-import { OverviewPage } from './components/OverviewPage';
 import { PWAInstallButton } from './components/PWAInstallButton';
-import { SettingsPage } from './components/SettingsPage';
-import { TopologyPage } from './components/TopologyPage';
-import { UserManagerPage } from './components/UserManagerPage';
 import { NetWatchProvider, useNetWatch } from './context/NetWatchContext';
 import {
   EXIT_CONFIRM_WINDOW_MS,
@@ -44,6 +31,52 @@ import {
 } from './lib/adminVault';
 import { nativeExitApp } from './lib/nativeBridge';
 import type { ActiveTab } from './types/netwatch';
+
+const AdminSetupHubPage = lazy(() =>
+  import('./components/AdminSetupHubPage').then((m) => ({ default: m.AdminSetupHubPage }))
+);
+const AlertsPage = lazy(() =>
+  import('./components/AlertsPage').then((m) => ({ default: m.AlertsPage }))
+);
+const AppUpdatesPage = lazy(() =>
+  import('./components/AppUpdatesPage').then((m) => ({ default: m.AppUpdatesPage }))
+);
+const BackupsPage = lazy(() =>
+  import('./components/BackupsPage').then((m) => ({ default: m.BackupsPage }))
+);
+const ClientsPage = lazy(() =>
+  import('./components/ClientsPage').then((m) => ({ default: m.ClientsPage }))
+);
+const CustomerPortalAdminPage = lazy(() =>
+  import('./components/CustomerPortalAdminPage').then((m) => ({ default: m.CustomerPortalAdminPage }))
+);
+const CustomerPortalView = lazy(() =>
+  import('./components/CustomerPortalView').then((m) => ({ default: m.CustomerPortalView }))
+);
+const DeviceDetailView = lazy(() =>
+  import('./components/DeviceDetailView').then((m) => ({ default: m.DeviceDetailView }))
+);
+const MikrotikExplorerPage = lazy(() =>
+  import('./components/MikrotikExplorerPage').then((m) => ({ default: m.MikrotikExplorerPage }))
+);
+const OverviewPage = lazy(() =>
+  import('./components/OverviewPage').then((m) => ({ default: m.OverviewPage }))
+);
+const SettingsPage = lazy(() =>
+  import('./components/SettingsPage').then((m) => ({ default: m.SettingsPage }))
+);
+const TopologyPage = lazy(() =>
+  import('./components/TopologyPage').then((m) => ({ default: m.TopologyPage }))
+);
+const UserManagerPage = lazy(() =>
+  import('./components/UserManagerPage').then((m) => ({ default: m.UserManagerPage }))
+);
+
+const PageLoadingFallback: React.FC = () => (
+  <div className="min-h-[240px] flex items-center justify-center text-sm text-slate-500 dark:text-slate-400">
+    جاري تحميل الصفحة...
+  </div>
+);
 
 const NAV_ITEMS: Array<{
   id: ActiveTab;
@@ -329,10 +362,12 @@ const DashboardShell: React.FC = () => {
   if (mode === 'customer') {
     return (
       <>
-        <CustomerPortalView
-          darkMode={darkMode}
-          onToggleDarkMode={() => setDarkMode((d) => !d)}
-        />
+        <Suspense fallback={<PageLoadingFallback />}>
+          <CustomerPortalView
+            darkMode={darkMode}
+            onToggleDarkMode={() => setDarkMode((d) => !d)}
+          />
+        </Suspense>
         <AppUpdateGate />
         <ExitGuardToast
           visible={exitToastVisible}
@@ -543,34 +578,36 @@ const DashboardShell: React.FC = () => {
 
         {/* Viewport Content */}
         <main className="flex-1 p-4 pb-20 lg:p-6 max-w-[1440px] w-full mx-auto">
-          {selectedDeviceId ? (
-            <DeviceDetailView
-              deviceId={selectedDeviceId}
-              onBack={() => setSelectedDeviceId(null)}
-            />
-          ) : activeTab === 'setup' ? (
-            <AdminSetupHubPage onNavigateTab={handleNavClick} />
-          ) : activeTab === 'overview' ? (
-            <OverviewPage onSelectDevice={handleOpenDevice} />
-          ) : activeTab === 'mikrotik' ? (
-            <MikrotikExplorerPage />
-          ) : activeTab === 'userman' ? (
-            <UserManagerPage />
-          ) : activeTab === 'portal' ? (
-            <CustomerPortalAdminPage />
-          ) : activeTab === 'alerts' ? (
-            <AlertsPage onSelectDevice={handleOpenDevice} />
-          ) : activeTab === 'clients' ? (
-            <ClientsPage />
-          ) : activeTab === 'topology' ? (
-            <TopologyPage onSelectDevice={handleOpenDevice} />
-          ) : activeTab === 'backups' ? (
-            <BackupsPage />
-          ) : activeTab === 'updates' ? (
-            <AppUpdatesPage onPreviewForceGate={() => setPreviewForceUpdate(true)} />
-          ) : (
-            <SettingsPage />
-          )}
+          <Suspense fallback={<PageLoadingFallback />}>
+            {selectedDeviceId ? (
+              <DeviceDetailView
+                deviceId={selectedDeviceId}
+                onBack={() => setSelectedDeviceId(null)}
+              />
+            ) : activeTab === 'setup' ? (
+              <AdminSetupHubPage onNavigateTab={handleNavClick} />
+            ) : activeTab === 'overview' ? (
+              <OverviewPage onSelectDevice={handleOpenDevice} />
+            ) : activeTab === 'mikrotik' ? (
+              <MikrotikExplorerPage />
+            ) : activeTab === 'userman' ? (
+              <UserManagerPage />
+            ) : activeTab === 'portal' ? (
+              <CustomerPortalAdminPage />
+            ) : activeTab === 'alerts' ? (
+              <AlertsPage onSelectDevice={handleOpenDevice} />
+            ) : activeTab === 'clients' ? (
+              <ClientsPage />
+            ) : activeTab === 'topology' ? (
+              <TopologyPage onSelectDevice={handleOpenDevice} />
+            ) : activeTab === 'backups' ? (
+              <BackupsPage />
+            ) : activeTab === 'updates' ? (
+              <AppUpdatesPage onPreviewForceGate={() => setPreviewForceUpdate(true)} />
+            ) : (
+              <SettingsPage />
+            )}
+          </Suspense>
         </main>
       </div>
 

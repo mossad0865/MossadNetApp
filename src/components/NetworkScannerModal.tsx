@@ -6,7 +6,7 @@ import {
   nativeScanSubnet,
   type NativeDeviceProbe,
 } from '../lib/nativeBridge';
-import { formatConnectionError, resolveApiBaseUrl } from '../lib/apiBase';
+import { buildBackendApiHeaders, formatConnectionError, resolveApiBaseUrl } from '../lib/apiBase';
 import { DEVICE_TYPE_LABELS, type Device, type DeviceState, type DeviceType } from '../types/netwatch';
 
 interface Props {
@@ -69,10 +69,7 @@ export const NetworkScannerModal: React.FC<Props> = ({
         const apiBase = resolveApiBaseUrl(useLocalBridge, localBridgeUrl);
         const res = await fetch(`${apiBase}/api/network/scan`, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'NetWatch',
-          },
+          headers: await buildBackendApiHeaders(),
           body: JSON.stringify({ subnetPrefix: clean }),
         });
         const data = await res.json();

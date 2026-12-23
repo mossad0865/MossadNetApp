@@ -586,7 +586,9 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
           >
             <input type="hidden" name="name" value={customerProfile.umUsername} />
             <input type="hidden" name="username" value={customerProfile.umUsername} />
-            <input type="hidden" name="password" value={customerProfile.umPassword} />
+            {customerProfile.umPassword && (
+              <input type="hidden" name="password" value={customerProfile.umPassword} />
+            )}
           </form>
 
           {/* Optional show/copy credentials */}
@@ -630,22 +632,24 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                 <div className="flex items-center justify-between rounded-lg bg-slate-50 dark:bg-slate-950 px-3 py-2 border border-slate-200 dark:border-slate-800">
                   <div>
                     <div className="text-[11px] text-slate-500">كلمة المرور</div>
-                    <div className="font-mono-num font-bold text-slate-900 dark:text-white" dir="ltr">
-                      {customerProfile.umPassword}
+                    <div className="font-mono-num font-bold text-slate-900 dark:text-white" dir={customerProfile.umPassword ? 'ltr' : 'rtl'}>
+                      {customerProfile.umPassword || 'محمية — تواصل مع إدارة الشبكة عند الحاجة'}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => handleCopy('pass', customerProfile.umPassword)}
-                    className="p-1.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer"
-                    aria-label="نسخ كلمة المرور"
-                  >
-                    {copiedField === 'pass' ? (
-                      <Check className="w-3.5 h-3.5 text-emerald-500" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5 text-slate-500" />
-                    )}
-                  </button>
+                  {customerProfile.umPassword && (
+                    <button
+                      type="button"
+                      onClick={() => handleCopy('pass', customerProfile.umPassword)}
+                      className="p-1.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer"
+                      aria-label="نسخ كلمة المرور"
+                    >
+                      {copiedField === 'pass' ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-500" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5 text-slate-500" />
+                      )}
+                    </button>
+                  )}
                 </div>
               </div>
             )}

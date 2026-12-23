@@ -17,6 +17,7 @@ import {
   splitFullNameForUserMan,
   type UserManUpsertSubscriberInput,
 } from './usermanMeta';
+import { parseMikrotikUserPortalResponse, sanitizePortalUrl } from './customerPortal';
 
 export interface NativeCommandSpec {
   path: string;
@@ -2011,7 +2012,6 @@ export async function nativeFetchCustomerPortalUsage(
   umUsername: string,
   umPassword: string
 ): Promise<NativeCustomerLiveResult> {
-  const { parseMikrotikUserPortalResponse, sanitizePortalUrl } = await import('./customerPortal');
   const baseUrl = sanitizePortalUrl(portalUrl);
 
   try {

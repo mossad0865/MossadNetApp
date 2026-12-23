@@ -4,6 +4,7 @@ import {
   EMPTY_SAVED_AUTH_STATE,
   applyExplicitLogoutToSavedAuth,
   sanitizeSavedAuthState,
+  stripPasswordsForLocalStorage,
 } from './authPersistence';
 
 test('sanitizeSavedAuthState defaults remember=true and autoLogin=false on empty input', () => {
@@ -92,4 +93,30 @@ test('applyExplicitLogoutToSavedAuth disables autoLogin and clears passwords whi
   assert.equal(afterLogout.customer.identifier, '01012345678');
   assert.equal(afterLogout.customer.password, '');
   assert.equal(afterLogout.customer.autoLogin, false);
+});
+
+test('stripPasswordsForLocalStorage removes all plaintext passwords and disables autoLogin while keeping login hints', () => {
+  const full = sanitizeSavedAuthState({
+    lastTab: 'admin',
+    admin: {
+      email: 'mohs76766@gmail.com',
+      password: 'top-secret-password',
+      remember: true,
+      autoLogin: true,
+    },
+    customer: {
+      identifier: '01012345678',
+      password: '9999',
+      remember: true,
+      autoLogin: true,
+    },
+  });
+
+  const stripped = stripPasswordsForLocalStorage(full);
+  assert.equal(stripped.admin.email, 'mohs76766@gmail.com');
+  assert.equal(stripped.admin.password, '');
+  assert.equal(stripped.admin.autoLogin, false);
+  assert.equal(stripped.customer.identifier, '01012345678');
+  assert.equal(stripped.customer.password, '');
+  assert.equal(stripped.customer.autoLogin, false);
 });
