@@ -651,8 +651,9 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create: if isSignedIn() && isValidPortalKey(accessKey) && isValidPortalProfile(incoming(), accessKey) && isAdmin();
       allow update: if isSignedIn() && isValidPortalKey(accessKey) && isValidPortalProfile(incoming(), accessKey) && isAdmin()
+        && !('umPassword' in incoming())
         && incoming().accessKey == existing().accessKey
-        && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'phone', 'fullName', 'location', 'comment', 'umUsername', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'lat', 'lng', 'lastSyncedAt', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'phone', 'fullName', 'location', 'comment', 'umUsername', 'umPassword', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'lat', 'lng', 'lastSyncedAt', 'updatedAt']);
       allow delete: if isValidPortalKey(accessKey) && isAdmin();
     }
 
@@ -682,12 +683,18 @@ service cloud.firestore {
           (
             isAdmin()
             && incoming().requestedAt == existing().requestedAt
-            && (!('completedAt' in incoming()) || incoming().completedAt == request.time)
+            && (
+              !('completedAt' in incoming())
+              || incoming().completedAt == request.time
+              || ('completedAt' in existing() && incoming().completedAt == existing().completedAt)
+            )
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'completedAt', 'note'])
           ) || (
             incoming().status == 'pending'
             && incoming().requestedAt == request.time
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'requestedAt'])
+            && (!('completedAt' in incoming()) || ('completedAt' in existing() && incoming().completedAt == existing().completedAt))
+            && (!('note' in incoming()) || ('note' in existing() && incoming().note == existing().note))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'requestedAt', 'note', 'completedAt'])
             && exists(/databases/$(database)/documents/portalProfiles/$(accessKey))
             && get(/databases/$(database)/documents/portalProfiles/$(accessKey)).data.enabled == true
           )
