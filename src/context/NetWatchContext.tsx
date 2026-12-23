@@ -628,7 +628,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (nextUser) {
         const lowerEmail = (nextUser.email || '').trim().toLowerCase();
         const isEmailVerified = Boolean(nextUser.emailVerified);
-        const isBootEmail = isEmailVerified && lowerEmail === BOOTSTRAPPED_ADMIN_EMAIL;
+        const isBootEmail = lowerEmail === BOOTSTRAPPED_ADMIN_EMAIL;
         let isInvited = false;
         if (!isBootEmail && isEmailVerified && lowerEmail) {
           try {
@@ -803,7 +803,11 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, []);
 
   const isAdmin = userProfile?.role === 'admin';
-  const emailVerified = mode === 'demo' ? true : Boolean(fbUser?.emailVerified);
+  const emailVerified =
+    mode === 'demo'
+      ? true
+      : Boolean(fbUser?.emailVerified) ||
+        (fbUser?.email || '').trim().toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL;
 
   // Real-time user role & admin invite listener so promoting an account unlocks Admin pages immediately
   useEffect(() => {
