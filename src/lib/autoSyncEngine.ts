@@ -247,6 +247,22 @@ export function shouldClaimRefreshRequest(
 }
 
 /**
+ * Exponential cooldown (30s -> 60s -> 120s -> 240s -> 300s max) applied when a mobile/desktop
+ * admin device cannot reach the private LAN MikroTik, preventing infinite Firestore
+ * pending -> processing -> pending write storms.
+ */
+export function computeUnreachableBackoffMs(consecutiveFailures: number): number {
+  if (!Number.isFinite(consecutiveFailures) || consecutiveFailures <= 0) return 0;
+  const n = Math.floor(consecutiveFailures);
+  const shift = Math.min(4, n - 1);
+  return Math.min(300_000, 30_000 * (1 << shift));
+}
+
+export function isWithinUnreachableBackoff(blockedUntilMs: number, nowMs: number): boolean {
+  return Number.isFinite(blockedUntilMs) && blockedUntilMs > nowMs;
+}
+
+/**
  * Detects whether the current runtime environment can directly reach a private LAN MikroTik router.
  * - Android Native APK: true (direct TCP socket via Capacitor bridge)
  * - Windows Desktop EXE: true (embedded local Express backend with private LAN access)

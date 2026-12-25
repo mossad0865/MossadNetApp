@@ -35,7 +35,7 @@ interface Props {
 }
 
 const OPENWRT_INSTALL_CMD =
-  'sh -c "$(wget -qO- https://github.com/mossad0865/MossadNetApp/releases/latest/download/install-openwrt.sh || uclient-fetch -qO- https://github.com/mossad0865/MossadNetApp/releases/latest/download/install-openwrt.sh)"';
+  'U="https://github.com/mossad0865/MossadNetApp/releases/latest/download/install-openwrt.sh"; (wget -qT15 -O /tmp/i.sh "$U" || wget -qT20 -O /tmp/i.sh "https://gh-proxy.com/$U" || uclient-fetch -q -T 20 -O /tmp/i.sh "https://gh-proxy.com/$U") && sh /tmp/i.sh';
 
 const INTERVAL_OPTIONS: Array<{ value: AutoSyncIntervalMinutes; label: string }> = [
   { value: 15, label: 'كل 15 دقيقة' },

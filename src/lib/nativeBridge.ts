@@ -1132,7 +1132,7 @@ export async function nativeExecuteUserManagerAction(
       path: version === 'v7' ? '/user-manager/user/set' : '/tool/user-manager/user/set',
       args: [`=.id=${id}`, `=disabled=${disabled ? 'yes' : 'no'}`],
     });
-    message = disabled ? 'تم تعطيل الحساب.' : 'تم تفعيل الحساب.';
+    message = disabled ? 'تم تعطيل الحساب وفصل الجلسة النشطة.' : 'تم تفعيل الحساب.';
   } else if (action === 'delete_user') {
     cmds.push({
       path: version === 'v7' ? '/user-manager/user/remove' : '/tool/user-manager/user/remove',
@@ -1300,8 +1300,45 @@ export async function nativeExecuteUserManagerAction(
     }
   }
 
-  // Disconnect active PPPoE / Hotspot / UM sessions on disable, renew, reset_counters, or profile renewal
+  // Mirror disabled state to matching local PPPoE secret & Hotspot user (best-effort, non-fatal)
   const targetUsername = sanitizeParam(params.name || params.username, 64);
+  const shouldSyncLocalDisabled =
+    Boolean(targetUsername) &&
+    (action === 'toggle_user' ||
+      ((action === 'edit_user' || action === 'update_user') && params.disabled !== undefined));
+  if (shouldSyncLocalDisabled) {
+    try {
+      const disabledVal = Boolean(params.disabled) ? 'yes' : 'no';
+      const lowerUser = targetUsername.toLowerCase();
+      const localScan = await runNativeBatch(mkCfg, [
+        { path: '/ppp/secret/print' },
+        { path: '/ip/hotspot/user/print' },
+      ]);
+      const localCmds: NativeCommandSpec[] = [];
+      for (const row of localScan[0]?.rows ?? []) {
+        if (row['.id'] && String(row.name || '').trim().toLowerCase() === lowerUser) {
+          localCmds.push({ path: '/ppp/secret/set', args: [`=.id=${row['.id']}`, `=disabled=${disabledVal}`] });
+        }
+      }
+      for (const row of localScan[1]?.rows ?? []) {
+        const hsName = String(row.name || '').trim();
+        if (
+          row['.id'] &&
+          hsName.toLowerCase() === lowerUser &&
+          hsName.toLowerCase() !== 'default-trial'
+        ) {
+          localCmds.push({ path: '/ip/hotspot/user/set', args: [`=.id=${row['.id']}`, `=disabled=${disabledVal}`] });
+        }
+      }
+      if (localCmds.length > 0) {
+        await runNativeBatch(mkCfg, localCmds).catch(() => undefined);
+      }
+    } catch {
+      // Non-fatal: router may use RADIUS/UserMan only without local PPP/Hotspot entries
+    }
+  }
+
+  // Disconnect active PPPoE / Hotspot / UM sessions on disable, renew, reset_counters, or profile renewal
   const shouldKick =
     Boolean(targetUsername) &&
     ((action === 'toggle_user' && Boolean(params.disabled)) ||
@@ -1503,6 +1540,43 @@ export async function nativeSyncSubscribersToUserManager(
           const res = await runNativeBatch(mkCfg, [{ path: '/user-manager/user/set', args }]);
           if (!res[0]?.ok) {
             throw new Error(res[0]?.error || 'تعذر تحديث المشترك.');
+          }
+        }
+        if (sub.enabled !== undefined) {
+          try {
+            const disabledVal = sub.enabled ? 'no' : 'yes';
+            const lowerTarget = targetName.toLowerCase();
+            const localScan = await runNativeBatch(mkCfg, [
+              { path: '/ppp/secret/print' },
+              { path: '/ip/hotspot/user/print' },
+            ]);
+            const localCmds: NativeCommandSpec[] = [];
+            for (const row of localScan[0]?.rows ?? []) {
+              if (row['.id'] && String(row.name || '').trim().toLowerCase() === lowerTarget) {
+                localCmds.push({
+                  path: '/ppp/secret/set',
+                  args: [`=.id=${row['.id']}`, `=disabled=${disabledVal}`],
+                });
+              }
+            }
+            for (const row of localScan[1]?.rows ?? []) {
+              const hsName = String(row.name || '').trim();
+              if (
+                row['.id'] &&
+                hsName.toLowerCase() === lowerTarget &&
+                hsName.toLowerCase() !== 'default-trial'
+              ) {
+                localCmds.push({
+                  path: '/ip/hotspot/user/set',
+                  args: [`=.id=${row['.id']}`, `=disabled=${disabledVal}`],
+                });
+              }
+            }
+            if (localCmds.length > 0) {
+              await runNativeBatch(mkCfg, localCmds).catch(() => undefined);
+            }
+          } catch {
+            // Non-fatal
           }
         }
         if (sub.enabled === false) {

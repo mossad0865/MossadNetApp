@@ -80,7 +80,7 @@ function generateLocalDemoVouchers(
 }
 
 export const UserManagerPage: React.FC = () => {
-  const { portalConfig, syncPortalProfilesBatch, savePortalProfile, adminVault, saveAdminVault } = useNetWatch();
+  const { portalConfig, portalProfiles, syncPortalProfilesBatch, savePortalProfile, adminVault, saveAdminVault } = useNetWatch();
 
   // Connection form state (pre-filled automatically from local device vault)
   const [url, setUrl] = useState(
@@ -505,11 +505,19 @@ export const UserManagerPage: React.FC = () => {
           }
           if (action === 'toggle_user') {
             const disabled = Boolean(params.disabled);
+            const targetUser = prev.users.find(
+              (u) => u.id === params.id || (params.name && u.name.toLowerCase() === String(params.name).toLowerCase())
+            );
+            const targetName = String(params.name || targetUser?.name || '').toLowerCase();
             return {
               ...prev,
               users: prev.users.map((u) =>
                 u.id === params.id ? { ...u, disabled, state: disabled ? 'disabled' : 'active' } : u
               ),
+              sessions:
+                disabled && targetName
+                  ? prev.sessions.filter((s) => s.user.toLowerCase() !== targetName)
+                  : prev.sessions,
             };
           }
           if (action === 'reset_counters') {
@@ -630,7 +638,29 @@ export const UserManagerPage: React.FC = () => {
           (u) => (targetId && u.id === targetId) || (targetName && u.name.toLowerCase() === targetName)
         );
         if (freshUser) {
-          void savePortalProfile(buildPortalProfileFromUserMan(freshUser, nextSnap, portalConfig));
+          const rebuilt = buildPortalProfileFromUserMan(freshUser, nextSnap, portalConfig);
+          const existing = portalProfiles.find(
+            (p) => p.umUsername.toLowerCase() === freshUser.name.toLowerCase()
+          );
+          const adminChangedState =
+            action === 'toggle_user' ||
+            (action === 'update_user' && params.disabled !== undefined) ||
+            action === 'renew_package';
+          const merged = {
+            ...(existing || rebuilt),
+            ...rebuilt,
+            accessKey: existing?.accessKey || rebuilt.accessKey,
+            phone: rebuilt.phone || existing?.phone || '',
+            location: rebuilt.location || existing?.location || '',
+            comment: rebuilt.comment || existing?.comment || '',
+            lat: existing?.lat,
+            lng: existing?.lng,
+            enabled: existing ? existing.enabled : rebuilt.enabled,
+            customerPaused: adminChangedState
+              ? false
+              : rebuilt.status === 'disabled' && Boolean(existing?.customerPaused),
+          };
+          void savePortalProfile(merged);
         }
       };
 
@@ -1301,7 +1331,7 @@ export const UserManagerPage: React.FC = () => {
                               <button
                                 type="button"
                                 disabled={busyKey === `tog-${u.id}`}
-                                onClick={() => runAction('toggle_user', { id: u.id, disabled: !u.disabled }, `tog-${u.id}`)}
+                                onClick={() => runAction('toggle_user', { id: u.id, name: u.name, disabled: !u.disabled }, `tog-${u.id}`)}
                                 className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold cursor-pointer"
                               >
                                 {u.disabled ? 'تفعيل' : 'تعطيل'}
@@ -1958,7 +1988,7 @@ export const UserManagerPage: React.FC = () => {
           onClose={() => setSelectedUserId(null)}
           onEdit={(u) => openEditUserModal(u)}
           onRenewPackage={(u) => openRenewModal(u)}
-          onToggle={(u) => runAction('toggle_user', { id: u.id, disabled: !u.disabled }, `tog-${u.id}`)}
+          onToggle={(u) => runAction('toggle_user', { id: u.id, name: u.name, disabled: !u.disabled }, `tog-${u.id}`)}
           onResetCounters={(u) =>
             runAction('reset_counters', { id: u.id, name: u.name, disconnectSession: true }, `rst-${u.id}`)
           }

@@ -612,6 +612,79 @@ async function disconnectActiveSubscriberSessions(
   return { pppDisconnected, hotspotDisconnected, umClosed };
 }
 
+/**
+ * Mirrors disabled/enabled state to matching local /ppp/secret and /ip/hotspot/user entries
+ * (best-effort, non-fatal) so routers using local secrets alongside User Manager behave identically
+ * across Windows/Web, Android, and OpenWrt 24/7 servers.
+ */
+async function syncLocalPppAndHotspotDisabled(
+  mkCfg: MikrotikConnectionConfig,
+  username: string,
+  disabled: boolean
+): Promise<void> {
+  const cleanUser = sanitizeText(username, 64).toLowerCase();
+  if (!cleanUser) return;
+  const isRest = mkCfg.protocol === 'rest-http' || mkCfg.protocol === 'rest-https';
+  const disabledVal = isRest ? (disabled ? 'true' : 'false') : disabled ? 'yes' : 'no';
+
+  try {
+    const pppSecrets = isRest
+      ? await runMikrotikCommand(mkCfg, '/ppp/secret', undefined, 'GET')
+      : await runMikrotikCommand(mkCfg, '/ppp/secret/print');
+    for (const row of pppSecrets) {
+      const sid = String(row['.id'] ?? '');
+      if (sid && String(row.name ?? '').trim().toLowerCase() === cleanUser) {
+        if (isRest) {
+          await runMikrotikCommand(
+            mkCfg,
+            `/ppp/secret/${encodeURIComponent(sid)}`,
+            { disabled: disabledVal },
+            'PATCH'
+          ).catch(() => undefined);
+        } else {
+          await runMikrotikCommand(mkCfg, '/ppp/secret/set', {
+            '.id': sid,
+            disabled: disabledVal,
+          }).catch(() => undefined);
+        }
+      }
+    }
+  } catch {
+    // Non-fatal: router may not have local PPPoE secrets
+  }
+
+  try {
+    const hsUsers = isRest
+      ? await runMikrotikCommand(mkCfg, '/ip/hotspot/user', undefined, 'GET')
+      : await runMikrotikCommand(mkCfg, '/ip/hotspot/user/print');
+    for (const row of hsUsers) {
+      const sid = String(row['.id'] ?? '');
+      const hsName = String(row.name ?? '').trim();
+      if (
+        sid &&
+        hsName.toLowerCase() === cleanUser &&
+        hsName.toLowerCase() !== 'default-trial'
+      ) {
+        if (isRest) {
+          await runMikrotikCommand(
+            mkCfg,
+            `/ip/hotspot/user/${encodeURIComponent(sid)}`,
+            { disabled: disabledVal },
+            'PATCH'
+          ).catch(() => undefined);
+        } else {
+          await runMikrotikCommand(mkCfg, '/ip/hotspot/user/set', {
+            '.id': sid,
+            disabled: disabledVal,
+          }).catch(() => undefined);
+        }
+      }
+    }
+  } catch {
+    // Non-fatal: router may not have local Hotspot users
+  }
+}
+
 export async function executeUserManagerAction(
   cfg: UserManConnectionConfig,
   version: 'v7' | 'v6',
@@ -849,6 +922,9 @@ export async function executeUserManagerAction(
           '.id': id,
           disabled: disabled ? 'yes' : 'no',
         });
+      }
+      if (username) {
+        await syncLocalPppAndHotspotDisabled(mkCfg, username, disabled).catch(() => undefined);
       }
       if (disabled && username) {
         await disconnectActiveSubscriberSessions(mkCfg, version, username).catch(() => undefined);
@@ -1212,6 +1288,9 @@ export async function syncSubscribersToUserManager(
               ...payload,
             });
           }
+        }
+        if (sub.enabled !== undefined) {
+          await syncLocalPppAndHotspotDisabled(mkCfg, targetName, !sub.enabled).catch(() => undefined);
         }
         if (sub.enabled === false) {
           await disconnectActiveSubscriberSessions(mkCfg, version, targetName).catch(() => undefined);

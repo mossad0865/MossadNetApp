@@ -365,9 +365,9 @@ jobs:
 
             ### 3) إضافة سيرفر OpenWrt التلقائي (24/7 بدون كمبيوتر — متوافق مع Tailscale):
             - تدعم معماريات: `armv7` (`ipq40xx`)، `arm64`، `armv5`، `mipsle`، `mips`، `amd64`.
-            - للتثبيت بأمر واحد داخل SSH الأكسس:
+            - للتثبيت بأمر واحد داخل SSH الأكسس (يجرب GitHub مباشرة ويتحول تلقائياً للميرور لو محجوب):
               ```sh
-              sh -c "$(wget -qO- https://github.com/${{ github.repository }}/releases/latest/download/install-openwrt.sh || uclient-fetch -qO- https://github.com/${{ github.repository }}/releases/latest/download/install-openwrt.sh)"
+              U="https://github.com/${{ github.repository }}/releases/latest/download/install-openwrt.sh"; (wget -qT15 -O /tmp/i.sh "$U" || wget -qT20 -O /tmp/i.sh "https://gh-proxy.com/$U" || uclient-fetch -q -T 20 -O /tmp/i.sh "https://gh-proxy.com/$U") && sh /tmp/i.sh
               ```
             - بعد التثبيت افتح `http://<IP-الأكسس>:8099` من متصفح الموبايل (محلياً أو عبر Tailscale) لإدخال حساب الأدمن وسحب بيانات الميكروتيك بضغطة واحدة.
           files: release-assets/*

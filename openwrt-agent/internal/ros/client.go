@@ -22,8 +22,9 @@ type ConnConfig struct {
 }
 
 type Session struct {
-	conn net.Conn
-	r    *bufio.Reader
+	conn     net.Conn
+	r        *bufio.Reader
+	username string
 }
 
 // Connect opens a RouterOS Binary API TCP/TLS connection and authenticates (6.43+ inline + pre-6.43 MD5 challenge fallback).
@@ -61,8 +62,9 @@ func Connect(cfg ConnConfig) (*Session, error) {
 	}
 
 	s := &Session{
-		conn: conn,
-		r:    bufio.NewReaderSize(conn, 32*1024),
+		conn:     conn,
+		r:        bufio.NewReaderSize(conn, 32*1024),
+		username: strings.TrimSpace(cfg.Username),
 	}
 
 	if err := s.login(cfg.Username, cfg.Password, timeout); err != nil {
@@ -939,7 +941,8 @@ func (s *Session) ExecuteRemoteCommand(cmdType string, params map[string]any) (s
 					updated++
 				}
 			} else {
-				if _, err := s.Command([]string{"/tool/user-manager/user/create-and-activate-profile", "=numbers=" + clientName, "=customer=admin", "=profile=" + newProfile}, 8*time.Second); err == nil {
+				cust := s.detectV6Customer()
+				if _, err := s.Command([]string{"/tool/user-manager/user/create-and-activate-profile", "=numbers=" + clientName, "=customer=" + cust, "=profile=" + newProfile}, 8*time.Second); err == nil {
 					updated++
 				}
 			}
@@ -971,6 +974,7 @@ func (s *Session) ExportCompactSummary(preferredUM string) (filename string, con
 	}
 	b.WriteString("# MossadNet OpenWrt Automated Backup\n")
 	b.WriteString("# GeneratedAt: " + now + "\n")
+	b.WriteString("# Note: Subscriber & PPPoE passwords are redacted for Telegram security.\n")
 	if snap != nil {
 		b.WriteString(fmt.Sprintf("# Identity: %s | Board: %s | RouterOS: %s | UserMan: %s\n\n",
 			snap.Identity, snap.BoardName, snap.ROSVersion, snap.Version))
@@ -979,6 +983,10 @@ func (s *Session) ExportCompactSummary(preferredUM string) (filename string, con
 				p.Name, p.RateLimit, p.Price, p.Validity, p.TransferLimit))
 		}
 		b.WriteString("\n")
+		v6Cust := ""
+		if snap.Version != "v7" {
+			v6Cust = s.detectV6Customer()
+		}
 		for _, u := range snap.Users {
 			dis := "no"
 			if u.Disabled {
@@ -986,13 +994,13 @@ func (s *Session) ExportCompactSummary(preferredUM string) (filename string, con
 			}
 			if snap.Version == "v7" {
 				b.WriteString(fmt.Sprintf("/user-manager user add name=%q password=%q disabled=%s comment=%q\n",
-					u.Name, u.Password, dis, u.FullName+" | TEL:"+u.Phone+" | LOC:"+u.Location))
+					u.Name, "***REDACTED***", dis, u.FullName+" | TEL:"+u.Phone+" | LOC:"+u.Location))
 				if u.Profile != "" {
 					b.WriteString(fmt.Sprintf("/user-manager user-profile add user=%q profile=%q\n", u.Name, u.Profile))
 				}
 			} else {
-				b.WriteString(fmt.Sprintf("/tool user-manager user add customer=admin username=%q password=%q first-name=%q phone=%q location=%q disabled=%s\n",
-					u.Name, u.Password, u.FullName, u.Phone, u.Location, dis))
+				b.WriteString(fmt.Sprintf("/tool user-manager user add customer=%q username=%q password=%q first-name=%q phone=%q location=%q disabled=%s\n",
+					v6Cust, u.Name, "***REDACTED***", u.FullName, u.Phone, u.Location, dis))
 			}
 		}
 	}
@@ -1000,11 +1008,33 @@ func (s *Session) ExportCompactSummary(preferredUM string) (filename string, con
 		b.WriteString("\n# PPPoE Secrets\n")
 		for _, r := range pppSecs {
 			b.WriteString(fmt.Sprintf("/ppp secret add name=%q password=%q profile=%q service=%q comment=%q\n",
-				r["name"], r["password"], r["profile"], firstNonEmpty(r["service"], "any"), r["comment"]))
+				r["name"], "***REDACTED***", r["profile"], firstNonEmpty(r["service"], "any"), r["comment"]))
 		}
 	}
 	fname := fmt.Sprintf("%s-%s.rsc", id, time.Now().UTC().Format("20060102-1504"))
 	return fname, []byte(b.String()), nil
+}
+
+// detectV6Customer returns the real RouterOS v6 User Manager customer owner, avoiding hardcoded "admin".
+func (s *Session) detectV6Customer() string {
+	if rows, err := s.Command([]string{"/tool/user-manager/user/print"}, 6*time.Second); err == nil {
+		for _, r := range rows {
+			if c := strings.TrimSpace(r["customer"]); c != "" {
+				return c
+			}
+		}
+	}
+	if rows, err := s.Command([]string{"/tool/user-manager/customer/print"}, 6*time.Second); err == nil {
+		for _, r := range rows {
+			if c := strings.TrimSpace(r["login"]); c != "" {
+				return c
+			}
+		}
+	}
+	if s.username != "" {
+		return s.username
+	}
+	return "admin"
 }
 
 func firstNonEmpty(vals ...string) string {

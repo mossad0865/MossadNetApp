@@ -6,8 +6,10 @@ import {
   classifyAutoSyncError,
   computeNextAutoSyncDelayMs,
   computePortalProfileDelta,
+  computeUnreachableBackoffMs,
   formatNextSyncCountdownArabic,
   hasPortalProfileChanged,
+  isWithinUnreachableBackoff,
   sanitizeAutoSyncPreferences,
   shouldClaimRefreshRequest,
 } from './autoSyncEngine';
@@ -179,3 +181,19 @@ test('formatNextSyncCountdownArabic formats remaining seconds cleanly', () => {
   assert.equal(formatNextSyncCountdownArabic('2026-12-17T10:00:45.000Z', now), '45 ث');
   assert.equal(formatNextSyncCountdownArabic('2026-12-17T10:00:02.000Z', now), 'الآن');
 });
+
+test('computeUnreachableBackoffMs backs off exponentially 30s -> 60s -> 120s -> 240s -> 300s cap', () => {
+  assert.equal(computeUnreachableBackoffMs(0), 0);
+  assert.equal(computeUnreachableBackoffMs(1), 30_000);
+  assert.equal(computeUnreachableBackoffMs(2), 60_000);
+  assert.equal(computeUnreachableBackoffMs(3), 120_000);
+  assert.equal(computeUnreachableBackoffMs(4), 240_000);
+  assert.equal(computeUnreachableBackoffMs(5), 300_000);
+  assert.equal(computeUnreachableBackoffMs(20), 300_000);
+
+  const now = 1_700_000_000_000;
+  assert.equal(isWithinUnreachableBackoff(0, now), false);
+  assert.equal(isWithinUnreachableBackoff(now - 1, now), false);
+  assert.equal(isWithinUnreachableBackoff(now + 15_000, now), true);
+});
+

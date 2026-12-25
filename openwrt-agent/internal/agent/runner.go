@@ -97,21 +97,33 @@ type Runner struct {
 	prevClientsByDev  map[string]int
 	lastBackupDay     string
 	rulesHintLogged   bool
+
+	// Quota-saving caches & unreachable MikroTik backoff
+	cachedPortalByUser  map[string]portal.Profile
+	cachedPortalByKey   map[string]portal.Profile
+	lastPortalCacheLoad time.Time
+	cachedPortalCfg     portal.Config
+	lastPortalCfgLoad   time.Time
+	mkFailCount         int
+	mkBackoffUntil      time.Time
+	lastCommandsRun     time.Time
 }
 
 func NewRunner(version string, store *config.Store) *Runner {
 	cfg := store.Get()
 	r := &Runner{
-		version:           version,
-		startedAt:         time.Now(),
-		store:             store,
-		telegram:          NewTelegramClient(),
-		debounceByDev:     make(map[string]debounceRecord),
-		lastStateByDev:    make(map[string]map[string]any),
-		lastStateWriteAt:  make(map[string]time.Time),
-		lastMetricWriteAt: make(map[string]time.Time),
-		prevTrafficByDev:  make(map[string]trafficSample),
-		prevClientsByDev:  make(map[string]int),
+		version:            version,
+		startedAt:          time.Now(),
+		store:              store,
+		telegram:           NewTelegramClient(),
+		debounceByDev:      make(map[string]debounceRecord),
+		lastStateByDev:     make(map[string]map[string]any),
+		lastStateWriteAt:   make(map[string]time.Time),
+		lastMetricWriteAt:  make(map[string]time.Time),
+		prevTrafficByDev:   make(map[string]trafficSample),
+		prevClientsByDev:   make(map[string]int),
+		cachedPortalByUser: make(map[string]portal.Profile),
+		cachedPortalByKey:  make(map[string]portal.Profile),
 		status: StatusSnapshot{
 			Version: version,
 			Arch:    runtime.GOOS + "/" + runtime.GOARCH,
@@ -121,6 +133,51 @@ func NewRunner(version string, store *config.Store) *Runner {
 	}
 	r.Logf("info", "تم تشغيل خدمة المساعد على OpenWrt (الإصدار %s - %s)", version, r.status.Arch)
 	return r
+}
+
+func (r *Runner) recordMikrotikFailure(err error) {
+	r.mu.Lock()
+	r.mkFailCount++
+	shift := r.mkFailCount - 1
+	if shift > 4 {
+		shift = 4
+	}
+	backoff := time.Duration(30<<shift) * time.Second
+	if backoff > 5*time.Minute {
+		backoff = 5 * time.Minute
+	}
+	r.mkBackoffUntil = time.Now().Add(backoff)
+	r.status.MikrotikConnected = false
+	if err != nil {
+		r.status.MikrotikLastError = err.Error()
+	}
+	r.mu.Unlock()
+}
+
+func (r *Runner) recordMikrotikSuccess() {
+	r.mu.Lock()
+	r.mkFailCount = 0
+	r.mkBackoffUntil = time.Time{}
+	r.mu.Unlock()
+}
+
+func (r *Runner) isMikrotikInBackoff() bool {
+	r.mu.RLock()
+	until := r.mkBackoffUntil
+	r.mu.RUnlock()
+	return !until.IsZero() && time.Now().Before(until)
+}
+
+func (r *Runner) updatePortalCache(p portal.Profile) {
+	if !portal.IsValidAccessKey(p.AccessKey) {
+		return
+	}
+	r.mu.Lock()
+	r.cachedPortalByKey[p.AccessKey] = p
+	if uKey := strings.ToLower(strings.TrimSpace(p.UMUsername)); uKey != "" {
+		r.cachedPortalByUser[uKey] = p
+	}
+	r.mu.Unlock()
 }
 
 func (r *Runner) Logf(level, format string, args ...any) {
@@ -336,7 +393,7 @@ func (r *Runner) PullMikrotikFromCloudVault(ctx context.Context) (config.Config,
 	return updated, err
 }
 
-// Run starts the 3 background loops (fast 4s refresh/commands, 30s device monitoring, 15m subscriber delta sync).
+// Run starts the 3 background loops honoring configured RefreshPollSec, DevicePollSec, and PortalSyncMinutes.
 func (r *Runner) Run(ctx context.Context) {
 	// Attempt initial cloud vault auto-fill if Firebase is ready but MikroTik host is empty
 	go func() {
@@ -353,13 +410,11 @@ func (r *Runner) Run(ctx context.Context) {
 		_, _ = r.SyncPortalProfilesNow(ctx, true)
 	}()
 
-	fastTicker := time.NewTicker(4 * time.Second)
-	devTicker := time.NewTicker(30 * time.Second)
-	portalTicker := time.NewTicker(1 * time.Minute)
-	defer fastTicker.Stop()
-	defer devTicker.Stop()
-	defer portalTicker.Stop()
+	scheduler := time.NewTicker(1 * time.Second)
+	defer scheduler.Stop()
 
+	lastFastRun := time.Now()
+	lastDevRun := time.Now()
 	lastPortalRun := time.Now()
 
 	for {
@@ -367,20 +422,34 @@ func (r *Runner) Run(ctx context.Context) {
 		case <-ctx.Done():
 			r.Logf("info", "جاري إيقاف خدمة المساعد بأمان...")
 			return
-		case <-fastTicker.C:
+		case now := <-scheduler.C:
 			cfg := r.store.Get()
-			if !cfg.Paused {
+			if cfg.Paused {
+				continue
+			}
+			fastInterval := time.Duration(cfg.RefreshPollSec) * time.Second
+			if fastInterval < 5*time.Second {
+				fastInterval = 20 * time.Second
+			}
+			devInterval := time.Duration(cfg.DevicePollSec) * time.Second
+			if devInterval < 10*time.Second {
+				devInterval = 30 * time.Second
+			}
+			portalInterval := time.Duration(cfg.PortalSyncMinutes) * time.Minute
+			if portalInterval < 5*time.Minute {
+				portalInterval = 15 * time.Minute
+			}
+
+			if now.Sub(lastFastRun) >= fastInterval {
+				lastFastRun = now
 				r.runFastCycle(ctx)
 			}
-		case <-devTicker.C:
-			cfg := r.store.Get()
-			if !cfg.Paused {
+			if now.Sub(lastDevRun) >= devInterval {
+				lastDevRun = now
 				r.runDeviceCycle(ctx)
 			}
-		case <-portalTicker.C:
-			cfg := r.store.Get()
-			if !cfg.Paused && time.Since(lastPortalRun) >= time.Duration(cfg.PortalSyncMinutes)*time.Minute {
-				lastPortalRun = time.Now()
+			if now.Sub(lastPortalRun) >= portalInterval {
+				lastPortalRun = now
 				_, _ = r.SyncPortalProfilesNow(ctx, true)
 			}
 		}
@@ -388,6 +457,14 @@ func (r *Runner) Run(ctx context.Context) {
 }
 
 func (r *Runner) loadPortalConfig(ctx context.Context, fb *firebase.Client) portal.Config {
+	r.mu.RLock()
+	if !r.lastPortalCfgLoad.IsZero() && time.Since(r.lastPortalCfgLoad) < 30*time.Minute {
+		cached := r.cachedPortalCfg
+		r.mu.RUnlock()
+		return cached
+	}
+	r.mu.RUnlock()
+
 	pc := portal.DefaultConfig()
 	doc, exists, err := fb.GetDocument(ctx, "portalConfig", "main")
 	if err != nil || !exists {
@@ -414,13 +491,21 @@ func (r *Runner) loadPortalConfig(ctx context.Context, fb *firebase.Client) port
 	if v := str("defaultFixedPassword"); v != "" {
 		pc.DefaultFixedPassword = v
 	}
+	r.mu.Lock()
+	r.cachedPortalCfg = pc
+	r.lastPortalCfgLoad = time.Now()
+	r.mu.Unlock()
 	return pc
 }
 
-// runFastCycle checks pending customer refresh requests and remote admin commands every 4 seconds.
+// runFastCycle checks pending customer control/refresh requests and (every 60s) remote admin commands.
 func (r *Runner) runFastCycle(ctx context.Context) {
 	cfg := r.store.Get()
 	if !cfg.IsFirebaseConfigured() || !cfg.IsMikrotikConfigured() {
+		return
+	}
+	// Skip Firestore queries & writes while MikroTik is in unreachable backoff to protect daily quota
+	if r.isMikrotikInBackoff() {
 		return
 	}
 	fb, err := r.getFirebaseClient()
@@ -445,8 +530,13 @@ func (r *Runner) runFastCycle(ctx context.Context) {
 	}
 
 	r.fulfillControlRequests(cctx, fb, cfg)
-	r.fulfillRefreshRequests(cctx, fb, cfg)
-	r.executePendingCommands(cctx, fb, cfg)
+	if !r.isMikrotikInBackoff() {
+		r.fulfillRefreshRequests(cctx, fb, cfg)
+	}
+	if !r.isMikrotikInBackoff() && time.Since(r.lastCommandsRun) >= 60*time.Second {
+		r.lastCommandsRun = time.Now()
+		r.executePendingCommands(cctx, fb, cfg)
+	}
 }
 
 // fulfillControlRequests processes customer self-service package pause/resume requests (/portalControlRequests/{accessKey}).
@@ -477,6 +567,9 @@ func (r *Runner) fulfillControlRequests(ctx context.Context, fb *firebase.Client
 		return
 	}
 
+	r.syncMu.Lock()
+	defer r.syncMu.Unlock()
+
 	claimOps := make([]firebase.CommitOp, 0, len(claimable))
 	for _, d := range claimable {
 		claimOps = append(claimOps, firebase.CommitOp{
@@ -496,10 +589,7 @@ func (r *Runner) fulfillControlRequests(ctx context.Context, fb *firebase.Client
 
 	sess, err := ros.Connect(r.rosConfig())
 	if err != nil {
-		r.mu.Lock()
-		r.status.MikrotikConnected = false
-		r.status.MikrotikLastError = err.Error()
-		r.mu.Unlock()
+		r.recordMikrotikFailure(err)
 		var releaseOps []firebase.CommitOp
 		for _, d := range claimable {
 			releaseOps = append(releaseOps, firebase.CommitOp{
@@ -508,7 +598,7 @@ func (r *Runner) fulfillControlRequests(ctx context.Context, fb *firebase.Client
 				IsPatch:    true,
 				Fields: map[string]any{
 					"status": "pending",
-					"note":   "تعذر الوصول للميكروتيك مؤقتاً، جاري إعادة المحاولة...",
+					"note":   "تعذر الوصول للميكروتيك مؤقتاً، سيتم إعادة المحاولة تلقائياً...",
 				},
 				DeleteFields: []string{"completedAt"},
 			})
@@ -517,6 +607,7 @@ func (r *Runner) fulfillControlRequests(ctx context.Context, fb *firebase.Client
 		return
 	}
 	defer sess.Close()
+	r.recordMikrotikSuccess()
 
 	type completedToggle struct {
 		accessKey string
@@ -663,6 +754,7 @@ func (r *Runner) fulfillControlRequests(ctx context.Context, fb *firebase.Client
 				doneNote = "تم تشغيل الباقة بنجاح — الإنترنت مفعّل وجاهز للاتصال الآن."
 			}
 
+			r.updatePortalCache(nextProf)
 			finishOps = append(finishOps, firebase.CommitOp{
 				Collection:       "portalProfiles",
 				DocID:            item.accessKey,
@@ -729,6 +821,9 @@ func (r *Runner) fulfillRefreshRequests(ctx context.Context, fb *firebase.Client
 		return
 	}
 
+	r.syncMu.Lock()
+	defer r.syncMu.Unlock()
+
 	// Claim orders immediately
 	claimOps := make([]firebase.CommitOp, 0, len(claimable))
 	for _, d := range claimable {
@@ -749,11 +844,8 @@ func (r *Runner) fulfillRefreshRequests(ctx context.Context, fb *firebase.Client
 
 	sess, err := ros.Connect(r.rosConfig())
 	if err != nil {
-		r.mu.Lock()
-		r.status.MikrotikConnected = false
-		r.status.MikrotikLastError = err.Error()
-		r.mu.Unlock()
-		// Release back to pending so another device can fulfill if MikroTik is unreachable
+		r.recordMikrotikFailure(err)
+		// Release back to pending once; backoff prevents repeated write storms during outage
 		var releaseOps []firebase.CommitOp
 		for _, d := range claimable {
 			releaseOps = append(releaseOps, firebase.CommitOp{
@@ -762,7 +854,7 @@ func (r *Runner) fulfillRefreshRequests(ctx context.Context, fb *firebase.Client
 				IsPatch:    true,
 				Fields: map[string]any{
 					"status": "pending",
-					"note":   "تعذر الوصول للميكروتيك مؤقتاً، جاري إعادة المحاولة...",
+					"note":   "تعذر الوصول للميكروتيك مؤقتاً، سيتم إعادة المحاولة تلقائياً...",
 				},
 				DeleteFields: []string{"completedAt"},
 			})
@@ -771,6 +863,7 @@ func (r *Runner) fulfillRefreshRequests(ctx context.Context, fb *firebase.Client
 		return
 	}
 	defer sess.Close()
+	r.recordMikrotikSuccess()
 
 	snap, err := sess.FetchUserManSnapshot(cfg.UserManVersion)
 	if err != nil {
@@ -817,6 +910,7 @@ func (r *Runner) fulfillRefreshRequests(ctx context.Context, fb *firebase.Client
 		if valid {
 			// Keep the exact requested accessKey so the customer's active portal session sees the live update
 			built.AccessKey = targetKey
+			r.updatePortalCache(built)
 			finishOps = append(finishOps, firebase.CommitOp{
 				Collection:       "portalProfiles",
 				DocID:            targetKey,
@@ -933,13 +1027,11 @@ func (r *Runner) SyncPortalProfilesNow(ctx context.Context, deltaOnly bool) (int
 
 	sess, err := ros.Connect(r.rosConfig())
 	if err != nil {
-		r.mu.Lock()
-		r.status.MikrotikConnected = false
-		r.status.MikrotikLastError = err.Error()
-		r.mu.Unlock()
+		r.recordMikrotikFailure(err)
 		return 0, err
 	}
 	defer sess.Close()
+	r.recordMikrotikSuccess()
 
 	snap, err := sess.FetchUserManSnapshot(cfg.UserManVersion)
 	if err != nil {
@@ -948,23 +1040,50 @@ func (r *Runner) SyncPortalProfilesNow(ctx context.Context, deltaOnly bool) (int
 	r.updateMikrotikStatusFromSnap(snap)
 
 	pCfg := r.loadPortalConfig(ctx, fb)
-	existingDocs, err := fb.ListDocuments(ctx, "portalProfiles", 2000)
-	if err != nil {
-		return 0, err
-	}
-	existingByUser := make(map[string]portal.Profile, len(existingDocs))
-	existingByKey := make(map[string]portal.Profile, len(existingDocs))
-	for _, d := range existingDocs {
-		prof := portal.ProfileFromFirestoreMap(d.ID, d.Fields)
-		existingByKey[prof.AccessKey] = prof
-		uKey := strings.ToLower(strings.TrimSpace(prof.UMUsername))
-		if uKey != "" {
-			existingByUser[uKey] = prof
+	existingByUser := make(map[string]portal.Profile)
+	existingByKey := make(map[string]portal.Profile)
+
+	r.mu.RLock()
+	useCache := deltaOnly && len(r.cachedPortalByKey) > 0 && time.Since(r.lastPortalCacheLoad) < 2*time.Hour
+	if useCache {
+		for k, v := range r.cachedPortalByKey {
+			existingByKey[k] = v
 		}
+		for k, v := range r.cachedPortalByUser {
+			existingByUser[k] = v
+		}
+	}
+	r.mu.RUnlock()
+
+	if !useCache {
+		existingDocs, listErr := fb.ListDocuments(ctx, "portalProfiles", 2000)
+		if listErr != nil {
+			return 0, listErr
+		}
+		for _, d := range existingDocs {
+			prof := portal.ProfileFromFirestoreMap(d.ID, d.Fields)
+			existingByKey[prof.AccessKey] = prof
+			uKey := strings.ToLower(strings.TrimSpace(prof.UMUsername))
+			if uKey != "" {
+				existingByUser[uKey] = prof
+			}
+		}
+		r.mu.Lock()
+		r.cachedPortalByKey = make(map[string]portal.Profile, len(existingByKey))
+		for k, v := range existingByKey {
+			r.cachedPortalByKey[k] = v
+		}
+		r.cachedPortalByUser = make(map[string]portal.Profile, len(existingByUser))
+		for k, v := range existingByUser {
+			r.cachedPortalByUser[k] = v
+		}
+		r.lastPortalCacheLoad = time.Now()
+		r.mu.Unlock()
 	}
 
 	nowISO := time.Now().UTC().Format(time.RFC3339)
 	var ops []firebase.CommitOp
+	var writtenProfiles []portal.Profile
 	for _, u := range snap.Users {
 		var exPtr *portal.Profile
 		if ex, ok := existingByUser[strings.ToLower(strings.TrimSpace(u.Name))]; ok {
@@ -988,12 +1107,16 @@ func (r *Runner) SyncPortalProfilesNow(ctx context.Context, deltaOnly bool) (int
 				Fields:           built.ToFirestoreMap(),
 				ServerTimeFields: []string{"updatedAt"},
 			})
+			writtenProfiles = append(writtenProfiles, built)
 		}
 	}
 
 	if len(ops) > 0 {
 		if err := fb.CommitWrites(ctx, ops); err != nil {
 			return 0, err
+		}
+		for _, wp := range writtenProfiles {
+			r.updatePortalCache(wp)
 		}
 	}
 
@@ -1084,8 +1207,8 @@ func (r *Runner) runDeviceCycle(ctx context.Context) {
 				return
 			}
 
-			// If this device is the configured primary MikroTik (or same IP), pull rich API telemetry
-			if cfg.IsMikrotikConfigured() && (strings.EqualFold(ip, cfg.MikrotikHost) || dtype == "mikrotik") {
+			// Only pull RouterOS API telemetry with primary credentials on the matching primary MikroTik IP
+			if cfg.IsMikrotikConfigured() && strings.EqualFold(ip, cfg.MikrotikHost) {
 				rc := r.rosConfig()
 				rc.Host = ip
 				rc.Timeout = 6 * time.Second
@@ -1349,15 +1472,17 @@ func (r *Runner) runDeviceCycle(ctx context.Context) {
 	r.status.DevicesDown = downCount
 	r.mu.Unlock()
 
-	// Automated daily backup to Telegram at 03:00 UTC
-	today := now.Format("2006-01-02")
-	if cfg.DailyBackupEnabled && now.Hour() == 3 && r.lastBackupDay != today &&
+	// Automated daily backup to Telegram at 03:00 Africa/Cairo (UTC+2)
+	cairoLoc := time.FixedZone("Africa/Cairo", 2*3600)
+	localNow := now.In(cairoLoc)
+	today := localNow.Format("2006-01-02")
+	if cfg.DailyBackupEnabled && localNow.Hour() == 3 && r.lastBackupDay != today &&
 		cfg.IsMikrotikConfigured() && cfg.TelegramBotToken != "" && cfg.TelegramChatID != "" {
 		r.lastBackupDay = today
 		if sess, cErr := ros.Connect(r.rosConfig()); cErr == nil {
 			if fname, data, bErr := sess.ExportCompactSummary(cfg.UserManVersion); bErr == nil {
 				if sErr := r.telegram.SendDocument(cctx, cfg.TelegramBotToken, cfg.TelegramChatID, fname, data,
-					"📦 النسخة الاحتياطية اليومية التلقائية للميكروتيك (OpenWrt 24/7)"); sErr == nil {
+					"📦 النسخة الاحتياطية اليومية التلقائية للميكروتيك (OpenWrt 24/7 — كلمات المرور مخفية للأمان)"); sErr == nil {
 					r.Logf("ok", "تم إرسال النسخة الاحتياطية اليومية (%s) إلى تليجرام بنجاح", fname)
 				}
 			}

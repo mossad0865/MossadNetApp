@@ -232,8 +232,23 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
     return () => window.clearTimeout(timeoutId);
   }, [liveStatus]);
 
+  const mountedAtMsRef = useRef<number>(Date.now());
+  const userTriggeredToggleRef = useRef<boolean>(false);
+
   // Reflect real-time package pause/resume order completion pushed from Firebase / OpenWrt 24/7 server
   useEffect(() => {
+    if (customerControlOrder.status === 'done' || customerControlOrder.status === 'failed') {
+      // Skip stale completed orders from previous sessions on initial mount
+      if (!userTriggeredToggleRef.current) {
+        const completedMs = customerControlOrder.completedAt
+          ? Date.parse(customerControlOrder.completedAt)
+          : NaN;
+        if (!Number.isFinite(completedMs) || completedMs < mountedAtMsRef.current - 30_000) {
+          return;
+        }
+      }
+    }
+
     if (customerControlOrder.status === 'done') {
       setToggleBusy(false);
       setToggleTone('ok');
@@ -283,6 +298,8 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
     setSecondsLeft(autoRefresh.intervalSec);
 
     const timerId = window.setInterval(() => {
+      // Pause countdown and live refresh while the tab/app is hidden in the background to conserve Firestore quota
+      if (typeof document !== 'undefined' && document.hidden) return;
       setSecondsLeft((prev) => {
         if (prev <= 1) {
           void runLiveRefresh(true);
@@ -377,6 +394,7 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
 
   const handleTogglePackage = async (nextAction: 'pause' | 'resume') => {
     if (isControlInFlight) return;
+    userTriggeredToggleRef.current = true;
     setToggleBusy(true);
     setToggleTone('pending');
     setToggleNote(

@@ -2,10 +2,16 @@ package webui
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -69,10 +75,40 @@ func isAllowedLANOrTailscale(remoteAddr string) bool {
 	return false
 }
 
+func isSameOriginMutation(r *http.Request) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+		return true
+	}
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs == "cross-site" {
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if strings.EqualFold(origin, "null") {
+			return false
+		}
+		u, err := url.Parse(origin)
+		if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
+		return true
+	}
+	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		u, err := url.Parse(ref)
+		if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isAllowedLANOrTailscale(r.RemoteAddr) {
 			http.Error(w, "Forbidden: LAN or Tailscale access only", http.StatusForbidden)
+			return
+		}
+		if !isSameOriginMutation(r) {
+			http.Error(w, "Forbidden: Cross-origin request rejected", http.StatusForbidden)
 			return
 		}
 		w.Header().Set("X-Frame-Options", "DENY")
@@ -132,38 +168,44 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			"telegramChatId":      cfg.TelegramChatID,
 			"dailyBackupEnabled":  cfg.DailyBackupEnabled,
 			"portalSyncMinutes":   cfg.PortalSyncMinutes,
+			"refreshPollSec":      cfg.RefreshPollSec,
 			"hasWebPassword":      cfg.WebPassword != "",
 		})
 
 	case http.MethodPost:
 		var req struct {
-			MikrotikHost        string `json:"mikrotikHost"`
-			MikrotikPort        int    `json:"mikrotikPort"`
-			MikrotikTLS         bool   `json:"mikrotikTls"`
-			MikrotikUsername    string `json:"mikrotikUsername"`
-			MikrotikPassword    string `json:"mikrotikPassword"`
-			UserManVersion      string `json:"usermanVersion"`
-			AuthMode            string `json:"authMode"`
-			AdminEmail          string `json:"adminEmail"`
-			AdminPassword       string `json:"adminPassword"`
-			ServiceAccountJSON  string `json:"serviceAccountJson"`
-			TelegramBotToken    string `json:"telegramBotToken"`
-			TelegramChatID      string `json:"telegramChatId"`
-			DailyBackupEnabled  bool   `json:"dailyBackupEnabled"`
-			PortalSyncMinutes   int    `json:"portalSyncMinutes"`
-			WebPassword         string `json:"webPassword"`
-			ClearWebPassword    bool   `json:"clearWebPassword"`
+			MikrotikHost       *string `json:"mikrotikHost"`
+			MikrotikPort       int     `json:"mikrotikPort"`
+			MikrotikTLS        *bool   `json:"mikrotikTls"`
+			MikrotikUsername   string  `json:"mikrotikUsername"`
+			MikrotikPassword   string  `json:"mikrotikPassword"`
+			UserManVersion     string  `json:"usermanVersion"`
+			AuthMode           string  `json:"authMode"`
+			AdminEmail         string  `json:"adminEmail"`
+			AdminPassword      string  `json:"adminPassword"`
+			ServiceAccountJSON string  `json:"serviceAccountJson"`
+			TelegramBotToken   string  `json:"telegramBotToken"`
+			TelegramChatID     *string `json:"telegramChatId"`
+			DailyBackupEnabled *bool   `json:"dailyBackupEnabled"`
+			PortalSyncMinutes  int     `json:"portalSyncMinutes"`
+			RefreshPollSec     int     `json:"refreshPollSec"`
+			WebPassword        string  `json:"webPassword"`
+			ClearWebPassword   bool    `json:"clearWebPassword"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "بيانات غير صالحة"})
 			return
 		}
 		_, err := s.store.Update(func(c *config.Config) {
-			c.MikrotikHost = strings.TrimSpace(req.MikrotikHost)
+			if req.MikrotikHost != nil {
+				c.MikrotikHost = strings.TrimSpace(*req.MikrotikHost)
+			}
 			if req.MikrotikPort > 0 {
 				c.MikrotikPort = req.MikrotikPort
 			}
-			c.MikrotikTLS = req.MikrotikTLS
+			if req.MikrotikTLS != nil {
+				c.MikrotikTLS = *req.MikrotikTLS
+			}
 			if strings.TrimSpace(req.MikrotikUsername) != "" {
 				c.MikrotikUsername = strings.TrimSpace(req.MikrotikUsername)
 			}
@@ -192,10 +234,17 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			if req.TelegramBotToken != "" {
 				c.TelegramBotToken = strings.TrimSpace(req.TelegramBotToken)
 			}
-			c.TelegramChatID = strings.TrimSpace(req.TelegramChatID)
-			c.DailyBackupEnabled = req.DailyBackupEnabled
+			if req.TelegramChatID != nil {
+				c.TelegramChatID = strings.TrimSpace(*req.TelegramChatID)
+			}
+			if req.DailyBackupEnabled != nil {
+				c.DailyBackupEnabled = *req.DailyBackupEnabled
+			}
 			if req.PortalSyncMinutes >= 5 {
 				c.PortalSyncMinutes = req.PortalSyncMinutes
+			}
+			if req.RefreshPollSec >= 5 && req.RefreshPollSec <= 120 {
+				c.RefreshPollSec = req.RefreshPollSec
 			}
 			if req.ClearWebPassword {
 				c.WebPassword = ""
@@ -343,18 +392,156 @@ func (s *Server) handleTestTelegram(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+var githubMirrorPrefixes = []string{
+	"",
+	"https://gh-proxy.com/",
+	"https://ghfast.top/",
+	"https://mirror.ghproxy.com/",
+	"https://ghproxy.net/",
+}
+
+func fetchGitHubWithFallback(
+	ctx context.Context,
+	client *http.Client,
+	rawURL string,
+	preferredMirror string,
+	prefixes []string,
+	maxBytes int64,
+) ([]byte, string, error) {
+	if len(prefixes) == 0 {
+		prefixes = githubMirrorPrefixes
+	}
+	candidates := make([]string, 0, len(prefixes)+1)
+	seen := make(map[string]bool)
+	addCandidate := func(p string) {
+		p = strings.TrimSpace(p)
+		if p != "" && !strings.HasSuffix(p, "/") {
+			p += "/"
+		}
+		if !seen[p] {
+			seen[p] = true
+			candidates = append(candidates, p)
+		}
+	}
+	if strings.TrimSpace(preferredMirror) != "" {
+		addCandidate(preferredMirror)
+	}
+	for _, p := range prefixes {
+		addCandidate(p)
+	}
+
+	var lastErr error
+	for _, prefix := range candidates {
+		targetURL := prefix + rawURL
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("User-Agent", "MossadNet-OpenWrt-Updater/1.0")
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode != http.StatusOK || len(body) == 0 || int64(len(body)) > maxBytes {
+			lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, targetURL)
+			continue
+		}
+		lowerHead := strings.ToLower(string(body[:min(len(body), 96)]))
+		if strings.Contains(lowerHead, "<!doctype html") || strings.Contains(lowerHead, "<html") {
+			lastErr = fmt.Errorf("unexpected HTML response from %s", targetURL)
+			continue
+		}
+		return body, prefix, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no mirror candidates available")
+	}
+	return nil, "", lastErr
+}
+
+func verifyInstallScriptSHA256(scriptData, sumsData []byte) error {
+	expected := ""
+	for _, line := range strings.Split(string(sumsData), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && (fields[1] == "install-openwrt.sh" || fields[1] == "./install-openwrt.sh") {
+			if len(fields[0]) == 64 {
+				expected = strings.ToLower(fields[0])
+				break
+			}
+		}
+	}
+	if expected == "" {
+		return nil
+	}
+	sum := sha256.Sum256(scriptData)
+	got := hex.EncodeToString(sum[:])
+	if subtle.ConstantTimeCompare([]byte(expected), []byte(got)) != 1 {
+		return fmt.Errorf("SHA-256 mismatch for install-openwrt.sh (expected %s, got %s)", expected, got)
+	}
+	return nil
+}
+
 func (s *Server) handleSelfUpdate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	s.runner.Logf("info", "جاري تحميل وتثبيت أحدث إصدار من GitHub Releases...")
+	s.runner.Logf("info", "جاري تحميل أحدث إصدار (مع التحويل التلقائي للميرور عند حجب GitHub)...")
 	go func() {
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(400 * time.Millisecond)
 		scriptURL := "https://github.com/mossad0865/MossadNetApp/releases/latest/download/install-openwrt.sh"
-		cmd := exec.Command("/bin/sh", "-c",
-			"(wget -O /tmp/mossad-update.sh "+scriptURL+" || uclient-fetch -O /tmp/mossad-update.sh "+scriptURL+") && sh /tmp/mossad-update.sh >/tmp/mossad-update.log 2>&1")
-		_ = cmd.Run()
+		sumsURL := "https://github.com/mossad0865/MossadNetApp/releases/latest/download/SHA256SUMS-openwrt.txt"
+
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		httpClient := &http.Client{Timeout: 18 * time.Second}
+
+		scriptData, usedMirror, err := fetchGitHubWithFallback(ctx, httpClient, scriptURL, "", githubMirrorPrefixes, 256*1024)
+		if err != nil {
+			s.runner.Logf("err", "فشل تحميل سكريبت التحديث من GitHub والميرور: %v", err)
+			return
+		}
+		if !strings.HasPrefix(string(scriptData), "#!/bin/sh") {
+			s.runner.Logf("err", "تم رفض ملف التحديث لأنه ليس سكريبت OpenWrt صالحاً")
+			return
+		}
+
+		if sumsData, _, sumErr := fetchGitHubWithFallback(ctx, httpClient, sumsURL, usedMirror, githubMirrorPrefixes, 64*1024); sumErr == nil {
+			if vErr := verifyInstallScriptSHA256(scriptData, sumsData); vErr != nil {
+				s.runner.Logf("err", "فشل التحقق من بصمة SHA-256 لسكريبت التحديث — تم الإلغاء للأمان: %v", vErr)
+				return
+			}
+			s.runner.Logf("ok", "تم التحقق من بصمة SHA-256 لسكريبت التحديث بنجاح")
+		}
+
+		if usedMirror == "" {
+			s.runner.Logf("info", "تم سحب التحديث مباشرة من GitHub — جاري التثبيت وإعادة التشغيل...")
+		} else {
+			s.runner.Logf("info", "تم سحب التحديث تلقائياً عبر الميرور (%s) — جاري التثبيت وإعادة التشغيل...", usedMirror)
+		}
+
+		const tmpScript = "/tmp/mossad-update.sh"
+		if err := os.WriteFile(tmpScript, scriptData, 0o700); err != nil {
+			s.runner.Logf("err", "تعذر حفظ سكريبت التحديث المؤقت: %v", err)
+			return
+		}
+		cmd := exec.Command("/bin/sh", "-c", "sh /tmp/mossad-update.sh >/tmp/mossad-update.log 2>&1")
+		env := os.Environ()
+		if usedMirror != "" {
+			env = append(env, "MOSSAD_MIRROR="+usedMirror)
+		}
+		cmd.Env = env
+		if runErr := cmd.Run(); runErr != nil {
+			s.runner.Logf("err", "تعذر إكمال التحديث (راجع /tmp/mossad-update.log): %v", runErr)
+		}
 	}()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -423,6 +610,9 @@ const indexHTML = `<!DOCTYPE html>
   </div>
 
   <div id="toast" class="toast"></div>
+  <div id="webPassWarn" class="toast" style="background:rgba(245,158,11,0.14);border:1px solid #f59e0b;color:#fde68a">
+    ⚠️ تنبيه أمني: لوحة التحكم على منفذ 8099 غير محمية بكلمة مرور حالياً. يُنصح بتعيين كلمة مرور في القسم (3) لمنع أي جهاز على الشبكة المحلية من تعديل إعدادات السيرفر.
+  </div>
 
   <div class="grid">
     <div class="card" style="margin-bottom:0">
@@ -457,7 +647,7 @@ const indexHTML = `<!DOCTYPE html>
     <h2>1️⃣ حساب مدير الشبكة (Firebase)</h2>
     <p class="stat">ادخل نفس البريد وكلمة المرور اللي بتفتح بيهم تطبيق الموبايل، واضغط الزر الأزرق لسحب بيانات الميكروتيك والأجهزة تلقائياً!</p>
     <label>البريد الإلكتروني للأدمن</label>
-    <input type="email" id="adminEmail" placeholder="mohs76766@gmail.com" dir="ltr" />
+    <input type="email" id="adminEmail" placeholder="admin@example.com" dir="ltr" />
     <label>كلمة مرور حساب الأدمن <span id="adminPassSaved" style="color:#34d399;font-weight:400"></span></label>
     <input type="password" id="adminPassword" placeholder="اكتب كلمة المرور (أو اتركها فارغة للإبقاء على المحفوظة)" dir="ltr" />
     <div class="btns">
@@ -523,6 +713,15 @@ const indexHTML = `<!DOCTYPE html>
         </select>
       </div>
     </div>
+    <div style="margin-top:8px">
+      <label>فترة فحص طلبات التحديث الفوري وإيقاف الباقة (لتوفير كوتة Firebase)</label>
+      <select id="refreshPollSec">
+        <option value="15">كل 15 ثانية (سريع)</option>
+        <option value="20" selected>كل 20 ثانية (موصى به وموفر للكوتة)</option>
+        <option value="30">كل 30 ثانية (توفير أعلى)</option>
+        <option value="60">كل 60 ثانية (أقصى توفير)</option>
+      </select>
+    </div>
 
     <div class="btns" style="margin-top:16px">
       <button class="btn-primary" onclick="saveAll(this)">💾 حفظ جميع الإعدادات واختبار الاتصال</button>
@@ -554,10 +753,12 @@ async function loadConfig() {
   document.getElementById('telegramChatId').value = c.telegramChatId || '';
   document.getElementById('dailyBackupEnabled').checked = c.dailyBackupEnabled !== false;
   document.getElementById('portalSyncMinutes').value = String(c.portalSyncMinutes || 15);
+  document.getElementById('refreshPollSec').value = String(c.refreshPollSec || 20);
   document.getElementById('adminPassSaved').textContent = c.hasAdminPassword ? '(محفوظة ✅)' : '';
   document.getElementById('mkPassSaved').textContent = c.hasMikrotikPassword ? '(محفوظة ✅)' : '';
   document.getElementById('tgSaved').textContent = c.hasTelegramToken ? '(محفوظ ✅)' : '';
   document.getElementById('webPassSaved').textContent = c.hasWebPassword ? '(مفعلة ✅)' : '';
+  document.getElementById('webPassWarn').style.display = c.hasWebPassword ? 'none' : 'block';
 }
 
 async function refreshStatus() {
@@ -616,6 +817,7 @@ async function saveAll(btn) {
       telegramChatId: document.getElementById('telegramChatId').value,
       dailyBackupEnabled: document.getElementById('dailyBackupEnabled').checked,
       portalSyncMinutes: Number(document.getElementById('portalSyncMinutes').value) || 15,
+      refreshPollSec: Number(document.getElementById('refreshPollSec').value) || 20,
       webPassword: document.getElementById('webPassword').value,
     };
     const r = await fetch('/api/config', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });

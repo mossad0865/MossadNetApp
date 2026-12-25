@@ -83,6 +83,8 @@ import {
   classifyAutoSyncError,
   computeNextAutoSyncDelayMs,
   computePortalProfileDelta,
+  computeUnreachableBackoffMs,
+  isWithinUnreachableBackoff,
   loadAutoSyncPreferences,
   saveAutoSyncPreferences,
   shouldClaimRefreshRequest,
@@ -498,6 +500,10 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const lastRefreshOrderMsRef = useRef<number>(0);
   const fulfillingOrdersRef = useRef<Set<string>>(new Set());
   const fulfillingControlsRef = useRef<Set<string>>(new Set());
+  const refreshFailCountRef = useRef<number>(0);
+  const refreshCooldownUntilRef = useRef<number>(0);
+  const controlFailCountRef = useRef<number>(0);
+  const controlCooldownUntilRef = useRef<number>(0);
   const agentHeartbeatRef = useRef<AgentHeartbeat | null>(agentHeartbeat);
 
   const [adminVault, setAdminVault] = useState<LocalAdminVault>(() => loadLocalAdminVault());
@@ -1466,6 +1472,8 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             if (!isAdminVaultConfigured(currentVault)) return;
 
             const nowMs = Date.now();
+            if (isWithinUnreachableBackoff(refreshCooldownUntilRef.current, nowMs)) return;
+
             const claimableDocs = snap.docs.filter((d) => {
               if (fulfillingOrdersRef.current.has(d.id)) return false;
               const data = d.data();
@@ -1508,7 +1516,10 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 );
                 if (!pullRes.ok || !pullRes.snapshot) {
                   // Router temporarily unreachable from this device (e.g., admin phone left office Wi-Fi):
-                  // quietly return claimed requests to 'pending' so another admin device (like office PC EXE) can fulfill them
+                  // back off exponentially BEFORE releasing back to 'pending' so onSnapshot does not loop writes.
+                  refreshFailCountRef.current += 1;
+                  refreshCooldownUntilRef.current =
+                    Date.now() + computeUnreachableBackoffMs(refreshFailCountRef.current);
                   for (const id of claimedIds) {
                     await updateDoc(doc(db, 'portalRefreshRequests', id), {
                       status: 'pending',
@@ -1518,6 +1529,9 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   }
                   return;
                 }
+
+                refreshFailCountRef.current = 0;
+                refreshCooldownUntilRef.current = 0;
 
                 const nowIso = new Date().toISOString();
                 let fulfilledCount = 0;
@@ -1587,6 +1601,9 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 }
               } catch (fulfillErr) {
                 console.warn('portalRefreshRequests fulfill error:', fulfillErr);
+                refreshFailCountRef.current += 1;
+                refreshCooldownUntilRef.current =
+                  Date.now() + computeUnreachableBackoffMs(refreshFailCountRef.current);
                 // Non-fatal: release claims quietly so another device can pick them up
                 for (const id of claimedIds) {
                   await updateDoc(doc(db, 'portalRefreshRequests', id), {
@@ -1620,6 +1637,8 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             if (!isAdminVaultConfigured(currentVault)) return;
 
             const nowMs = Date.now();
+            if (isWithinUnreachableBackoff(controlCooldownUntilRef.current, nowMs)) return;
+
             const hb = agentHeartbeatRef.current;
             const hasLiveOpenWrtServer =
               Boolean(hb?.lastHeartbeat) && nowMs - Date.parse(hb!.lastHeartbeat) < 90_000;
@@ -1670,7 +1689,14 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   const actionRaw = String(reqData.action || '');
                   const action: PortalControlAction | null =
                     actionRaw === 'pause' || actionRaw === 'resume' ? actionRaw : null;
-                  if (!action) continue;
+                  if (!action) {
+                    await updateDoc(doc(db, 'portalControlRequests', targetKey), {
+                      status: 'failed',
+                      completedAt: serverTimestamp(),
+                      note: 'طلب تحكم غير صالح.',
+                    }).catch(() => undefined);
+                    continue;
+                  }
 
                   const existingSnap = await getDoc(doc(db, 'portalProfiles', targetKey));
                   if (!existingSnap.exists()) {
@@ -1712,7 +1738,10 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   );
 
                   if (!mkRes.syncedToMikrotik) {
-                    // Release claim quietly so the OpenWrt 24/7 LAN server or another LAN admin device fulfills it
+                    // Back off exponentially BEFORE releasing back to 'pending' to prevent infinite write loops on 4G
+                    controlFailCountRef.current += 1;
+                    controlCooldownUntilRef.current =
+                      Date.now() + computeUnreachableBackoffMs(controlFailCountRef.current);
                     await updateDoc(doc(db, 'portalControlRequests', targetKey), {
                       status: 'pending',
                       completedAt: deleteField(),
@@ -1720,6 +1749,9 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                     }).catch(() => undefined);
                     continue;
                   }
+
+                  controlFailCountRef.current = 0;
+                  controlCooldownUntilRef.current = 0;
 
                   const cleanPayload = sanitizePortalProfileForCloud(
                     candidateProfile,
@@ -1739,6 +1771,9 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 }
               } catch (ctrlErr) {
                 console.warn('portalControlRequests fulfill error:', ctrlErr);
+                controlFailCountRef.current += 1;
+                controlCooldownUntilRef.current =
+                  Date.now() + computeUnreachableBackoffMs(controlFailCountRef.current);
                 for (const id of claimedIds) {
                   await updateDoc(doc(db, 'portalControlRequests', id), {
                     status: 'pending',

@@ -14,7 +14,7 @@ const (
 	DefaultFirebaseProjectID   = "nth-tranquility-8c43l"
 	DefaultFirebaseAPIKey      = "AIzaSyDOuIYg_m9FYN1m3c-RZTmrFsDQBri26ZU"
 	DefaultFirestoreDatabaseID = "ai-studio-3c2bd827-9fc3-431f-850a-3f3fbdb01da7"
-	DefaultAdminEmail          = "mohs76766@gmail.com"
+	DefaultAdminEmail          = ""
 	DefaultWebListenAddr       = ":8099"
 )
 
@@ -90,7 +90,7 @@ func Default() Config {
 		FirestoreDatabaseID: DefaultFirestoreDatabaseID,
 		AdminEmail:          DefaultAdminEmail,
 		DailyBackupEnabled:  true,
-		RefreshPollSec:      4,
+		RefreshPollSec:      20,
 		DevicePollSec:       30,
 		PortalSyncMinutes:   15,
 	}
@@ -130,8 +130,8 @@ func (c *Config) Normalize() {
 	c.AdminEmail = strings.TrimSpace(c.AdminEmail)
 	c.TelegramBotToken = strings.TrimSpace(c.TelegramBotToken)
 	c.TelegramChatID = strings.TrimSpace(c.TelegramChatID)
-	if c.RefreshPollSec < 2 || c.RefreshPollSec > 60 {
-		c.RefreshPollSec = 4
+	if c.RefreshPollSec < 5 || c.RefreshPollSec > 120 {
+		c.RefreshPollSec = 20
 	}
 	if c.DevicePollSec < 10 || c.DevicePollSec > 600 {
 		c.DevicePollSec = 30
