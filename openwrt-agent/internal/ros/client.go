@@ -720,6 +720,159 @@ func (s *Session) FetchRouterTelemetry(deviceID string) (*RouterTelemetry, error
 	return t, nil
 }
 
+// DisconnectSubscriberSessions immediately closes active PPPoE, Hotspot, Hotspot cookies, and User Manager (v6/v7) sessions for a username.
+func (s *Session) DisconnectSubscriberSessions(preferredVersion, username string) int {
+	clean := strings.TrimSpace(username)
+	if clean == "" {
+		return 0
+	}
+	removed := 0
+
+	// 1. PPPoE active sessions
+	if rows, err := s.Command([]string{"/ppp/active/print"}, 6*time.Second); err == nil {
+		for _, r := range rows {
+			if strings.EqualFold(strings.TrimSpace(r["name"]), clean) && r[".id"] != "" {
+				if _, err := s.Command([]string{"/ppp/active/remove", "=.id=" + r[".id"]}, 5*time.Second); err == nil {
+					removed++
+				}
+			}
+		}
+	}
+
+	// 2. Hotspot active sessions
+	if rows, err := s.Command([]string{"/ip/hotspot/active/print"}, 6*time.Second); err == nil {
+		for _, r := range rows {
+			if strings.EqualFold(strings.TrimSpace(r["user"]), clean) && r[".id"] != "" {
+				if _, err := s.Command([]string{"/ip/hotspot/active/remove", "=.id=" + r[".id"]}, 5*time.Second); err == nil {
+					removed++
+				}
+			}
+		}
+	}
+
+	// 3. Hotspot cookies (prevents home devices from silently auto-relogging via MAC/HTTP cookie)
+	if rows, err := s.Command([]string{"/ip/hotspot/cookie/print"}, 5*time.Second); err == nil {
+		for _, r := range rows {
+			if strings.EqualFold(strings.TrimSpace(r["user"]), clean) && r[".id"] != "" {
+				_, _ = s.Command([]string{"/ip/hotspot/cookie/remove", "=.id=" + r[".id"]}, 4*time.Second)
+			}
+		}
+	}
+
+	// 4. User Manager v7 / v6 active accounting sessions
+	if ver, err := s.DetectUserManVersion(preferredVersion); err == nil {
+		if ver == "v7" {
+			if rows, err := s.Command([]string{"/user-manager/session/print", "?active=true"}, 8*time.Second); err == nil {
+				for _, r := range rows {
+					sid := r[".id"]
+					isAct := ParseBool(r["active"]) || strings.TrimSpace(r["ended"]) == ""
+					if sid != "" && isAct && strings.EqualFold(strings.TrimSpace(r["user"]), clean) {
+						if _, err := s.Command([]string{"/user-manager/session/close-session", "=.id=" + sid}, 5*time.Second); err != nil {
+							_, _ = s.Command([]string{"/user-manager/session/remove", "=.id=" + sid}, 5*time.Second)
+						}
+						removed++
+					}
+				}
+			}
+		} else {
+			rows, err := s.Command([]string{"/tool/user-manager/session/print", "?active=true"}, 6*time.Second)
+			if err != nil || len(rows) == 0 {
+				rows, _ = s.Command([]string{"/tool/user-manager/session/print", "?active=yes"}, 6*time.Second)
+			}
+			for _, r := range rows {
+				sid := r[".id"]
+				isAct := ParseBool(r["active"]) || strings.TrimSpace(r["ended"]) == ""
+				if sid != "" && isAct && strings.EqualFold(strings.TrimSpace(r["user"]), clean) {
+					if _, err := s.Command([]string{"/tool/user-manager/session/close-session", "=numbers=" + sid}, 5*time.Second); err != nil {
+						_, _ = s.Command([]string{"/tool/user-manager/session/close-session", "=.id=" + sid}, 5*time.Second)
+					}
+					removed++
+				}
+			}
+		}
+	}
+
+	return removed
+}
+
+// ToggleSubscriberPackage enables or disables a subscriber in User Manager (v7/v6) + matching PPP/Hotspot accounts,
+// and immediately closes all active sessions when pausing (pause == true).
+func (s *Session) ToggleSubscriberPackage(preferredVersion, username string, pause bool) (kicked int, err error) {
+	clean := strings.TrimSpace(username)
+	if clean == "" {
+		return 0, errors.New("اسم المستخدم للمشترك غير محدد")
+	}
+
+	disStr := "no"
+	if pause {
+		disStr = "yes"
+	}
+
+	matchedRecords := 0
+
+	// 1. User Manager v7 / v6
+	if ver, detErr := s.DetectUserManVersion(preferredVersion); detErr == nil {
+		umPrint := "/tool/user-manager/user/print"
+		umSet := "/tool/user-manager/user/set"
+		if ver == "v7" {
+			umPrint = "/user-manager/user/print"
+			umSet = "/user-manager/user/set"
+		}
+		if rows, cmdErr := s.Command([]string{umPrint}, 14*time.Second); cmdErr == nil {
+			for _, r := range rows {
+				uName := strings.TrimSpace(firstNonEmpty(r["name"], r["username"]))
+				if !strings.EqualFold(uName, clean) {
+					continue
+				}
+				id := r[".id"]
+				if id != "" {
+					if _, setErr := s.Command([]string{umSet, "=.id=" + id, "=disabled=" + disStr}, 8*time.Second); setErr == nil {
+						matchedRecords++
+						continue
+					}
+				}
+				if ver == "v6" {
+					if _, setErr := s.Command([]string{umSet, "=numbers=" + uName, "=disabled=" + disStr}, 8*time.Second); setErr == nil {
+						matchedRecords++
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Local PPPoE secret (if router also keeps a local PPP secret for this username)
+	if rows, cmdErr := s.Command([]string{"/ppp/secret/print"}, 8*time.Second); cmdErr == nil {
+		for _, r := range rows {
+			if strings.EqualFold(strings.TrimSpace(r["name"]), clean) && r[".id"] != "" {
+				if _, setErr := s.Command([]string{"/ppp/secret/set", "=.id=" + r[".id"], "=disabled=" + disStr}, 6*time.Second); setErr == nil {
+					matchedRecords++
+				}
+			}
+		}
+	}
+
+	// 3. Local Hotspot user (if present)
+	if rows, cmdErr := s.Command([]string{"/ip/hotspot/user/print"}, 6*time.Second); cmdErr == nil {
+		for _, r := range rows {
+			uName := strings.TrimSpace(r["name"])
+			if uName != "default-trial" && strings.EqualFold(uName, clean) && r[".id"] != "" {
+				if _, setErr := s.Command([]string{"/ip/hotspot/user/set", "=.id=" + r[".id"], "=disabled=" + disStr}, 6*time.Second); setErr == nil {
+					matchedRecords++
+				}
+			}
+		}
+	}
+
+	if matchedRecords == 0 {
+		return 0, fmt.Errorf("لم يُعثر على حساب المشترك (%s) داخل اليوزر مانجر بالميكروتيك", clean)
+	}
+
+	if pause {
+		kicked = s.DisconnectSubscriberSessions(preferredVersion, clean)
+	}
+	return kicked, nil
+}
+
 // ExecuteRemoteCommand executes an admin command document against MikroTik.
 func (s *Session) ExecuteRemoteCommand(cmdType string, params map[string]any) (string, error) {
 	strParam := func(k string) string {
@@ -742,25 +895,7 @@ func (s *Session) ExecuteRemoteCommand(cmdType string, params map[string]any) (s
 		if clientName == "" {
 			return "", errors.New("اسم العميل مطلوب لقطع الجلسة")
 		}
-		removed := 0
-		if rows, err := s.Command([]string{"/ppp/active/print"}, 6*time.Second); err == nil {
-			for _, r := range rows {
-				if strings.EqualFold(strings.TrimSpace(r["name"]), clientName) && r[".id"] != "" {
-					if _, err := s.Command([]string{"/ppp/active/remove", "=.id=" + r[".id"]}, 5*time.Second); err == nil {
-						removed++
-					}
-				}
-			}
-		}
-		if rows, err := s.Command([]string{"/ip/hotspot/active/print"}, 6*time.Second); err == nil {
-			for _, r := range rows {
-				if strings.EqualFold(strings.TrimSpace(r["user"]), clientName) && r[".id"] != "" {
-					if _, err := s.Command([]string{"/ip/hotspot/active/remove", "=.id=" + r[".id"]}, 5*time.Second); err == nil {
-						removed++
-					}
-				}
-			}
-		}
+		removed := s.DisconnectSubscriberSessions("auto", clientName)
 		return fmt.Sprintf("تم قطع جلسة العميل %s (%d جلسة).", clientName, removed), nil
 
 	case "disable_client", "enable_client":
@@ -768,44 +903,19 @@ func (s *Session) ExecuteRemoteCommand(cmdType string, params map[string]any) (s
 		if clientName == "" {
 			return "", errors.New("اسم العميل مطلوب")
 		}
-		disStr := "no"
+		pause := cmdType == "disable_client"
 		verb := "تفعيل"
-		if cmdType == "disable_client" {
-			disStr = "yes"
+		if pause {
 			verb = "تعطيل"
 		}
-		updated := 0
-		if rows, err := s.Command([]string{"/ppp/secret/print"}, 8*time.Second); err == nil {
-			for _, r := range rows {
-				if strings.EqualFold(strings.TrimSpace(r["name"]), clientName) && r[".id"] != "" {
-					if _, err := s.Command([]string{"/ppp/secret/set", "=.id=" + r[".id"], "=disabled=" + disStr}, 6*time.Second); err == nil {
-						updated++
-					}
-				}
-			}
+		kicked, err := s.ToggleSubscriberPackage("auto", clientName, pause)
+		if err != nil {
+			return "", err
 		}
-		// Also toggle in User Manager v7 / v6 if present
-		if ver, err := s.DetectUserManVersion("auto"); err == nil {
-			umPrint := "/tool/user-manager/user/print"
-			umSet := "/tool/user-manager/user/set"
-			if ver == "v7" {
-				umPrint = "/user-manager/user/print"
-				umSet = "/user-manager/user/set"
-			}
-			if rows, err := s.Command([]string{umPrint}, 12*time.Second); err == nil {
-				for _, r := range rows {
-					if strings.EqualFold(strings.TrimSpace(firstNonEmpty(r["name"], r["username"])), clientName) && r[".id"] != "" {
-						if _, err := s.Command([]string{umSet, "=.id=" + r[".id"], "=disabled=" + disStr}, 6*time.Second); err == nil {
-							updated++
-						}
-					}
-				}
-			}
+		if pause && kicked > 0 {
+			return fmt.Sprintf("تم %s حساب %s وفصل %d جلسة نشطة.", verb, clientName, kicked), nil
 		}
-		if cmdType == "disable_client" {
-			_, _ = s.ExecuteRemoteCommand("disconnect_client", params)
-		}
-		return fmt.Sprintf("تم %s حساب %s (%d سجل).", verb, clientName, updated), nil
+		return fmt.Sprintf("تم %s حساب %s بنجاح.", verb, clientName), nil
 
 	case "change_profile":
 		clientName := strParam("clientName")

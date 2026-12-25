@@ -1300,11 +1300,12 @@ export async function nativeExecuteUserManagerAction(
     }
   }
 
-  // Disconnect active PPPoE / Hotspot / UM sessions on renew, reset_counters, or profile renewal
+  // Disconnect active PPPoE / Hotspot / UM sessions on disable, renew, reset_counters, or profile renewal
   const targetUsername = sanitizeParam(params.name || params.username, 64);
   const shouldKick =
     Boolean(targetUsername) &&
-    ((action === 'renew_package' && params.disconnectSession !== false) ||
+    ((action === 'toggle_user' && Boolean(params.disabled)) ||
+      (action === 'renew_package' && params.disconnectSession !== false) ||
       (action === 'reset_counters' && params.disconnectSession !== false) ||
       ((action === 'edit_user' || action === 'update_user') && Boolean(params.renewOnProfileChange)));
 
@@ -1502,6 +1503,48 @@ export async function nativeSyncSubscribersToUserManager(
           const res = await runNativeBatch(mkCfg, [{ path: '/user-manager/user/set', args }]);
           if (!res[0]?.ok) {
             throw new Error(res[0]?.error || 'تعذر تحديث المشترك.');
+          }
+        }
+        if (sub.enabled === false) {
+          try {
+            const scan = await runNativeBatch(mkCfg, [
+              { path: '/ppp/active/print' },
+              { path: '/ip/hotspot/active/print' },
+              { path: '/ip/hotspot/cookie/print' },
+              { path: version === 'v7' ? '/user-manager/session/print' : '/tool/user-manager/session/print', args: ['?active=true'] },
+            ]);
+            const lowerTarget = targetName.toLowerCase();
+            const kickCmds: NativeCommandSpec[] = [];
+            for (const row of scan[0]?.rows ?? []) {
+              if (row['.id'] && String(row.name || '').trim().toLowerCase() === lowerTarget) {
+                kickCmds.push({ path: '/ppp/active/remove', args: [`=.id=${row['.id']}`] });
+              }
+            }
+            for (const row of scan[1]?.rows ?? []) {
+              if (row['.id'] && String(row.user || '').trim().toLowerCase() === lowerTarget) {
+                kickCmds.push({ path: '/ip/hotspot/active/remove', args: [`=.id=${row['.id']}`] });
+              }
+            }
+            for (const row of scan[2]?.rows ?? []) {
+              if (row['.id'] && String(row.user || '').trim().toLowerCase() === lowerTarget) {
+                kickCmds.push({ path: '/ip/hotspot/cookie/remove', args: [`=.id=${row['.id']}`] });
+              }
+            }
+            for (const row of scan[3]?.rows ?? []) {
+              const sid = row['.id'];
+              const isAct = parseBool(row.active) || !row.ended;
+              if (sid && isAct && String(row.user || '').trim().toLowerCase() === lowerTarget) {
+                kickCmds.push({
+                  path: version === 'v7' ? '/user-manager/session/close-session' : '/tool/user-manager/session/close-session',
+                  args: [version === 'v6' ? `=numbers=${sid}` : `=.id=${sid}`],
+                });
+              }
+            }
+            if (kickCmds.length > 0) {
+              await runNativeBatch(mkCfg, kickCmds).catch(() => undefined);
+            }
+          } catch {
+            // Non-fatal
           }
         }
         updated += 1;

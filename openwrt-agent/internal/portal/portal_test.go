@@ -69,4 +69,31 @@ func TestBuildFromUserManAndDelta(t *testing.T) {
 	if !HasMeaningfulChange(&prof, next) {
 		t.Fatal("+2 MiB usage change should trigger Firestore delta write")
 	}
+
+	// Self-paused subscriber remains CustomerPaused while Disabled in MikroTik, and clears once re-enabled
+	pausedExisting := prof
+	pausedExisting.Status = "disabled"
+	pausedExisting.CustomerPaused = true
+
+	disabledUM := u
+	disabledUM.Disabled = true
+	disabledUM.State = "disabled"
+	disabledUM.Online = false
+
+	builtPaused, ok := BuildFromUserMan(disabledUM, cfg, &pausedExisting, "2026-12-25T01:00:00Z")
+	if !ok || !builtPaused.CustomerPaused || builtPaused.Status != "disabled" || !builtPaused.Enabled {
+		t.Fatalf("expected CustomerPaused=true and Enabled=true while disabled, got %+v", builtPaused)
+	}
+	fsMap := builtPaused.ToFirestoreMap()
+	if fsMap["customerPaused"] != true {
+		t.Fatalf("expected customerPaused=true in Firestore map, got %v", fsMap["customerPaused"])
+	}
+
+	builtResumed, ok := BuildFromUserMan(u, cfg, &builtPaused, "2026-12-25T02:00:00Z")
+	if !ok || builtResumed.CustomerPaused || builtResumed.Status != "active" {
+		t.Fatalf("expected CustomerPaused=false once active in MikroTik, got %+v", builtResumed)
+	}
+	if !HasMeaningfulChange(&builtPaused, builtResumed) {
+		t.Fatal("pause -> resume transition must trigger Firestore delta write")
+	}
 }

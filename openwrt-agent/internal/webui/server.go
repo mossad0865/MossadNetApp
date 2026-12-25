@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -32,6 +33,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/sync-now", s.handleSyncNow)
 	mux.HandleFunc("/api/toggle-pause", s.handleTogglePause)
 	mux.HandleFunc("/api/test-telegram", s.handleTestTelegram)
+	mux.HandleFunc("/api/self-update", s.handleSelfUpdate)
 	return s.securityMiddleware(mux)
 }
 
@@ -341,6 +343,22 @@ func (s *Server) handleTestTelegram(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) handleSelfUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.runner.Logf("info", "جاري تحميل وتثبيت أحدث إصدار من GitHub Releases...")
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		scriptURL := "https://github.com/mossad0865/MossadNetApp/releases/latest/download/install-openwrt.sh"
+		cmd := exec.Command("/bin/sh", "-c",
+			"(wget -O /tmp/mossad-update.sh "+scriptURL+" || uclient-fetch -O /tmp/mossad-update.sh "+scriptURL+") && sh /tmp/mossad-update.sh >/tmp/mossad-update.log 2>&1")
+		_ = cmd.Run()
+	}()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 const indexHTML = `<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
@@ -418,7 +436,7 @@ const indexHTML = `<!DOCTYPE html>
     <div class="card" style="margin-bottom:0">
       <h2><span>☁️ سحابة Firebase</span><span id="fbBadge" class="badge b-warn">فحص...</span></h2>
       <div class="stat">حساب الأدمن: <b id="fbMail">—</b></div>
-      <div class="stat">ردود التحديث اللحظي: <b id="fbReplies">0</b></div>
+      <div class="stat">تحديثات وتحكم العملاء: <b id="fbReplies">0</b></div>
       <div class="stat">الأجهزة المراقبة: <b id="fbDevs">0</b></div>
       <div id="fbErr" class="stat" style="color:#f87171"></div>
     </div>
@@ -431,6 +449,7 @@ const indexHTML = `<!DOCTYPE html>
       <button class="btn-dark" onclick="testConn(this)">🔍 اختبار الاتصال</button>
       <button class="btn-dark" onclick="togglePause(this)" id="pauseBtn">⏸️ إيقاف مؤقت</button>
       <button class="btn-dark" onclick="testTg(this)">📨 اختبار تليجرام</button>
+      <button class="btn-dark" onclick="selfUpdate(this)">⬆️ تحديث السيرفر لآخر إصدار</button>
     </div>
   </div>
 
@@ -546,7 +565,7 @@ async function refreshStatus() {
     const r = await fetch('/api/status');
     const s = await r.json();
     document.getElementById('metaLine').textContent =
-      'المعرف: ' + s.agentId + ' | المعمارية: ' + s.arch + ' | استهلاك الرام: ' + s.memoryAllocMb + ' MB';
+      'الإصدار: v' + s.version + ' | المعرف: ' + s.agentId + ' | المعمارية: ' + s.arch + ' | الرام: ' + s.memoryAllocMb + ' MB';
     const rb = document.getElementById('runBadge');
     rb.className = 'badge ' + (s.paused ? 'b-warn' : 'b-ok');
     rb.textContent = s.paused ? '⏸️ متوقف مؤقتاً' : '🟢 يعمل 24/7';
@@ -564,7 +583,8 @@ async function refreshStatus() {
     fbb.className = 'badge ' + (s.firebaseConnected ? 'b-ok' : (s.firebaseConfigured ? 'b-err' : 'b-warn'));
     fbb.textContent = s.firebaseConnected ? 'متصل ✅' : (s.firebaseConfigured ? 'خطأ دخول' : 'بانتظار الإعداد');
     document.getElementById('fbMail').textContent = s.firebaseEmail || '—';
-    document.getElementById('fbReplies').textContent = s.instantRepliesCount + ' طلب تحديث فوري | ' + s.commandsExecuted + ' أمر';
+    document.getElementById('fbReplies').textContent =
+      s.instantRepliesCount + ' تحديث | ' + (s.controlActionsCount || 0) + ' إيقاف/تشغيل باقة | ' + s.commandsExecuted + ' أمر';
     document.getElementById('fbDevs').textContent = s.devicesMonitored + ' جهاز (' + s.devicesUp + ' متصل / ' + s.devicesDown + ' مقطوع)';
     document.getElementById('fbErr').textContent = s.firebaseLastError || '';
 
@@ -680,6 +700,18 @@ async function testTg(btn) {
     if (!res.ok) showToast(false, 'تليجرام: ' + res.error);
     else showToast(true, '✅ تم إرسال رسالة الاختبار إلى تليجرام!');
   } finally { btn.disabled = false; }
+}
+
+async function selfUpdate(btn) {
+  btn.disabled = true;
+  try {
+    await fetch('/api/self-update', { method: 'POST' });
+    showToast(true, '⏳ جاري تحميل وتثبيت أحدث إصدار من GitHub وإعادة تشغيل الخدمة تلقائياً خلال 15 ثانية...');
+    setTimeout(() => window.location.reload(), 15000);
+  } catch (e) {
+    showToast(false, 'تعذر بدء التحديث: ' + e);
+    btn.disabled = false;
+  }
 }
 
 loadConfig();

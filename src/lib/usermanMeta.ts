@@ -121,7 +121,7 @@ export function portalProfileToUserManInput(
     location: (profile.location || '').trim(),
     comment: (profile.comment || '').trim(),
     profile: (profile.profile || '').trim(),
-    enabled: profile.enabled,
+    enabled: profile.enabled && profile.status !== 'disabled',
   };
 }
 
@@ -129,6 +129,7 @@ export function portalProfileToUserManInput(
  * When pulling fresh records from MikroTik User Manager into Firebase, preserves
  * locally-entered phone/location/comment if MikroTik's field is currently blank,
  * while always preferring fresh non-empty values directly from MikroTik.
+ * Also preserves `customerPaused` while the subscriber remains disabled in MikroTik.
  */
 export function preservePortalMetadataOnPull(
   incoming: PortalProfile,
@@ -142,5 +143,7 @@ export function preservePortalMetadataOnPull(
     phone: incoming.phone.trim() || prev.phone.trim(),
     location: (incoming.location || '').trim() || (prev.location || '').trim() || undefined,
     comment: (incoming.comment || '').trim() || (prev.comment || '').trim() || undefined,
+    enabled: prev.enabled,
+    customerPaused: incoming.status === 'disabled' && Boolean(prev.customerPaused),
   };
 }

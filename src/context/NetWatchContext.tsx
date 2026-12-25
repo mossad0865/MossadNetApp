@@ -76,7 +76,7 @@ import {
   loadSavedAuthSync,
   persistSavedAuth,
 } from '../lib/authPersistence';
-import { pullUserManagerSnapshot } from '../lib/usermanSync';
+import { pullUserManagerSnapshot, pushSubscribersToMikrotikUserManager } from '../lib/usermanSync';
 import {
   INITIAL_AUTO_SYNC_STATUS,
   canDeviceAutoSyncMikrotik,
@@ -129,6 +129,7 @@ import type {
   NetworkClient,
   NetworkSettings,
   PortalConfig,
+  PortalControlAction,
   PortalProfile,
   TopologyLayout,
   UserProfile,
@@ -217,6 +218,7 @@ function mapPortalProfileDoc(id: string, data: Record<string, unknown>): PortalP
     framedIp: data.framedIp ? String(data.framedIp) : undefined,
     portalPasswordHint: data.portalPasswordHint ? String(data.portalPasswordHint) : undefined,
     enabled: data.enabled !== false,
+    customerPaused: status === 'disabled' ? Boolean(data.customerPaused) : false,
     lat: typeof data.lat === 'number' ? data.lat : undefined,
     lng: typeof data.lng === 'number' ? data.lng : undefined,
     lastSyncedAt: typeof data.lastSyncedAt === 'string' ? data.lastSyncedAt : toIso(data.lastSyncedAt),
@@ -250,6 +252,7 @@ function serializePortalProfileForFirestore(
     status: p.status === 'expired' || p.status === 'disabled' ? p.status : 'active',
     online: Boolean(p.online),
     enabled: p.enabled !== false,
+    customerPaused: p.status === 'disabled' ? Boolean(p.customerPaused) : false,
     lastSyncedAt: (p.lastSyncedAt || new Date().toISOString()).slice(0, 64),
     updatedAt: serverTimestamp(),
   };
@@ -280,6 +283,13 @@ export interface NetWatchContextValue {
   customerProfile: PortalProfile | null;
   customerRefreshOrder: {
     status: 'idle' | 'pending' | 'processing' | 'done' | 'failed';
+    requestedAt?: string;
+    completedAt?: string;
+    note?: string;
+  };
+  customerControlOrder: {
+    status: 'idle' | 'pending' | 'processing' | 'done' | 'failed';
+    action?: PortalControlAction;
     requestedAt?: string;
     completedAt?: string;
     note?: string;
@@ -319,6 +329,11 @@ export interface NetWatchContextValue {
     source: 'mikrotik_lan' | 'firebase_order' | 'firebase_cache' | 'demo';
     message: string;
     updatedAt: string;
+  }>;
+  requestCustomerPackageToggle: (action: PortalControlAction) => Promise<{
+    ok: boolean;
+    source: 'firebase_order' | 'demo' | 'blocked' | 'error';
+    message: string;
   }>;
   logout: () => Promise<void>;
 
@@ -473,8 +488,17 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     completedAt?: string;
     note?: string;
   }>({ status: 'idle' });
+  const [customerControlOrder, setCustomerControlOrder] = useState<{
+    status: 'idle' | 'pending' | 'processing' | 'done' | 'failed';
+    action?: PortalControlAction;
+    requestedAt?: string;
+    completedAt?: string;
+    note?: string;
+  }>({ status: 'idle' });
   const lastRefreshOrderMsRef = useRef<number>(0);
   const fulfillingOrdersRef = useRef<Set<string>>(new Set());
+  const fulfillingControlsRef = useRef<Set<string>>(new Set());
+  const agentHeartbeatRef = useRef<AgentHeartbeat | null>(agentHeartbeat);
 
   const [adminVault, setAdminVault] = useState<LocalAdminVault>(() => loadLocalAdminVault());
   const [adminVaultCloudLoaded, setAdminVaultCloudLoaded] = useState<boolean>(mode === 'demo');
@@ -538,6 +562,9 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   useEffect(() => {
     autoSyncPrefsRef.current = autoSyncPrefs;
   }, [autoSyncPrefs]);
+  useEffect(() => {
+    agentHeartbeatRef.current = agentHeartbeat;
+  }, [agentHeartbeat]);
   const [teamUsers, setTeamUsers] = useState<UserProfile[]>(() =>
     mode === 'demo'
       ? [
@@ -1524,6 +1551,8 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                       uptimeUsed: rebuilt.uptimeUsed,
                       status: rebuilt.status,
                       online: rebuilt.online,
+                      customerPaused:
+                        rebuilt.status === 'disabled' && Boolean(existingProfile?.customerPaused),
                       endTime: rebuilt.endTime || existingProfile?.endTime,
                       lastSyncedAt: nowIso,
                     };
@@ -1571,6 +1600,157 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             })();
           },
           (error) => console.warn('portalRefreshRequests listener warning:', error)
+        )
+      );
+
+      // 11e. Customer Self-Service Package Pause / Resume Orders (/portalControlRequests)
+      unsubs.push(
+        onSnapshot(
+          query(
+            collection(db, 'portalControlRequests'),
+            where('status', 'in', ['pending', 'processing']),
+            limit(20)
+          ),
+          (snap) => {
+            if (snap.empty) return;
+            if (!autoSyncSupported) return;
+            const currentVault = isAdminVaultConfigured(adminVaultRef.current)
+              ? adminVaultRef.current
+              : loadLocalAdminVault();
+            if (!isAdminVaultConfigured(currentVault)) return;
+
+            const nowMs = Date.now();
+            const hb = agentHeartbeatRef.current;
+            const hasLiveOpenWrtServer =
+              Boolean(hb?.lastHeartbeat) && nowMs - Date.parse(hb!.lastHeartbeat) < 90_000;
+
+            const claimableDocs = snap.docs.filter((d) => {
+              if (fulfillingControlsRef.current.has(d.id)) return false;
+              const data = d.data();
+              const status = String(data.status || '');
+              const reqTs = data.requestedAt;
+              let reqMs: number | null = null;
+              if (reqTs instanceof Timestamp) reqMs = reqTs.toMillis();
+              else if (typeof reqTs === 'string') {
+                const parsed = Date.parse(reqTs);
+                if (Number.isFinite(parsed)) reqMs = parsed;
+              }
+              // Give the 24/7 OpenWrt LAN agent 10s priority so an admin phone on 4G doesn't contend with it
+              if (hasLiveOpenWrtServer && status === 'pending' && reqMs !== null && nowMs - reqMs < 10_000) {
+                return false;
+              }
+              return shouldClaimRefreshRequest(status, reqMs, nowMs);
+            });
+            if (claimableDocs.length === 0) return;
+
+            for (const d of claimableDocs) fulfillingControlsRef.current.add(d.id);
+
+            void (async () => {
+              const claimedIds: string[] = [];
+              try {
+                for (const reqDoc of claimableDocs) {
+                  try {
+                    await updateDoc(doc(db, 'portalControlRequests', reqDoc.id), {
+                      status: 'processing',
+                      completedAt: deleteField(),
+                      note: 'جاري تنفيذ طلبك مباشرة على الميكروتيك...',
+                    });
+                    claimedIds.push(reqDoc.id);
+                  } catch {
+                    // Already claimed by OpenWrt 24/7 server or another admin device
+                  }
+                }
+                if (claimedIds.length === 0) return;
+
+                const nowIso = new Date().toISOString();
+                for (const reqDoc of claimableDocs) {
+                  if (!claimedIds.includes(reqDoc.id)) continue;
+                  const targetKey = reqDoc.id;
+                  const reqData = reqDoc.data();
+                  const actionRaw = String(reqData.action || '');
+                  const action: PortalControlAction | null =
+                    actionRaw === 'pause' || actionRaw === 'resume' ? actionRaw : null;
+                  if (!action) continue;
+
+                  const existingSnap = await getDoc(doc(db, 'portalProfiles', targetKey));
+                  if (!existingSnap.exists()) {
+                    await updateDoc(doc(db, 'portalControlRequests', targetKey), {
+                      status: 'failed',
+                      completedAt: serverTimestamp(),
+                      note: 'لم يُعثر على ملف المشترك.',
+                    });
+                    continue;
+                  }
+                  const existingProfile = mapPortalProfileDoc(
+                    existingSnap.id,
+                    existingSnap.data() as Record<string, unknown>
+                  );
+                  if (action === 'resume' && !existingProfile.customerPaused) {
+                    await updateDoc(doc(db, 'portalControlRequests', targetKey), {
+                      status: 'failed',
+                      completedAt: serverTimestamp(),
+                      note: 'هذا الحساب موقوف من قِبل إدارة الشبكة ولا يمكن تشغيله ذاتياً — يرجى التواصل مع الإدارة.',
+                    });
+                    continue;
+                  }
+
+                  const pauseBool = action === 'pause';
+                  const candidateProfile: PortalProfile = {
+                    ...existingProfile,
+                    enabled: true,
+                    status: pauseBool ? 'disabled' : 'active',
+                    online: pauseBool ? false : existingProfile.online,
+                    framedIp: pauseBool ? undefined : existingProfile.framedIp,
+                    customerPaused: pauseBool,
+                    lastSyncedAt: nowIso,
+                  };
+
+                  const mkRes = await pushSubscribersToMikrotikUserManager(
+                    currentVault,
+                    portalConfigRef.current,
+                    [{ profile: candidateProfile }]
+                  );
+
+                  if (!mkRes.syncedToMikrotik) {
+                    // Release claim quietly so the OpenWrt 24/7 LAN server or another LAN admin device fulfills it
+                    await updateDoc(doc(db, 'portalControlRequests', targetKey), {
+                      status: 'pending',
+                      completedAt: deleteField(),
+                      note: 'بانتظار سيرفر الشبكة لتنفيذ الأمر على الميكروتيك...',
+                    }).catch(() => undefined);
+                    continue;
+                  }
+
+                  const cleanPayload = sanitizePortalProfileForCloud(
+                    candidateProfile,
+                    portalConfigRef.current,
+                    serverTimestamp()
+                  );
+                  if (cleanPayload) {
+                    await setDoc(doc(db, 'portalProfiles', targetKey), cleanPayload.firestoreData);
+                  }
+                  await updateDoc(doc(db, 'portalControlRequests', targetKey), {
+                    status: 'done',
+                    completedAt: serverTimestamp(),
+                    note: pauseBool
+                      ? 'تم إيقاف الباقة مؤقتاً وفصل الجلسة النشطة فوراً — يمكنك تشغيلها في أي وقت.'
+                      : 'تم تشغيل الباقة بنجاح — الإنترنت مفعّل وجاهز للاتصال الآن.',
+                  });
+                }
+              } catch (ctrlErr) {
+                console.warn('portalControlRequests fulfill error:', ctrlErr);
+                for (const id of claimedIds) {
+                  await updateDoc(doc(db, 'portalControlRequests', id), {
+                    status: 'pending',
+                    completedAt: deleteField(),
+                  }).catch(() => undefined);
+                }
+              } finally {
+                for (const d of claimableDocs) fulfillingControlsRef.current.delete(d.id);
+              }
+            })();
+          },
+          (error) => console.warn('portalControlRequests listener warning:', error)
         )
       );
     }
@@ -1624,9 +1804,34 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
     );
 
+    const unsubCtrl = onSnapshot(
+      doc(db, 'portalControlRequests', customerAccessKey),
+      (snap) => {
+        if (!snap.exists()) return;
+        const d = snap.data();
+        const st = String(d.status || 'idle');
+        const status: 'idle' | 'pending' | 'processing' | 'done' | 'failed' =
+          st === 'pending' || st === 'processing' || st === 'done' || st === 'failed' ? st : 'idle';
+        const actRaw = String(d.action || '');
+        const action: PortalControlAction | undefined =
+          actRaw === 'pause' || actRaw === 'resume' ? actRaw : undefined;
+        setCustomerControlOrder({
+          status,
+          action,
+          requestedAt: d.requestedAt ? toIso(d.requestedAt) : undefined,
+          completedAt: d.completedAt ? toIso(d.completedAt) : undefined,
+          note: d.note ? String(d.note) : undefined,
+        });
+      },
+      () => {
+        // Ignore if no control order doc exists yet
+      }
+    );
+
     return () => {
       unsubProfile();
       unsubReq();
+      unsubCtrl();
     };
   }, [mode, customerAccessKey]);
 
@@ -1964,6 +2169,163 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         source: 'firebase_cache' as const,
         message: 'تم التحقق من آخر بيانات متاحة — تأكد من مزامنة حسابك عبر الإدارة أو اتصل بشبكة الواي فاي.',
         updatedAt: nowIso,
+      };
+    },
+    [customerProfile, demoPortalSeed]
+  );
+
+  const requestCustomerPackageToggle = useCallback(
+    async (
+      action: PortalControlAction
+    ): Promise<{
+      ok: boolean;
+      source: 'firebase_order' | 'demo' | 'blocked' | 'error';
+      message: string;
+    }> => {
+      const current = customerProfile;
+      const nowIso = new Date().toISOString();
+      if (!current) {
+        return {
+          ok: false,
+          source: 'error',
+          message: 'لا توجد بيانات مشترك حالية.',
+        };
+      }
+
+      if (action === 'resume' && current.status === 'disabled' && !current.customerPaused) {
+        return {
+          ok: false,
+          source: 'blocked',
+          message: 'هذا الحساب موقوف من قِبل إدارة الشبكة ولا يمكن تشغيله ذاتياً — يرجى التواصل مع الإدارة.',
+        };
+      }
+
+      if (action === 'pause' && current.status === 'expired') {
+        return {
+          ok: false,
+          source: 'blocked',
+          message: 'باقتك الحالية منتهية الصلاحية بالفعل — يمكنك إرسال طلب تجديد لتفعيلها.',
+        };
+      }
+
+      const isDemoProfile = demoPortalSeed.some((p) => p.accessKey === current.accessKey);
+      let cloudProfileExists = false;
+
+      if (/^[a-f0-9]{48}$/.test(current.accessKey)) {
+        try {
+          const snap = await getDoc(doc(db, 'portalProfiles', current.accessKey));
+          if (snap.exists()) {
+            cloudProfileExists = true;
+            const fresh = mapPortalProfileDoc(snap.id, snap.data() as Record<string, unknown>);
+            if (action === 'resume' && fresh.status === 'disabled' && !fresh.customerPaused) {
+              setCustomerProfile((prev) => ({ ...(prev || fresh), ...fresh }));
+              return {
+                ok: false,
+                source: 'blocked',
+                message:
+                  'هذا الحساب موقوف من قِبل إدارة الشبكة ولا يمكن تشغيله ذاتياً — يرجى التواصل مع الإدارة.',
+              };
+            }
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      if (cloudProfileExists && current.umUsername) {
+        try {
+          const ctrlRef = doc(db, 'portalControlRequests', current.accessKey);
+          const existingReq = await getDoc(ctrlRef);
+          if (existingReq.exists()) {
+            await updateDoc(ctrlRef, {
+              umUsername: current.umUsername.slice(0, 80),
+              action,
+              status: 'pending',
+              requestedAt: serverTimestamp(),
+              completedAt: deleteField(),
+              note: deleteField(),
+            });
+          } else {
+            await setDoc(ctrlRef, {
+              accessKey: current.accessKey,
+              umUsername: current.umUsername.slice(0, 80),
+              action,
+              status: 'pending',
+              requestedAt: serverTimestamp(),
+            });
+          }
+
+          const pendingMsg =
+            action === 'pause'
+              ? 'تم إرسال أمر إيقاف الباقة وفصل الجلسة النشطة إلى سيرفر الشبكة...'
+              : 'تم إرسال أمر تشغيل الباقة إلى سيرفر الشبكة...';
+          setCustomerControlOrder({
+            status: 'pending',
+            action,
+            requestedAt: nowIso,
+            note: pendingMsg,
+          });
+          return {
+            ok: true,
+            source: 'firebase_order',
+            message: pendingMsg,
+          };
+        } catch (err) {
+          console.warn('requestCustomerPackageToggle error:', err);
+          return {
+            ok: false,
+            source: 'error',
+            message:
+              'تعذر إرسال الأمر للسحابة الآن — تأكد من اتصالك بالإنترنت ونشر أحدث قواعد الحماية في Firebase.',
+          };
+        }
+      }
+
+      if (isDemoProfile) {
+        setCustomerControlOrder({
+          status: 'pending',
+          action,
+          requestedAt: nowIso,
+          note:
+            action === 'pause'
+              ? 'جاري إيقاف الباقة وفصل الجلسة النشطة...'
+              : 'جاري إعادة تشغيل الباقة...',
+        });
+        await new Promise((resolve) => window.setTimeout(resolve, 400));
+        const stampedAt = new Date().toISOString();
+        const pauseBool = action === 'pause';
+        setCustomerProfile((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: pauseBool ? 'disabled' : 'active',
+                online: !pauseBool,
+                customerPaused: pauseBool,
+                lastSyncedAt: stampedAt,
+              }
+            : prev
+        );
+        const doneMsg = pauseBool
+          ? 'تم إيقاف الباقة مؤقتاً وفصل الجلسة النشطة فوراً (وضع تجريبي).'
+          : 'تم تشغيل الباقة بنجاح والإنترنت جاهز للعمل (وضع تجريبي).';
+        setCustomerControlOrder({
+          status: 'done',
+          action,
+          requestedAt: nowIso,
+          completedAt: stampedAt,
+          note: doneMsg,
+        });
+        return {
+          ok: true,
+          source: 'demo',
+          message: doneMsg,
+        };
+      }
+
+      return {
+        ok: false,
+        source: 'error',
+        message: 'تعذر الوصول لسيرفر الشبكة حالياً — تأكد من مزامنة حسابك عبر الإدارة.',
       };
     },
     [customerProfile, demoPortalSeed]
@@ -3487,6 +3849,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       agentHeartbeat,
       customerProfile,
       customerRefreshOrder,
+      customerControlOrder,
       portalConfig,
       portalProfiles,
       cloudPortalSyncedCount,
@@ -3508,6 +3871,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       enterDemoCustomerMode,
       updateCustomerLiveProfile,
       requestCustomerRefresh,
+      requestCustomerPackageToggle,
       logout,
       saveDevice,
       deleteDevice,
@@ -3559,6 +3923,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       agentHeartbeat,
       customerProfile,
       customerRefreshOrder,
+      customerControlOrder,
       portalConfig,
       portalProfiles,
       cloudPortalSyncedCount,
@@ -3580,6 +3945,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       enterDemoCustomerMode,
       updateCustomerLiveProfile,
       requestCustomerRefresh,
+      requestCustomerPackageToggle,
       logout,
       saveDevice,
       deleteDevice,

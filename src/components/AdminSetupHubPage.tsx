@@ -437,6 +437,7 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
       umPassword: cleanPass,
       portalPasswordHint: hint,
       enabled: editEnabled,
+      customerPaused: false,
       status: editEnabled ? (editing.status === 'expired' ? 'expired' : 'active') : 'disabled',
       portalUrl: sanitizePortalUrl(portalConfig.customerPortalUrl),
       wispName: portalConfig.wispName,

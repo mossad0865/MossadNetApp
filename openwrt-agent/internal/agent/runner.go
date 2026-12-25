@@ -50,6 +50,7 @@ type StatusSnapshot struct {
 	DevicesUp           int        `json:"devicesUp"`
 	DevicesDown         int        `json:"devicesDown"`
 	InstantRepliesCount int        `json:"instantRepliesCount"`
+	ControlActionsCount int        `json:"controlActionsCount"`
 	CommandsExecuted    int        `json:"commandsExecuted"`
 	LastPortalSyncAt    string     `json:"lastPortalSyncAt"`
 	LastPortalDelta     int        `json:"lastPortalDelta"`
@@ -443,8 +444,259 @@ func (r *Runner) runFastCycle(ctx context.Context) {
 		return
 	}
 
+	r.fulfillControlRequests(cctx, fb, cfg)
 	r.fulfillRefreshRequests(cctx, fb, cfg)
 	r.executePendingCommands(cctx, fb, cfg)
+}
+
+// fulfillControlRequests processes customer self-service package pause/resume requests (/portalControlRequests/{accessKey}).
+func (r *Runner) fulfillControlRequests(ctx context.Context, fb *firebase.Client, cfg config.Config) {
+	docs, err := fb.QueryFieldIn(ctx, "portalControlRequests", "status", []string{"pending", "processing"}, 20)
+	if err != nil || len(docs) == 0 {
+		return
+	}
+
+	var claimable []firebase.Doc
+	now := time.Now()
+	for _, d := range docs {
+		if !portal.IsValidAccessKey(d.ID) {
+			continue
+		}
+		st := fmt.Sprintf("%v", d.Fields["status"])
+		if st == "pending" {
+			claimable = append(claimable, d)
+			continue
+		}
+		if st == "processing" {
+			if ut, parseErr := time.Parse(time.RFC3339Nano, d.UpdateTime); parseErr == nil && now.Sub(ut) > 25*time.Second {
+				claimable = append(claimable, d)
+			}
+		}
+	}
+	if len(claimable) == 0 {
+		return
+	}
+
+	claimOps := make([]firebase.CommitOp, 0, len(claimable))
+	for _, d := range claimable {
+		claimOps = append(claimOps, firebase.CommitOp{
+			Collection: "portalControlRequests",
+			DocID:      d.ID,
+			IsPatch:    true,
+			Fields: map[string]any{
+				"status": "processing",
+				"note":   "جاري تنفيذ الأمر مباشرة على الميكروتيك (سيرفر OpenWrt)...",
+			},
+			DeleteFields: []string{"completedAt"},
+		})
+	}
+	if err := fb.CommitWrites(ctx, claimOps); err != nil {
+		return
+	}
+
+	sess, err := ros.Connect(r.rosConfig())
+	if err != nil {
+		r.mu.Lock()
+		r.status.MikrotikConnected = false
+		r.status.MikrotikLastError = err.Error()
+		r.mu.Unlock()
+		var releaseOps []firebase.CommitOp
+		for _, d := range claimable {
+			releaseOps = append(releaseOps, firebase.CommitOp{
+				Collection: "portalControlRequests",
+				DocID:      d.ID,
+				IsPatch:    true,
+				Fields: map[string]any{
+					"status": "pending",
+					"note":   "تعذر الوصول للميكروتيك مؤقتاً، جاري إعادة المحاولة...",
+				},
+				DeleteFields: []string{"completedAt"},
+			})
+		}
+		_ = fb.CommitWrites(ctx, releaseOps)
+		return
+	}
+	defer sess.Close()
+
+	type completedToggle struct {
+		accessKey string
+		umUser    string
+		pause     bool
+		kicked    int
+		existing  *portal.Profile
+	}
+
+	var finishOps []firebase.CommitOp
+	var succeeded []completedToggle
+
+	for _, reqDoc := range claimable {
+		targetKey := reqDoc.ID
+		action := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", reqDoc.Fields["action"])))
+		umUser := strings.TrimSpace(fmt.Sprintf("%v", reqDoc.Fields["umUsername"]))
+		if (action != "pause" && action != "resume") || umUser == "" {
+			finishOps = append(finishOps, firebase.CommitOp{
+				Collection: "portalControlRequests",
+				DocID:      targetKey,
+				IsPatch:    true,
+				Fields: map[string]any{
+					"status": "failed",
+					"note":   "طلب تحكم غير صالح.",
+				},
+				ServerTimeFields: []string{"completedAt"},
+			})
+			continue
+		}
+
+		exDoc, exists, getErr := fb.GetDocument(ctx, "portalProfiles", targetKey)
+		if getErr != nil || !exists {
+			finishOps = append(finishOps, firebase.CommitOp{
+				Collection: "portalControlRequests",
+				DocID:      targetKey,
+				IsPatch:    true,
+				Fields: map[string]any{
+					"status": "failed",
+					"note":   "لم يُعثر على ملف البوابة للمشترك.",
+				},
+				ServerTimeFields: []string{"completedAt"},
+			})
+			continue
+		}
+
+		exProf := portal.ProfileFromFirestoreMap(exDoc.ID, exDoc.Fields)
+		if !exProf.Enabled {
+			finishOps = append(finishOps, firebase.CommitOp{
+				Collection: "portalControlRequests",
+				DocID:      targetKey,
+				IsPatch:    true,
+				Fields: map[string]any{
+					"status": "failed",
+					"note":   "دخول البوابة موقوف لهذا الحساب من الإدارة.",
+				},
+				ServerTimeFields: []string{"completedAt"},
+			})
+			continue
+		}
+
+		// Prevent admin-suspended subscribers from re-enabling themselves
+		if action == "resume" && !exProf.CustomerPaused {
+			finishOps = append(finishOps, firebase.CommitOp{
+				Collection: "portalControlRequests",
+				DocID:      targetKey,
+				IsPatch:    true,
+				Fields: map[string]any{
+					"status": "failed",
+					"note":   "هذا الحساب موقوف من قِبل إدارة الشبكة ولا يمكن تشغيله ذاتياً — يرجى التواصل مع الإدارة.",
+				},
+				ServerTimeFields: []string{"completedAt"},
+			})
+			continue
+		}
+
+		pauseBool := action == "pause"
+		kicked, toggleErr := sess.ToggleSubscriberPackage(cfg.UserManVersion, umUser, pauseBool)
+		if toggleErr != nil {
+			finishOps = append(finishOps, firebase.CommitOp{
+				Collection: "portalControlRequests",
+				DocID:      targetKey,
+				IsPatch:    true,
+				Fields: map[string]any{
+					"status": "failed",
+					"note":   truncateStr(toggleErr.Error(), 230),
+				},
+				ServerTimeFields: []string{"completedAt"},
+			})
+			continue
+		}
+
+		exCopy := exProf
+		succeeded = append(succeeded, completedToggle{
+			accessKey: targetKey,
+			umUser:    umUser,
+			pause:     pauseBool,
+			kicked:    kicked,
+			existing:  &exCopy,
+		})
+	}
+
+	if len(succeeded) > 0 {
+		pCfg := r.loadPortalConfig(ctx, fb)
+		userByLower := make(map[string]ros.UMUser)
+		if snap, snapErr := sess.FetchUserManSnapshot(cfg.UserManVersion); snapErr == nil && snap != nil {
+			r.updateMikrotikStatusFromSnap(snap)
+			for _, u := range snap.Users {
+				userByLower[strings.ToLower(strings.TrimSpace(u.Name))] = u
+			}
+		}
+
+		nowISO := time.Now().UTC().Format(time.RFC3339)
+		for _, item := range succeeded {
+			var nextProf portal.Profile
+			if matched, ok := userByLower[strings.ToLower(item.umUser)]; ok {
+				if built, valid := portal.BuildFromUserMan(matched, pCfg, item.existing, nowISO); valid {
+					nextProf = built
+				} else {
+					nextProf = *item.existing
+				}
+			} else {
+				nextProf = *item.existing
+			}
+
+			nextProf.AccessKey = item.accessKey
+			nextProf.Enabled = true
+			nextProf.LastSyncedAt = nowISO
+			var doneNote string
+			if item.pause {
+				nextProf.Status = "disabled"
+				nextProf.Online = false
+				nextProf.FramedIP = ""
+				nextProf.CustomerPaused = true
+				if item.kicked > 0 {
+					doneNote = fmt.Sprintf("تم إيقاف الباقة مؤقتاً وفصل %d جلسة نشطة فوراً — يمكنك تشغيلها في أي وقت.", item.kicked)
+				} else {
+					doneNote = "تم إيقاف الباقة مؤقتاً بنجاح — يمكنك إعادة تشغيلها في أي وقت."
+				}
+			} else {
+				nextProf.CustomerPaused = false
+				if nextProf.Status == "disabled" || nextProf.Status == "" {
+					nextProf.Status = "active"
+				}
+				doneNote = "تم تشغيل الباقة بنجاح — الإنترنت مفعّل وجاهز للاتصال الآن."
+			}
+
+			finishOps = append(finishOps, firebase.CommitOp{
+				Collection:       "portalProfiles",
+				DocID:            item.accessKey,
+				IsPatch:          false,
+				Fields:           nextProf.ToFirestoreMap(),
+				ServerTimeFields: []string{"updatedAt"},
+			})
+			finishOps = append(finishOps, firebase.CommitOp{
+				Collection: "portalControlRequests",
+				DocID:      item.accessKey,
+				IsPatch:    true,
+				Fields: map[string]any{
+					"status": "done",
+					"note":   truncateStr(doneNote, 230),
+				},
+				ServerTimeFields: []string{"completedAt"},
+			})
+		}
+	}
+
+	if len(finishOps) > 0 {
+		if err := fb.CommitWrites(ctx, finishOps); err == nil && len(succeeded) > 0 {
+			r.mu.Lock()
+			r.status.ControlActionsCount += len(succeeded)
+			r.mu.Unlock()
+			for _, item := range succeeded {
+				actLabel := "تشغيل الباقة"
+				if item.pause {
+					actLabel = "إيقاف الباقة وفصل الجلسة"
+				}
+				r.Logf("ok", "تحكم ذاتي للعميل (%s): تم %s بنجاح", item.umUser, actLabel)
+			}
+		}
+	}
 }
 
 func (r *Runner) fulfillRefreshRequests(ctx context.Context, fb *firebase.Client, cfg config.Config) {
@@ -1056,6 +1308,7 @@ func (r *Runner) runDeviceCycle(ctx context.Context) {
 	r.mu.RLock()
 	lastPortalAt := r.status.LastPortalSyncAt
 	instantCnt := r.status.InstantRepliesCount
+	ctrlCnt := r.status.ControlActionsCount
 	r.mu.RUnlock()
 
 	hbFields := map[string]any{
@@ -1070,6 +1323,7 @@ func (r *Runner) runDeviceCycle(ctx context.Context) {
 		"arch":                runtime.GOARCH,
 		"memoryUsedBytes":     int64(ms.Sys),
 		"instantRepliesCount": int64(instantCnt),
+		"controlActionsCount": int64(ctrlCnt),
 	}
 	if lastPortalAt != "" {
 		hbFields["lastPortalSyncAt"] = lastPortalAt

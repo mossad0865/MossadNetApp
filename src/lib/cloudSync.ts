@@ -106,6 +106,7 @@ export function sanitizePortalProfileForCloud(
     framedIp: trimSlice(raw.framedIp, 45) || undefined,
     portalPasswordHint: trimSlice(raw.portalPasswordHint, 32) || undefined,
     enabled: raw.enabled !== false,
+    customerPaused: raw.status === 'disabled' ? Boolean(raw.customerPaused) : false,
     lat:
       typeof raw.lat === 'number' && Number.isFinite(raw.lat) && raw.lat >= -90 && raw.lat <= 90
         ? raw.lat
@@ -134,6 +135,7 @@ export function sanitizePortalProfileForCloud(
     status: normalized.status,
     online: normalized.online,
     enabled: normalized.enabled,
+    customerPaused: Boolean(normalized.customerPaused),
     lastSyncedAt: normalized.lastSyncedAt,
   };
 

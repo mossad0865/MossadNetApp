@@ -616,7 +616,14 @@ export const UserManagerPage: React.FC = () => {
 
       const syncAffectedSubscriberToPortal = (nextSnap: UserManSnapshot | undefined) => {
         if (!nextSnap) return;
-        if (action !== 'renew_package' && action !== 'reset_counters' && action !== 'update_user' && action !== 'add_user') return;
+        if (
+          action !== 'renew_package' &&
+          action !== 'reset_counters' &&
+          action !== 'update_user' &&
+          action !== 'add_user' &&
+          action !== 'toggle_user'
+        )
+          return;
         const targetId = String(params.id || '').trim();
         const targetName = String(params.name || '').trim().toLowerCase();
         const freshUser = nextSnap.users.find(
