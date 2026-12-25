@@ -1,0 +1,907 @@
+package ros
+
+import (
+	"bufio"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"regexp"
+	"strings"
+	"time"
+)
+
+type ConnConfig struct {
+	Host        string
+	Port        int
+	Username    string
+	Password    string
+	UseTLS      bool
+	InsecureTLS bool
+	Timeout     time.Duration
+}
+
+type Session struct {
+	conn net.Conn
+	r    *bufio.Reader
+}
+
+// Connect opens a RouterOS Binary API TCP/TLS connection and authenticates (6.43+ inline + pre-6.43 MD5 challenge fallback).
+func Connect(cfg ConnConfig) (*Session, error) {
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	port := cfg.Port
+	if port <= 0 {
+		if cfg.UseTLS {
+			port = 8729
+		} else {
+			port = 8728
+		}
+	}
+	addr := net.JoinHostPort(strings.TrimSpace(cfg.Host), fmt.Sprintf("%d", port))
+	dialer := &net.Dialer{Timeout: timeout}
+
+	var conn net.Conn
+	var err error
+	if cfg.UseTLS {
+		tlsCfg := &tls.Config{
+			InsecureSkipVerify: cfg.InsecureTLS, //nolint:gosec // LAN RouterOS self-signed cert support
+		}
+		if net.ParseIP(cfg.Host) == nil {
+			tlsCfg.ServerName = cfg.Host
+		}
+		conn, err = tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
+	} else {
+		conn, err = dialer.Dial("tcp", addr)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("فشل الاتصال بالميكروتيك (%s): %w", addr, err)
+	}
+
+	s := &Session{
+		conn: conn,
+		r:    bufio.NewReaderSize(conn, 32*1024),
+	}
+
+	if err := s.login(cfg.Username, cfg.Password, timeout); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Session) Close() error {
+	if s == nil || s.conn == nil {
+		return nil
+	}
+	return s.conn.Close()
+}
+
+// CommandRaw sends words and collects all reply sentences until !done or !fatal.
+func (s *Session) CommandRaw(words []string, timeout time.Duration) ([]Sentence, error) {
+	if timeout <= 0 {
+		timeout = 12 * time.Second
+	}
+	_ = s.conn.SetDeadline(time.Now().Add(timeout))
+	pkt, err := EncodeSentence(words)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.conn.Write(pkt); err != nil {
+		return nil, err
+	}
+
+	var replies []Sentence
+	for {
+		sent, err := ReadSentence(s.r)
+		if err != nil {
+			return replies, err
+		}
+		replies = append(replies, sent)
+		if sent.Type == "!done" || sent.Type == "!fatal" {
+			return replies, nil
+		}
+	}
+}
+
+// Command executes words and returns all !re attribute maps, or an error if !trap/!fatal occurred.
+func (s *Session) Command(words []string, timeout time.Duration) ([]map[string]string, error) {
+	replies, err := s.CommandRaw(words, timeout)
+	if err != nil {
+		return nil, err
+	}
+	var rows []map[string]string
+	var trapMsg string
+	for _, rep := range replies {
+		switch rep.Type {
+		case "!re":
+			rows = append(rows, rep.Attrs)
+		case "!trap", "!fatal":
+			if trapMsg == "" {
+				msg := rep.Attrs["message"]
+				if msg == "" {
+					msg = "خطأ من راوتر الميكروتيك (" + rep.Type + ")"
+				}
+				trapMsg = msg
+			}
+		case "!done":
+			// Preserve scalar =ret= (e.g., =count-only=) if no !re rows were emitted
+			if len(rows) == 0 && len(rep.Attrs) > 0 {
+				rows = append(rows, rep.Attrs)
+			}
+		}
+	}
+	if trapMsg != "" {
+		return rows, errors.New(trapMsg)
+	}
+	return rows, nil
+}
+
+func (s *Session) login(username, password string, timeout time.Duration) error {
+	replies, err := s.CommandRaw([]string{"/login", "=name=" + username, "=password=" + password}, timeout)
+	if err != nil {
+		return fmt.Errorf("فشل تسجيل الدخول للميكروتيك: %w", err)
+	}
+	var doneSent *Sentence
+	var trapSent *Sentence
+	for i := range replies {
+		switch replies[i].Type {
+		case "!done":
+			doneSent = &replies[i]
+		case "!trap", "!fatal":
+			if trapSent == nil {
+				trapSent = &replies[i]
+			}
+		}
+	}
+
+	// Pre-6.43 RouterOS may return !trap on inline =name/=password; retry empty /login for MD5 challenge.
+	if trapSent != nil && (doneSent == nil || doneSent.Attrs["ret"] == "") {
+		chalReplies, chalErr := s.CommandRaw([]string{"/login"}, timeout)
+		if chalErr == nil {
+			for i := range chalReplies {
+				if chalReplies[i].Type == "!done" && chalReplies[i].Attrs["ret"] != "" {
+					doneSent = &chalReplies[i]
+					trapSent = nil
+					break
+				}
+			}
+		}
+	}
+
+	if trapSent != nil {
+		msg := trapSent.Attrs["message"]
+		if msg == "" {
+			msg = "اسم المستخدم أو كلمة المرور للميكروتيك غير صحيحة"
+		}
+		return errors.New(msg)
+	}
+
+	if doneSent != nil && doneSent.Attrs["ret"] != "" {
+		respHex, err := ComputeLegacyMD5Response(password, doneSent.Attrs["ret"])
+		if err != nil {
+			return fmt.Errorf("فشل حساب استجابة MD5 للميكروتيك: %w", err)
+		}
+		legReplies, err := s.CommandRaw([]string{"/login", "=name=" + username, "=response=" + respHex}, timeout)
+		if err != nil {
+			return err
+		}
+		for _, r := range legReplies {
+			if r.Type == "!trap" || r.Type == "!fatal" {
+				msg := r.Attrs["message"]
+				if msg == "" {
+					msg = "فشل تسجيل الدخول (MD5) للميكروتيك"
+				}
+				return errors.New(msg)
+			}
+		}
+	}
+	return nil
+}
+
+// --- User Manager v6 & v7 Snapshot ---
+
+type UMUser struct {
+	ID            string
+	Name          string
+	Password      string
+	FirstName     string
+	LastName      string
+	FullName      string
+	Phone         string
+	Location      string
+	Comment       string
+	Profile       string
+	Disabled      bool
+	UptimeUsed    string
+	DownloadUsed  int64
+	UploadUsed    int64
+	TransferLimit int64
+	UptimeLimit   string
+	RateLimit     string
+	Price         float64
+	Validity      string
+	EndTime       string
+	State         string // "active" | "expired" | "disabled"
+	Online        bool
+	FramedIP      string
+}
+
+type UMProfile struct {
+	Name          string
+	Validity      string
+	Price         float64
+	RateLimit     string
+	TransferLimit int64
+	UptimeLimit   string
+}
+
+type UMSnapshot struct {
+	Version       string // "v7" | "v6"
+	Identity      string
+	BoardName     string
+	ROSVersion    string
+	CPULoad       float64
+	MemPct        float64
+	UptimeSec     int64
+	Users         []UMUser
+	Profiles      map[string]UMProfile
+	ActiveCount   int
+}
+
+type CommentMeta struct {
+	FullName string
+	Phone    string
+	Location string
+	Comment  string
+}
+
+var standalonePhoneRe = regexp.MustCompile(`\+?\d[\d\s-]{8,15}\d`)
+var cleanSepRe = regexp.MustCompile(`[-–|]+`)
+
+// ParseV7UserComment matches src/lib/usermanMeta.ts parseV7UserComment exactly.
+func ParseV7UserComment(rawComment string) CommentMeta {
+	raw := strings.TrimSpace(rawComment)
+	if raw == "" {
+		return CommentMeta{}
+	}
+	if !strings.Contains(raw, "TEL:") && !strings.Contains(raw, "LOC:") && !strings.Contains(raw, "NOTE:") {
+		m := standalonePhoneRe.FindString(raw)
+		phone := ""
+		cleanedName := raw
+		if m != "" {
+			phone = strings.NewReplacer(" ", "", "-", "").Replace(m)
+			cleanedName = strings.TrimSpace(cleanSepRe.ReplaceAllString(strings.Replace(raw, m, "", 1), " "))
+		}
+		return CommentMeta{FullName: cleanedName, Phone: phone, Comment: raw}
+	}
+
+	var meta CommentMeta
+	for _, seg := range strings.Split(raw, "|") {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(seg, "TEL:"):
+			meta.Phone = strings.TrimSpace(seg[4:])
+		case strings.HasPrefix(seg, "LOC:"):
+			meta.Location = strings.TrimSpace(seg[4:])
+		case strings.HasPrefix(seg, "NOTE:"):
+			meta.Comment = strings.TrimSpace(seg[5:])
+		case meta.FullName == "":
+			meta.FullName = seg
+		default:
+			if meta.Comment != "" {
+				meta.Comment += " - " + seg
+			} else {
+				meta.Comment = seg
+			}
+		}
+	}
+	return meta
+}
+
+// DetectUserManVersion detects v7 vs v6 over an existing Binary API session.
+func (s *Session) DetectUserManVersion(preferred string) (string, error) {
+	if preferred == "v7" || preferred == "auto" || preferred == "" {
+		if _, err := s.Command([]string{"/user-manager/user/print", "=count-only="}, 10*time.Second); err == nil {
+			return "v7", nil
+		} else if preferred == "v7" {
+			return "", err
+		}
+	}
+	if _, err := s.Command([]string{"/tool/user-manager/user/print", "=count-only="}, 10*time.Second); err == nil {
+		return "v6", nil
+	} else if preferred == "v6" {
+		return "", err
+	}
+	return "", errors.New("لم يتم العثور على حزمة User Manager (لا v7 ولا v6) على هذا الميكروتيك")
+}
+
+// FetchUserManSnapshot pulls Router identity/resource + full User Manager users, profiles, limitations, and active sessions over a single TCP session.
+func (s *Session) FetchUserManSnapshot(preferredVersion string) (*UMSnapshot, error) {
+	snap := &UMSnapshot{
+		Profiles: make(map[string]UMProfile),
+	}
+
+	if idRows, err := s.Command([]string{"/system/identity/print"}, 6*time.Second); err == nil && len(idRows) > 0 {
+		snap.Identity = idRows[0]["name"]
+	}
+	if resRows, err := s.Command([]string{"/system/resource/print"}, 6*time.Second); err == nil && len(resRows) > 0 {
+		r := resRows[0]
+		snap.BoardName = r["board-name"]
+		snap.ROSVersion = r["version"]
+		snap.CPULoad = ParseFloat(r["cpu-load"], 0)
+		snap.UptimeSec = ParseUptimeSeconds(r["uptime"])
+		totalMem := ParseFloat(r["total-memory"], 0)
+		freeMem := ParseFloat(r["free-memory"], 0)
+		if totalMem > 0 && totalMem >= freeMem {
+			snap.MemPct = ((totalMem - freeMem) / totalMem) * 100.0
+		}
+	}
+
+	ver, err := s.DetectUserManVersion(preferredVersion)
+	if err != nil {
+		return snap, err
+	}
+	snap.Version = ver
+
+	safeCmd := func(words []string, timeout time.Duration) []map[string]string {
+		rows, _ := s.Command(words, timeout)
+		return rows
+	}
+
+	var userRows, profileRows, userProfileRows, sessionRows, limitRows, profLimRows []map[string]string
+	if ver == "v7" {
+		userRows = safeCmd([]string{"/user-manager/user/print"}, 18*time.Second)
+		profileRows = safeCmd([]string{"/user-manager/profile/print"}, 12*time.Second)
+		userProfileRows = safeCmd([]string{"/user-manager/user-profile/print"}, 15*time.Second)
+		sessionRows = safeCmd([]string{"/user-manager/session/print", "?active=true"}, 10*time.Second)
+		limitRows = safeCmd([]string{"/user-manager/limitation/print"}, 10*time.Second)
+		profLimRows = safeCmd([]string{"/user-manager/profile-limitation/print"}, 10*time.Second)
+	} else {
+		userRows = safeCmd([]string{"/tool/user-manager/user/print"}, 18*time.Second)
+		profileRows = safeCmd([]string{"/tool/user-manager/profile/print"}, 12*time.Second)
+		sessionRows = safeCmd([]string{"/tool/user-manager/session/print", "?active=true"}, 8*time.Second)
+		if len(sessionRows) == 0 {
+			sessionRows = safeCmd([]string{"/tool/user-manager/session/print", "?active=yes"}, 8*time.Second)
+		}
+		limitRows = safeCmd([]string{"/tool/user-manager/profile/limitation/print"}, 10*time.Second)
+		profLimRows = safeCmd([]string{"/tool/user-manager/profile/profile-limitation/print"}, 10*time.Second)
+	}
+
+	type limInfo struct {
+		transferLimit int64
+		uptimeLimit   string
+		rateLimit     string
+	}
+	limByName := make(map[string]limInfo, len(limitRows))
+	for _, l := range limitRows {
+		name := l["name"]
+		if name == "" {
+			continue
+		}
+		rx := firstNonEmpty(l["rate-limit-rx"], l["rate-limit"])
+		tx := l["rate-limit-tx"]
+		rate := ""
+		if rx != "" || tx != "" {
+			if rx == "" {
+				rx = "0"
+			}
+			if tx == "" {
+				tx = "0"
+			}
+			rate = rx + "/" + tx
+		}
+		transfer := ParseInt64(l["transfer-limit"], 0)
+		if transfer == 0 {
+			transfer = ParseInt64(l["download-limit"], 0)
+		}
+		limByName[name] = limInfo{
+			transferLimit: transfer,
+			uptimeLimit:   l["uptime-limit"],
+			rateLimit:     rate,
+		}
+	}
+
+	limNameByProfile := make(map[string]string, len(profLimRows))
+	for _, pl := range profLimRows {
+		p, l := pl["profile"], pl["limitation"]
+		if p != "" && l != "" {
+			limNameByProfile[p] = l
+		}
+	}
+
+	for _, p := range profileRows {
+		pname := p["name"]
+		if pname == "" {
+			continue
+		}
+		linkedLim := firstNonEmpty(limNameByProfile[pname], p["limitation"], pname)
+		lim := limByName[linkedLim]
+		snap.Profiles[pname] = UMProfile{
+			Name:          pname,
+			Validity:      firstNonEmpty(p["validity"], "unlimited"),
+			Price:         ParseFloat(p["price"], 0),
+			RateLimit:     firstNonEmpty(p["rate-limit"], lim.rateLimit),
+			TransferLimit: lim.transferLimit,
+			UptimeLimit:   lim.uptimeLimit,
+		}
+	}
+
+	type v7UP struct {
+		profile string
+		state   string
+		endTime string
+	}
+	v7ByUser := make(map[string]v7UP, len(userProfileRows))
+	for _, up := range userProfileRows {
+		u, p := up["user"], up["profile"]
+		if u == "" || p == "" {
+			continue
+		}
+		prev, ok := v7ByUser[u]
+		if !ok || up["state"] == "running-active" {
+			v7ByUser[u] = v7UP{
+				profile: p,
+				state:   up["state"],
+				endTime: up["end-time"],
+			}
+		} else {
+			_ = prev
+		}
+	}
+
+	activeIPByUser := make(map[string]string)
+	activeUserSet := make(map[string]bool)
+	for _, sr := range sessionRows {
+		u := strings.ToLower(strings.TrimSpace(sr["user"]))
+		if u == "" {
+			continue
+		}
+		isAct := ParseBool(sr["active"]) || strings.TrimSpace(sr["ended"]) == ""
+		if isAct {
+			activeUserSet[u] = true
+			ip := firstNonEmpty(sr["user-ip"], sr["framed-ip-address"])
+			if ip != "" {
+				activeIPByUser[u] = ip
+			}
+		}
+	}
+	snap.ActiveCount = len(activeUserSet)
+
+	snap.Users = make([]UMUser, 0, len(userRows))
+	for idx, u := range userRows {
+		name := strings.TrimSpace(firstNonEmpty(u["name"], u["username"]))
+		if name == "" {
+			continue
+		}
+		disabled := ParseBool(u["disabled"])
+		v7p := v7ByUser[name]
+		assignedProf := firstNonEmpty(v7p.profile, u["actual-profile"], u["profile"], u["group"], "default")
+		profObj := snap.Profiles[assignedProf]
+
+		firstName := strings.TrimSpace(u["first-name"])
+		lastName := strings.TrimSpace(u["last-name"])
+		rawComment := strings.TrimSpace(u["comment"])
+		parsedMeta := ParseV7UserComment(rawComment)
+
+		fullName := strings.TrimSpace(strings.TrimSpace(firstName + " " + lastName))
+		if fullName == "" {
+			fullName = firstNonEmpty(strings.TrimSpace(u["full-name"]), parsedMeta.FullName, rawComment, name)
+		}
+		phone := firstNonEmpty(strings.TrimSpace(u["phone"]), parsedMeta.Phone)
+		location := firstNonEmpty(strings.TrimSpace(u["location"]), parsedMeta.Location)
+		comment := rawComment
+		if strings.Contains(rawComment, "TEL:") || strings.Contains(rawComment, "LOC:") || strings.Contains(rawComment, "NOTE:") {
+			comment = parsedMeta.Comment
+		}
+
+		endTime := firstNonEmpty(v7p.endTime, u["till-time"], u["end-time"], u["valid-until"])
+		stateRaw := strings.ToLower(v7p.state)
+		state := "active"
+		if disabled {
+			state = "disabled"
+		} else if strings.Contains(stateRaw, "used") || strings.Contains(stateRaw, "expired") {
+			state = "expired"
+		}
+
+		lowerName := strings.ToLower(name)
+		id := u[".id"]
+		if id == "" {
+			id = fmt.Sprintf("umu-%d", idx)
+		}
+
+		snap.Users = append(snap.Users, UMUser{
+			ID:            id,
+			Name:          name,
+			Password:      u["password"],
+			FirstName:     firstName,
+			LastName:      lastName,
+			FullName:      fullName,
+			Phone:         phone,
+			Location:      location,
+			Comment:       comment,
+			Profile:       assignedProf,
+			Disabled:      disabled,
+			UptimeUsed:    firstNonEmpty(u["uptime-used"], "0s"),
+			DownloadUsed:  ParseInt64(u["download-used"], 0),
+			UploadUsed:    ParseInt64(u["upload-used"], 0),
+			TransferLimit: profObj.TransferLimit,
+			UptimeLimit:   firstNonEmpty(profObj.UptimeLimit, profObj.Validity),
+			RateLimit:     profObj.RateLimit,
+			Price:         profObj.Price,
+			Validity:      profObj.Validity,
+			EndTime:       endTime,
+			State:         state,
+			Online:        activeUserSet[lowerName],
+			FramedIP:      activeIPByUser[lowerName],
+		})
+	}
+
+	return snap, nil
+}
+
+// --- Device Telemetry & Active Network Clients ---
+
+type RouterTelemetry struct {
+	Identity      string
+	CPULoad       float64
+	MemPct        float64
+	TempC         *float64
+	UptimeSec     int64
+	TotalRxBytes  int64
+	TotalTxBytes  int64
+	ClientsOnline int
+	Clients       []OnlineClient
+}
+
+type OnlineClient struct {
+	ID        string
+	Name      string
+	Kind      string // "pppoe" | "hotspot" | "wireless"
+	IP        string
+	MAC       string
+	Profile   string
+	Uptime    string
+	SignalDbm *float64
+	CCQ       *float64
+	Online    bool
+	Disabled  bool
+	RxBytes   int64
+	TxBytes   int64
+}
+
+var nonIDCharsRe = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
+
+func sanitizeDocID(s string) string {
+	out := strings.Trim(nonIDCharsRe.ReplaceAllString(s, "_"), "_")
+	if out == "" {
+		return "client"
+	}
+	if len(out) > 96 {
+		out = out[:96]
+	}
+	return out
+}
+
+func (s *Session) FetchRouterTelemetry(deviceID string) (*RouterTelemetry, error) {
+	t := &RouterTelemetry{}
+
+	if idRows, err := s.Command([]string{"/system/identity/print"}, 5*time.Second); err == nil && len(idRows) > 0 {
+		t.Identity = idRows[0]["name"]
+	}
+	resRows, err := s.Command([]string{"/system/resource/print"}, 6*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if len(resRows) > 0 {
+		r := resRows[0]
+		t.CPULoad = ParseFloat(r["cpu-load"], 0)
+		t.UptimeSec = ParseUptimeSeconds(r["uptime"])
+		totalMem := ParseFloat(r["total-memory"], 0)
+		freeMem := ParseFloat(r["free-memory"], 0)
+		if totalMem > 0 && totalMem >= freeMem {
+			t.MemPct = ((totalMem - freeMem) / totalMem) * 100.0
+		}
+	}
+
+	if hRows, err := s.Command([]string{"/system/health/print"}, 4*time.Second); err == nil {
+		for _, hr := range hRows {
+			if v, ok := hr["temperature"]; ok && v != "" {
+				val := ParseFloat(v, 0)
+				t.TempC = &val
+				break
+			}
+			if strings.Contains(strings.ToLower(hr["name"]), "temp") && hr["value"] != "" {
+				val := ParseFloat(hr["value"], 0)
+				t.TempC = &val
+				break
+			}
+		}
+	}
+
+	if ifRows, err := s.Command([]string{"/interface/print"}, 6*time.Second); err == nil {
+		for _, ir := range ifRows {
+			if ParseBool(ir["running"]) && !ParseBool(ir["disabled"]) {
+				t.TotalRxBytes += ParseInt64(ir["rx-byte"], 0)
+				t.TotalTxBytes += ParseInt64(ir["tx-byte"], 0)
+			}
+		}
+	}
+
+	// PPPoE secrets -> profile lookup
+	secretProfile := make(map[string]string)
+	if secRows, err := s.Command([]string{"/ppp/secret/print"}, 6*time.Second); err == nil {
+		for _, sr := range secRows {
+			if sr["name"] != "" {
+				secretProfile[sr["name"]] = sr["profile"]
+			}
+		}
+	}
+
+	if pppRows, err := s.Command([]string{"/ppp/active/print"}, 6*time.Second); err == nil {
+		for _, pr := range pppRows {
+			name := strings.TrimSpace(pr["name"])
+			if name == "" {
+				continue
+			}
+			t.Clients = append(t.Clients, OnlineClient{
+				ID:      sanitizeDocID(deviceID + "_pppoe_" + name),
+				Name:    name,
+				Kind:    "pppoe",
+				IP:      pr["address"],
+				MAC:     strings.ToUpper(pr["caller-id"]),
+				Profile: firstNonEmpty(secretProfile[name], pr["service"], "pppoe"),
+				Uptime:  firstNonEmpty(pr["uptime"], "0s"),
+				Online:  true,
+			})
+		}
+	}
+
+	if hsRows, err := s.Command([]string{"/ip/hotspot/active/print"}, 6*time.Second); err == nil {
+		for _, hr := range hsRows {
+			user := strings.TrimSpace(hr["user"])
+			if user == "" {
+				continue
+			}
+			t.Clients = append(t.Clients, OnlineClient{
+				ID:      sanitizeDocID(deviceID + "_hs_" + user),
+				Name:    user,
+				Kind:    "hotspot",
+				IP:      hr["address"],
+				MAC:     strings.ToUpper(hr["mac-address"]),
+				Profile: firstNonEmpty(hr["server"], "hotspot"),
+				Uptime:  firstNonEmpty(hr["uptime"], "0s"),
+				Online:  true,
+				RxBytes: ParseInt64(hr["bytes-in"], 0),
+				TxBytes: ParseInt64(hr["bytes-out"], 0),
+			})
+		}
+	}
+
+	// Legacy wireless + RouterOS v7 wifiwave2
+	for _, path := range []string{"/interface/wireless/registration-table/print", "/interface/wifi/registration-table/print"} {
+		if wRows, err := s.Command([]string{path}, 5*time.Second); err == nil {
+			for _, wr := range wRows {
+				mac := strings.ToUpper(strings.TrimSpace(wr["mac-address"]))
+				if mac == "" {
+					continue
+				}
+				var sigPtr, ccqPtr *float64
+				if sigRaw := firstNonEmpty(wr["signal-strength"], wr["signal"]); sigRaw != "" {
+					v := ParseFloat(sigRaw, 0)
+					sigPtr = &v
+				}
+				if ccqRaw := wr["tx-ccq"]; ccqRaw != "" {
+					v := ParseFloat(ccqRaw, 0)
+					ccqPtr = &v
+				}
+				t.Clients = append(t.Clients, OnlineClient{
+					ID:        sanitizeDocID(deviceID + "_wlan_" + mac),
+					Name:      firstNonEmpty(strings.TrimSpace(wr["comment"]), mac),
+					Kind:      "wireless",
+					IP:        firstNonEmpty(wr["last-ip"], ""),
+					MAC:       mac,
+					Profile:   firstNonEmpty(wr["interface"], "wlan"),
+					Uptime:    firstNonEmpty(wr["uptime"], "0s"),
+					SignalDbm: sigPtr,
+					CCQ:       ccqPtr,
+					Online:    true,
+				})
+			}
+		}
+	}
+
+	t.ClientsOnline = len(t.Clients)
+	return t, nil
+}
+
+// ExecuteRemoteCommand executes an admin command document against MikroTik.
+func (s *Session) ExecuteRemoteCommand(cmdType string, params map[string]any) (string, error) {
+	strParam := func(k string) string {
+		if v, ok := params[k]; ok && v != nil {
+			return strings.TrimSpace(fmt.Sprintf("%v", v))
+		}
+		return ""
+	}
+
+	switch cmdType {
+	case "reboot_device":
+		_, err := s.Command([]string{"/system/reboot"}, 5*time.Second)
+		if err != nil && !strings.Contains(strings.ToLower(err.Error()), "eof") {
+			return "", err
+		}
+		return "تم إرسال أمر إعادة التشغيل إلى الميكروتيك من وحدة OpenWrt.", nil
+
+	case "disconnect_client":
+		clientName := strParam("clientName")
+		if clientName == "" {
+			return "", errors.New("اسم العميل مطلوب لقطع الجلسة")
+		}
+		removed := 0
+		if rows, err := s.Command([]string{"/ppp/active/print"}, 6*time.Second); err == nil {
+			for _, r := range rows {
+				if strings.EqualFold(strings.TrimSpace(r["name"]), clientName) && r[".id"] != "" {
+					if _, err := s.Command([]string{"/ppp/active/remove", "=.id=" + r[".id"]}, 5*time.Second); err == nil {
+						removed++
+					}
+				}
+			}
+		}
+		if rows, err := s.Command([]string{"/ip/hotspot/active/print"}, 6*time.Second); err == nil {
+			for _, r := range rows {
+				if strings.EqualFold(strings.TrimSpace(r["user"]), clientName) && r[".id"] != "" {
+					if _, err := s.Command([]string{"/ip/hotspot/active/remove", "=.id=" + r[".id"]}, 5*time.Second); err == nil {
+						removed++
+					}
+				}
+			}
+		}
+		return fmt.Sprintf("تم قطع جلسة العميل %s (%d جلسة).", clientName, removed), nil
+
+	case "disable_client", "enable_client":
+		clientName := strParam("clientName")
+		if clientName == "" {
+			return "", errors.New("اسم العميل مطلوب")
+		}
+		disStr := "no"
+		verb := "تفعيل"
+		if cmdType == "disable_client" {
+			disStr = "yes"
+			verb = "تعطيل"
+		}
+		updated := 0
+		if rows, err := s.Command([]string{"/ppp/secret/print"}, 8*time.Second); err == nil {
+			for _, r := range rows {
+				if strings.EqualFold(strings.TrimSpace(r["name"]), clientName) && r[".id"] != "" {
+					if _, err := s.Command([]string{"/ppp/secret/set", "=.id=" + r[".id"], "=disabled=" + disStr}, 6*time.Second); err == nil {
+						updated++
+					}
+				}
+			}
+		}
+		// Also toggle in User Manager v7 / v6 if present
+		if ver, err := s.DetectUserManVersion("auto"); err == nil {
+			umPrint := "/tool/user-manager/user/print"
+			umSet := "/tool/user-manager/user/set"
+			if ver == "v7" {
+				umPrint = "/user-manager/user/print"
+				umSet = "/user-manager/user/set"
+			}
+			if rows, err := s.Command([]string{umPrint}, 12*time.Second); err == nil {
+				for _, r := range rows {
+					if strings.EqualFold(strings.TrimSpace(firstNonEmpty(r["name"], r["username"])), clientName) && r[".id"] != "" {
+						if _, err := s.Command([]string{umSet, "=.id=" + r[".id"], "=disabled=" + disStr}, 6*time.Second); err == nil {
+							updated++
+						}
+					}
+				}
+			}
+		}
+		if cmdType == "disable_client" {
+			_, _ = s.ExecuteRemoteCommand("disconnect_client", params)
+		}
+		return fmt.Sprintf("تم %s حساب %s (%d سجل).", verb, clientName, updated), nil
+
+	case "change_profile":
+		clientName := strParam("clientName")
+		newProfile := strParam("profile")
+		if clientName == "" || newProfile == "" {
+			return "", errors.New("اسم العميل واسم الباقة مطلوبان")
+		}
+		updated := 0
+		if rows, err := s.Command([]string{"/ppp/secret/print"}, 8*time.Second); err == nil {
+			for _, r := range rows {
+				if strings.EqualFold(strings.TrimSpace(r["name"]), clientName) && r[".id"] != "" {
+					if _, err := s.Command([]string{"/ppp/secret/set", "=.id=" + r[".id"], "=profile=" + newProfile}, 6*time.Second); err == nil {
+						updated++
+					}
+				}
+			}
+		}
+		if ver, err := s.DetectUserManVersion("auto"); err == nil {
+			if ver == "v7" {
+				if _, err := s.Command([]string{"/user-manager/user-profile/add", "=user=" + clientName, "=profile=" + newProfile}, 8*time.Second); err == nil {
+					updated++
+				}
+			} else {
+				if _, err := s.Command([]string{"/tool/user-manager/user/create-and-activate-profile", "=numbers=" + clientName, "=customer=admin", "=profile=" + newProfile}, 8*time.Second); err == nil {
+					updated++
+				}
+			}
+		}
+		return fmt.Sprintf("تم تغيير باقة %s إلى %s.", clientName, newProfile), nil
+
+	case "backup_now":
+		name := fmt.Sprintf("mossadnet-%s", time.Now().UTC().Format("20060102-150405"))
+		if _, err := s.Command([]string{"/system/backup/save", "=name=" + name}, 15*time.Second); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("تم إنشاء نسخة احتياطية (%s.backup) داخل الميكروتيك.", name), nil
+	}
+
+	return "", fmt.Errorf("نوع أمر غير مدعوم: %s", cmdType)
+}
+
+// ExportCompactSummary builds a lightweight RouterOS inventory & User Manager text backup suitable for sending to Telegram.
+func (s *Session) ExportCompactSummary(preferredUM string) (filename string, content []byte, err error) {
+	snap, err := s.FetchUserManSnapshot(preferredUM)
+	if err != nil && snap == nil {
+		return "", nil, err
+	}
+	var b strings.Builder
+	now := time.Now().UTC().Format(time.RFC3339)
+	id := "mikrotik"
+	if snap != nil && snap.Identity != "" {
+		id = sanitizeDocID(snap.Identity)
+	}
+	b.WriteString("# MossadNet OpenWrt Automated Backup\n")
+	b.WriteString("# GeneratedAt: " + now + "\n")
+	if snap != nil {
+		b.WriteString(fmt.Sprintf("# Identity: %s | Board: %s | RouterOS: %s | UserMan: %s\n\n",
+			snap.Identity, snap.BoardName, snap.ROSVersion, snap.Version))
+		for _, p := range snap.Profiles {
+			b.WriteString(fmt.Sprintf("# PROFILE name=%q rate=%q price=%.2f validity=%q limit=%d\n",
+				p.Name, p.RateLimit, p.Price, p.Validity, p.TransferLimit))
+		}
+		b.WriteString("\n")
+		for _, u := range snap.Users {
+			dis := "no"
+			if u.Disabled {
+				dis = "yes"
+			}
+			if snap.Version == "v7" {
+				b.WriteString(fmt.Sprintf("/user-manager user add name=%q password=%q disabled=%s comment=%q\n",
+					u.Name, u.Password, dis, u.FullName+" | TEL:"+u.Phone+" | LOC:"+u.Location))
+				if u.Profile != "" {
+					b.WriteString(fmt.Sprintf("/user-manager user-profile add user=%q profile=%q\n", u.Name, u.Profile))
+				}
+			} else {
+				b.WriteString(fmt.Sprintf("/tool user-manager user add customer=admin username=%q password=%q first-name=%q phone=%q location=%q disabled=%s\n",
+					u.Name, u.Password, u.FullName, u.Phone, u.Location, dis))
+			}
+		}
+	}
+	if pppSecs, err := s.Command([]string{"/ppp/secret/print"}, 8*time.Second); err == nil && len(pppSecs) > 0 {
+		b.WriteString("\n# PPPoE Secrets\n")
+		for _, r := range pppSecs {
+			b.WriteString(fmt.Sprintf("/ppp secret add name=%q password=%q profile=%q service=%q comment=%q\n",
+				r["name"], r["password"], r["profile"], firstNonEmpty(r["service"], "any"), r["comment"]))
+		}
+	}
+	fname := fmt.Sprintf("%s-%s.rsc", id, time.Now().UTC().Format("20060102-1504"))
+	return fname, []byte(b.String()), nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}

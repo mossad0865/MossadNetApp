@@ -232,8 +232,71 @@ jobs:
           path: release-output-win/*.exe
           retention-days: 30
 
+  build-openwrt-agent:
+    needs: [build-android-apk]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Run OpenWrt Go agent unit tests & shell check
+        working-directory: openwrt-agent
+        run: |
+          go test -v ./...
+          sh -n scripts/install-openwrt.sh
+
+      - name: Cross-compile stripped static binaries for all OpenWrt architectures
+        working-directory: openwrt-agent
+        env:
+          REL_VERSION: ${{ needs.build-android-apk.outputs.version }}
+        run: |
+          mkdir -p ../release-output-openwrt
+          LDFLAGS="-s -w -X main.Version=${REL_VERSION}"
+
+          # ARMv7 (Qualcomm ipq40xx / ipq806x / MediaTek mt7623 / Armada)
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="${LDFLAGS}" \
+            -o ../release-output-openwrt/mossad-agent-linux-armv7 ./cmd/mossad-agent
+
+          # ARMv5/v6 (Kirkwood / older ARM)
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=5 go build -trimpath -ldflags="${LDFLAGS}" \
+            -o ../release-output-openwrt/mossad-agent-linux-armv5 ./cmd/mossad-agent
+
+          # ARM64 / aarch64 (Filogic mt7981 / mt7986 / ipq807x / RPi4)
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" \
+            -o ../release-output-openwrt/mossad-agent-linux-arm64 ./cmd/mossad-agent
+
+          # MIPS Little-Endian softfloat (ramips mt7620 / mt7621 / mt76x8)
+          CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -trimpath -ldflags="${LDFLAGS}" \
+            -o ../release-output-openwrt/mossad-agent-linux-mipsle ./cmd/mossad-agent
+
+          # MIPS Big-Endian softfloat (ath79 / ar71xx / lantiq)
+          CGO_ENABLED=0 GOOS=linux GOARCH=mips GOMIPS=softfloat go build -trimpath -ldflags="${LDFLAGS}" \
+            -o ../release-output-openwrt/mossad-agent-linux-mips ./cmd/mossad-agent
+
+          # x86_64 (OpenWrt x86 / Mini-PC / VM)
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" \
+            -o ../release-output-openwrt/mossad-agent-linux-amd64 ./cmd/mossad-agent
+
+          cp scripts/install-openwrt.sh ../release-output-openwrt/install-openwrt.sh
+          chmod +x ../release-output-openwrt/install-openwrt.sh
+          (cd ../release-output-openwrt && sha256sum mossad-agent-linux-* install-openwrt.sh > SHA256SUMS-openwrt.txt)
+          ls -lh ../release-output-openwrt/
+
+      - name: Upload OpenWrt Agent workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mossad-Net-OpenWrt-Agent
+          path: release-output-openwrt/*
+          retention-days: 30
+
   publish-release:
-    needs: [build-android-apk, build-windows-exe]
+    needs: [build-android-apk, build-windows-exe, build-openwrt-agent]
     runs-on: ubuntu-latest
 
     steps:
@@ -247,6 +310,12 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: Mossad-Net-Windows-EXE
+          path: release-assets
+
+      - name: Download OpenWrt Agent artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: Mossad-Net-OpenWrt-Agent
           path: release-assets
 
       - name: Generate latest-update.json manifest for automatic in-app updates
@@ -269,19 +338,20 @@ jobs:
             "apkUrl": "https://github.com/${GH_REPO}/releases/download/${REL_TAG}/Mossad-Net.apk",
             "exeUrl": "https://github.com/${GH_REPO}/releases/download/${REL_TAG}/Mossad-Net-Win7-32bit-Setup.exe",
             "portableExeUrl": "https://github.com/${GH_REPO}/releases/download/${REL_TAG}/Mossad-Net-Win7-32bit-Portable.exe",
+            "openwrtInstallerUrl": "https://github.com/${GH_REPO}/releases/download/${REL_TAG}/install-openwrt.sh",
             "publishedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           }
           EOF
           cat release-assets/latest-update.json
           ls -lh release-assets/
 
-      - name: Publish unified GitHub Release (Android APK + Windows 7 32-bit/64-bit EXE)
+      - name: Publish unified GitHub Release (Android APK + Windows EXE + OpenWrt 24/7 Server)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.build-android-apk.outputs.tag }}
           name: Mossad Net ${{ needs.build-android-apk.outputs.tag }}
           body: |
-            ## Mossad Net — نسخة الموبايل (Android) ونسخة الكمبيوتر (Windows)
+            ## Mossad Net — نسخة الموبايل (Android) + الكمبيوتر (Windows) + سيرفر OpenWrt (24/7)
 
             ### 1) نسخة الأندرويد (الموبايل):
             - **`Mossad-Net.apk`** — ملف Release موقّع ببصمة ثابتة لتحديث التطبيق مباشرة فوق النسخة السابقة بدون فقدان البيانات.
@@ -292,7 +362,14 @@ jobs:
             ### 2) نسخة الكمبيوتر (Windows 7 / 8 / 10 / 11 — يعمل على 32-bit و 64-bit):
             - **`Mossad-Net-Win7-32bit-Setup.exe`** — مثبّت كامل للكمبيوتر مع اختصار على سطح المكتب وقائمة ابدأ وتحديث مباشر فوق النسخة السابقة.
             - **`Mossad-Net-Win7-32bit-Portable.exe`** — نسخة محمولة تعمل بضغطة مزدوجة مباشرة بدون تثبيت.
-            - تعمل نسخة الكمبيوتر باتصال مباشر بشبكتك المحلية (الميكروتيك، اليوزر مانجر، واكتشاف الأجهزة) بدون الحاجة لأي برنامج إضافي أو جهاز وسيط.
+
+            ### 3) إضافة سيرفر OpenWrt التلقائي (24/7 بدون كمبيوتر — متوافق مع Tailscale):
+            - تدعم معماريات: `armv7` (`ipq40xx`)، `arm64`، `armv5`، `mipsle`، `mips`، `amd64`.
+            - للتثبيت بأمر واحد داخل SSH الأكسس:
+              ```sh
+              sh -c "$(wget -qO- https://github.com/${{ github.repository }}/releases/latest/download/install-openwrt.sh || uclient-fetch -qO- https://github.com/${{ github.repository }}/releases/latest/download/install-openwrt.sh)"
+              ```
+            - بعد التثبيت افتح `http://<IP-الأكسس>:8099` من متصفح الموبايل (محلياً أو عبر Tailscale) لإدخال حساب الأدمن وسحب بيانات الميكروتيك بضغطة واحدة.
           files: release-assets/*
           fail_on_unmatched_files: true
           make_latest: true
