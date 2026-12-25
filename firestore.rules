@@ -27,15 +27,18 @@ rules_version = '2';
 //
 // Collections: deviceState/{deviceId}, metrics/{deviceId}/points/{ts}, clients/{clientId},
 //              alerts/{alertId}, backups/{backupId}, agentStatus/{agentId}
-//   - Agent-only writes via Admin SDK; authorized admin/collector/viewer read
+//   - Verified/bootstrapped admin & OpenWrt 24/7 LAN Agent schema-validated writes (Admin SDK or Firebase Auth REST);
+//     authorized admin/collector/viewer read
 //
 // Collection: commands/{commandId}
-//   - type: string (required, enum)
-//   - deviceId: string (required, must reference existing devices/{deviceId})
-//   - params: map (required, <= 12 keys, allowlisted typed keys only)
-//   - status: string (required, 'pending' on client create; no 'result' allowed on create)
-//   - requestedBy: string (required, == request.auth.uid)
-//   - createdAt: timestamp (required, == request.time)
+//   - type: string (required, immutable, enum)
+//   - deviceId: string (required, immutable, must reference existing devices/{deviceId} on create)
+//   - params: map (required, immutable, <= 12 keys, allowlisted typed keys only)
+//   - status: string (required, 'pending' on client create; admin/agent update in ['pending', 'running', 'done', 'failed'])
+//   - result: string (optional, forbidden on create, <= 500 on admin/agent update)
+//   - requestedBy: string (required, immutable, == request.auth.uid on create)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - updatedAt: timestamp | ISO string (optional, <= 64 on admin/agent update)
 //
 // Collection: settings/main, topology/main
 //   - Operational thresholds and topology coordinates (verified admin write, admin/collector/viewer read)
@@ -495,6 +498,109 @@ service cloud.firestore {
         && (data.updatedAt == request.time || (data.updatedAt is string && data.updatedAt.size() >= 1 && data.updatedAt.size() <= 64));
     }
 
+    function isValidDeviceState(data, deviceId) {
+      return data.keys().hasAll(['deviceId', 'status', 'latencyMs', 'packetLoss', 'rxBps', 'txBps', 'clientsOnline', 'lastSeen', 'since'])
+        && data.keys().hasOnly(['deviceId', 'status', 'latencyMs', 'packetLoss', 'cpu', 'memPct', 'temp', 'uptimeSec', 'rxBps', 'txBps', 'signalDbm', 'noiseDbm', 'ccq', 'clientsOnline', 'lastSeen', 'since'])
+        && data.deviceId is string && data.deviceId == deviceId && isValidId(data.deviceId)
+        && data.status is string && data.status in ['up', 'down', 'unknown']
+        && data.latencyMs is number && data.latencyMs >= 0 && data.latencyMs <= 60000
+        && data.packetLoss is number && data.packetLoss >= 0 && data.packetLoss <= 100
+        && (!('cpu' in data) || data.cpu == null || data.cpu is number)
+        && (!('memPct' in data) || data.memPct == null || data.memPct is number)
+        && (!('temp' in data) || data.temp == null || data.temp is number)
+        && (!('uptimeSec' in data) || data.uptimeSec == null || data.uptimeSec is number)
+        && data.rxBps is number && data.rxBps >= 0
+        && data.txBps is number && data.txBps >= 0
+        && (!('signalDbm' in data) || data.signalDbm == null || data.signalDbm is number)
+        && (!('noiseDbm' in data) || data.noiseDbm == null || data.noiseDbm is number)
+        && (!('ccq' in data) || data.ccq == null || data.ccq is number)
+        && data.clientsOnline is number && data.clientsOnline >= 0 && data.clientsOnline <= 100000
+        && isValidDateOrTimestamp(data.lastSeen)
+        && isValidDateOrTimestamp(data.since);
+    }
+
+    function isValidMetricPoint(data) {
+      return data.keys().hasAll(['ts', 'latencyMs', 'rxBps', 'txBps'])
+        && data.keys().hasOnly(['ts', 'latencyMs', 'packetLoss', 'cpu', 'memPct', 'rxBps', 'txBps', 'downsampled'])
+        && data.ts is number && data.ts > 0
+        && data.latencyMs is number && data.latencyMs >= 0
+        && (!('packetLoss' in data) || data.packetLoss == null || data.packetLoss is number)
+        && (!('cpu' in data) || data.cpu == null || data.cpu is number)
+        && (!('memPct' in data) || data.memPct == null || data.memPct is number)
+        && data.rxBps is number && data.rxBps >= 0
+        && data.txBps is number && data.txBps >= 0
+        && (!('downsampled' in data) || data.downsampled is bool);
+    }
+
+    function isValidNetworkClient(data) {
+      return data.keys().hasAll(['deviceId', 'name', 'kind', 'ip', 'mac', 'profile', 'uptime', 'online', 'disabled', 'rxBytes', 'txBytes', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'deviceId', 'name', 'kind', 'ip', 'mac', 'profile', 'uptime', 'signalDbm', 'ccq', 'online', 'disabled', 'rxBytes', 'txBytes', 'updatedAt'])
+        && (!('id' in data) || (data.id is string && data.id.size() <= 128))
+        && isValidId(data.deviceId)
+        && data.name is string && data.name.size() <= 128
+        && data.kind is string && data.kind in ['pppoe', 'hotspot', 'wireless']
+        && data.ip is string && data.ip.size() <= 45
+        && data.mac is string && data.mac.size() <= 32
+        && data.profile is string && data.profile.size() <= 80
+        && data.uptime is string && data.uptime.size() <= 64
+        && (!('signalDbm' in data) || data.signalDbm == null || data.signalDbm is number)
+        && (!('ccq' in data) || data.ccq == null || data.ccq is number)
+        && data.online is bool
+        && data.disabled is bool
+        && data.rxBytes is number && data.rxBytes >= 0
+        && data.txBytes is number && data.txBytes >= 0
+        && isValidDateOrTimestamp(data.updatedAt);
+    }
+
+    function isValidNetworkAlert(data) {
+      return data.keys().hasAll(['ts', 'deviceId', 'level', 'kind', 'message'])
+        && data.keys().hasOnly(['ts', 'deviceId', 'deviceName', 'site', 'level', 'kind', 'message', 'resolvedAt'])
+        && isValidDateOrTimestamp(data.ts)
+        && isValidId(data.deviceId)
+        && (!('deviceName' in data) || (data.deviceName is string && data.deviceName.size() <= 100))
+        && (!('site' in data) || (data.site is string && data.site.size() <= 80))
+        && data.level is string && data.level in ['info', 'warning', 'critical']
+        && data.kind is string && data.kind.size() >= 1 && data.kind.size() <= 64
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 500
+        && (!('resolvedAt' in data) || data.resolvedAt == null || isValidOptionalDateOrTimestamp(data.resolvedAt));
+    }
+
+    function isValidCommandUpdate(data) {
+      return data.keys().hasAll(['type', 'deviceId', 'params', 'status', 'requestedBy', 'createdAt'])
+        && data.keys().hasOnly(['type', 'deviceId', 'params', 'status', 'result', 'requestedBy', 'createdAt', 'updatedAt'])
+        && data.status is string && data.status in ['pending', 'running', 'done', 'failed']
+        && (!('result' in data) || (data.result is string && data.result.size() <= 500))
+        && (!('updatedAt' in data) || data.updatedAt == request.time || isValidOptionalDateOrTimestamp(data.updatedAt));
+    }
+
+    function isValidBackupRecord(data) {
+      return data.keys().hasAll(['deviceId', 'ts', 'filename', 'kind', 'sizeBytes'])
+        && data.keys().hasOnly(['deviceId', 'deviceName', 'ts', 'filename', 'kind', 'sizeBytes'])
+        && isValidId(data.deviceId)
+        && (!('deviceName' in data) || (data.deviceName is string && data.deviceName.size() <= 100))
+        && isValidDateOrTimestamp(data.ts)
+        && data.filename is string && data.filename.size() >= 1 && data.filename.size() <= 180
+        && data.kind is string && data.kind in ['export', 'binary']
+        && data.sizeBytes is number && data.sizeBytes >= 0;
+    }
+
+    function isValidAgentStatus(data, agentId) {
+      return data.keys().hasAll(['agentId', 'hostname', 'version', 'mode', 'paused', 'devicesMonitored', 'lastHeartbeat'])
+        && data.keys().hasOnly(['agentId', 'hostname', 'version', 'mode', 'paused', 'devicesMonitored', 'lastHeartbeat', 'platform', 'arch', 'memoryUsedBytes', 'lastPortalSyncAt', 'instantRepliesCount'])
+        && data.agentId is string && data.agentId == agentId && isValidId(data.agentId)
+        && data.hostname is string && data.hostname.size() >= 1 && data.hostname.size() <= 120
+        && data.version is string && data.version.size() >= 1 && data.version.size() <= 32
+        && data.mode is string && data.mode in ['live', 'demo']
+        && data.paused is bool
+        && data.devicesMonitored is number && data.devicesMonitored >= 0 && data.devicesMonitored <= 5000
+        && isValidDateOrTimestamp(data.lastHeartbeat)
+        && (!('platform' in data) || (data.platform is string && data.platform.size() <= 48))
+        && (!('arch' in data) || (data.arch is string && data.arch.size() <= 32))
+        && (!('memoryUsedBytes' in data) || (data.memoryUsedBytes is number && data.memoryUsedBytes >= 0))
+        && (!('lastPortalSyncAt' in data) || (data.lastPortalSyncAt is string && data.lastPortalSyncAt.size() <= 64))
+        && (!('instantRepliesCount' in data) || (data.instantRepliesCount is number && data.instantRepliesCount >= 0));
+    }
+
     // --- Collection Rules ---
 
     // Admin Invites (Admin-managed allowlist for additional Firebase admin accounts sharing the same network)
@@ -551,14 +657,17 @@ service cloud.firestore {
       allow delete: if isValidId(deviceId) && isAdmin();
     }
 
-    // DeviceState (Agent-only writes; admin/viewer read)
+    // DeviceState (Admin/OpenWrt 24/7 LAN Agent schema-validated writes; admin/collector/viewer read)
     match /deviceState/{deviceId} {
       allow get: if isValidId(deviceId) && isAuthorizedReader();
       allow list: if isAuthorizedReader();
-      allow write: if false;
+      allow create: if isSignedIn() && isValidId(deviceId) && isAdmin() && isValidDeviceState(incoming(), deviceId);
+      allow update: if isSignedIn() && isValidId(deviceId) && isAdmin() && isValidDeviceState(incoming(), deviceId)
+        && incoming().deviceId == existing().deviceId;
+      allow delete: if isSignedIn() && isValidId(deviceId) && isAdmin();
     }
 
-    // Metrics subcollection (Agent-only writes; admin/viewer read)
+    // Metrics subcollection (Admin/OpenWrt 24/7 LAN Agent schema-validated writes; admin/collector/viewer read)
     match /metrics/{deviceId} {
       allow read, write: if false;
       match /points/{ts} {
@@ -566,25 +675,31 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/devices/$(deviceId));
         allow list: if isValidId(deviceId) && isAuthorizedReader()
           && exists(/databases/$(database)/documents/devices/$(deviceId));
-        allow write: if false;
+        allow create: if isSignedIn() && isValidId(deviceId) && isValidId(ts) && isAdmin() && isValidMetricPoint(incoming());
+        allow update: if isSignedIn() && isValidId(deviceId) && isValidId(ts) && isAdmin() && isValidMetricPoint(incoming());
+        allow delete: if isSignedIn() && isValidId(deviceId) && isValidId(ts) && isAdmin();
       }
     }
 
-    // Clients (Agent-only writes; admin/viewer read)
+    // Clients (Admin/OpenWrt 24/7 LAN Agent schema-validated writes; admin/collector/viewer read)
     match /clients/{clientId} {
       allow get: if isValidId(clientId) && isAuthorizedReader();
       allow list: if isAuthorizedReader();
-      allow write: if false;
+      allow create: if isSignedIn() && isValidId(clientId) && isAdmin() && isValidNetworkClient(incoming());
+      allow update: if isSignedIn() && isValidId(clientId) && isAdmin() && isValidNetworkClient(incoming());
+      allow delete: if isSignedIn() && isValidId(clientId) && isAdmin();
     }
 
-    // Alerts (Agent-only writes; admin/viewer read)
+    // Alerts (Admin/OpenWrt 24/7 LAN Agent schema-validated writes; admin/collector/viewer read)
     match /alerts/{alertId} {
       allow get: if isValidId(alertId) && isAuthorizedReader();
       allow list: if isAuthorizedReader();
-      allow write: if false;
+      allow create: if isSignedIn() && isValidId(alertId) && isAdmin() && isValidNetworkAlert(incoming());
+      allow update: if isSignedIn() && isValidId(alertId) && isAdmin() && isValidNetworkAlert(incoming());
+      allow delete: if isSignedIn() && isValidId(alertId) && isAdmin();
     }
 
-    // Commands (Admin creates pending commands referencing real devices; Agent updates execution status)
+    // Commands (Admin creates pending commands referencing real devices; Admin/OpenWrt Agent updates execution status)
     match /commands/{commandId} {
       allow get: if isValidId(commandId) && isAuthorizedReader();
       allow list: if isAuthorizedReader();
@@ -592,14 +707,24 @@ service cloud.firestore {
         && !('result' in incoming())
         && isAdmin()
         && exists(/databases/$(database)/documents/devices/$(incoming().deviceId));
-      allow update, delete: if false;
+      allow update: if isSignedIn() && isValidId(commandId) && isAdmin()
+        && isValidCommandUpdate(incoming())
+        && incoming().type == existing().type
+        && incoming().deviceId == existing().deviceId
+        && incoming().params == existing().params
+        && incoming().requestedBy == existing().requestedBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'result', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(commandId) && isAdmin();
     }
 
-    // Backups metadata (Agent-only writes; admin/viewer read)
+    // Backups metadata (Admin/OpenWrt 24/7 LAN Agent schema-validated writes; admin/collector/viewer read)
     match /backups/{backupId} {
       allow get: if isValidId(backupId) && isAuthorizedReader();
       allow list: if isAuthorizedReader();
-      allow write: if false;
+      allow create: if isSignedIn() && isValidId(backupId) && isAdmin() && isValidBackupRecord(incoming());
+      allow update: if isSignedIn() && isValidId(backupId) && isAdmin() && isValidBackupRecord(incoming());
+      allow delete: if isSignedIn() && isValidId(backupId) && isAdmin();
     }
 
     // Global Settings (only docId == 'main'; admin writes, admin/viewer reads)
@@ -630,11 +755,14 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Agent Heartbeat (Agent-only writes; admin/viewer read)
+    // Agent Heartbeat (Admin/OpenWrt 24/7 LAN Agent schema-validated writes; admin/collector/viewer read)
     match /agentStatus/{agentId} {
       allow get: if isValidId(agentId) && isAuthorizedReader();
       allow list: if isAuthorizedReader();
-      allow write: if false;
+      allow create: if isSignedIn() && isValidId(agentId) && isAdmin() && isValidAgentStatus(incoming(), agentId);
+      allow update: if isSignedIn() && isValidId(agentId) && isAdmin() && isValidAgentStatus(incoming(), agentId)
+        && incoming().agentId == existing().agentId;
+      allow delete: if isSignedIn() && isValidId(agentId) && isAdmin();
     }
 
     // Customer Portal Settings (Admin-only read & write; docId == 'main')
