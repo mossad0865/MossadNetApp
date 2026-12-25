@@ -51,10 +51,13 @@ rules_version = '2';
 //
 // Collection: portalProfiles/{accessKey}
 //   - Subscriber status snapshot keyed by 48-char hex SHA-256 accessKey (NO plaintext umPassword)
-//   - Optional GPS coordinates (lat/lng); enabled profiles readable by key holder; admin-only list/write
+//   - Optional GPS coordinates (lat/lng) and customerPaused flag; enabled profiles readable by key holder; admin-only list/write
 //
 // Collection: portalRefreshRequests/{accessKey}
 //   - On-demand refresh request per enabled portal profile
+//
+// Collection: portalControlRequests/{accessKey}
+//   - Customer self-service package pause/resume request per enabled portal profile (pause requires active status; resume requires customerPaused == true)
 //
 // Collection: appConfig/updates
 //   - Public get for pre-login version gate; verified admin write; HTTPS-only download URLs
@@ -297,7 +300,7 @@ service cloud.firestore {
 
     function isValidPortalProfile(data, accessKey) {
       return data.keys().hasAll(['accessKey', 'customerId', 'fullName', 'umUsername', 'portalUrl', 'status', 'online', 'enabled', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'lastSyncedAt'])
-        && data.keys().hasOnly(['accessKey', 'customerId', 'phone', 'fullName', 'location', 'comment', 'umUsername', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'lat', 'lng', 'lastSyncedAt', 'updatedAt'])
+        && data.keys().hasOnly(['accessKey', 'customerId', 'phone', 'fullName', 'location', 'comment', 'umUsername', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'customerPaused', 'lat', 'lng', 'lastSyncedAt', 'updatedAt'])
         && data.accessKey is string && data.accessKey == accessKey && isValidPortalKey(data.accessKey)
         && data.customerId is string && isValidId(data.customerId)
         && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
@@ -323,6 +326,7 @@ service cloud.firestore {
         && (!('framedIp' in data) || (data.framedIp is string && data.framedIp.size() <= 45))
         && (!('portalPasswordHint' in data) || (data.portalPasswordHint is string && data.portalPasswordHint.size() <= 32))
         && data.enabled is bool
+        && (!('customerPaused' in data) || data.customerPaused is bool)
         && (!('lat' in data) || isValidLat(data.lat))
         && (!('lng' in data) || isValidLng(data.lng))
         && data.lastSyncedAt is string && data.lastSyncedAt.size() >= 1 && data.lastSyncedAt.size() <= 64
@@ -338,6 +342,27 @@ service cloud.firestore {
         && data.requestedAt is timestamp
         && (!('completedAt' in data) || data.completedAt is timestamp)
         && (!('note' in data) || (data.note is string && data.note.size() <= 200));
+    }
+
+    function isValidPortalControlRequest(data, accessKey) {
+      return data.keys().hasAll(['accessKey', 'umUsername', 'action', 'status', 'requestedAt'])
+        && data.keys().hasOnly(['accessKey', 'umUsername', 'action', 'status', 'requestedAt', 'completedAt', 'note'])
+        && data.accessKey is string && data.accessKey == accessKey && isValidPortalKey(data.accessKey)
+        && data.umUsername is string && data.umUsername.size() >= 1 && data.umUsername.size() <= 80
+        && data.action is string && data.action in ['pause', 'resume']
+        && data.status is string && data.status in ['pending', 'processing', 'done', 'failed']
+        && data.requestedAt is timestamp
+        && (!('completedAt' in data) || data.completedAt is timestamp)
+        && (!('note' in data) || (data.note is string && data.note.size() <= 240));
+    }
+
+    function canCustomerSubmitControlAction(accessKey, action) {
+      return exists(/databases/$(database)/documents/portalProfiles/$(accessKey))
+        && get(/databases/$(database)/documents/portalProfiles/$(accessKey)).data.enabled == true
+        && (
+          (action == 'pause' && get(/databases/$(database)/documents/portalProfiles/$(accessKey)).data.status == 'active')
+          || (action == 'resume' && 'customerPaused' in get(/databases/$(database)/documents/portalProfiles/$(accessKey)).data && get(/databases/$(database)/documents/portalProfiles/$(accessKey)).data.customerPaused == true)
+        );
     }
 
     function isValidAdminInvite(data, email) {
@@ -586,7 +611,7 @@ service cloud.firestore {
 
     function isValidAgentStatus(data, agentId) {
       return data.keys().hasAll(['agentId', 'hostname', 'version', 'mode', 'paused', 'devicesMonitored', 'lastHeartbeat'])
-        && data.keys().hasOnly(['agentId', 'hostname', 'version', 'mode', 'paused', 'devicesMonitored', 'lastHeartbeat', 'platform', 'arch', 'memoryUsedBytes', 'lastPortalSyncAt', 'instantRepliesCount'])
+        && data.keys().hasOnly(['agentId', 'hostname', 'version', 'mode', 'paused', 'devicesMonitored', 'lastHeartbeat', 'platform', 'arch', 'memoryUsedBytes', 'lastPortalSyncAt', 'instantRepliesCount', 'controlActionsCount'])
         && data.agentId is string && data.agentId == agentId && isValidId(data.agentId)
         && data.hostname is string && data.hostname.size() >= 1 && data.hostname.size() <= 120
         && data.version is string && data.version.size() >= 1 && data.version.size() <= 32
@@ -598,7 +623,8 @@ service cloud.firestore {
         && (!('arch' in data) || (data.arch is string && data.arch.size() <= 32))
         && (!('memoryUsedBytes' in data) || (data.memoryUsedBytes is number && data.memoryUsedBytes >= 0))
         && (!('lastPortalSyncAt' in data) || (data.lastPortalSyncAt is string && data.lastPortalSyncAt.size() <= 64))
-        && (!('instantRepliesCount' in data) || (data.instantRepliesCount is number && data.instantRepliesCount >= 0));
+        && (!('instantRepliesCount' in data) || (data.instantRepliesCount is number && data.instantRepliesCount >= 0))
+        && (!('controlActionsCount' in data) || (data.controlActionsCount is number && data.controlActionsCount >= 0));
     }
 
     // --- Collection Rules ---
@@ -783,7 +809,7 @@ service cloud.firestore {
       allow update: if isSignedIn() && isValidPortalKey(accessKey) && isValidPortalProfile(incoming(), accessKey) && isAdmin()
         && !('umPassword' in incoming())
         && incoming().accessKey == existing().accessKey
-        && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'phone', 'fullName', 'location', 'comment', 'umUsername', 'umPassword', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'lat', 'lng', 'lastSyncedAt', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'phone', 'fullName', 'location', 'comment', 'umUsername', 'umPassword', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'customerPaused', 'lat', 'lng', 'lastSyncedAt', 'updatedAt']);
       allow delete: if isValidPortalKey(accessKey) && isAdmin();
     }
 
@@ -830,6 +856,56 @@ service cloud.firestore {
           )
         );
       allow delete: if isValidPortalKey(accessKey) && isAdmin();
+    }
+
+    // Customer Self-Service Package Pause/Resume Orders (1 doc per enabled customer; pause requires active status, resume requires customerPaused == true so admin-suspended accounts cannot self-enable)
+    match /portalControlRequests/{accessKey} {
+      allow get: if isValidPortalKey(accessKey) && (
+        isAdmin() ||
+        (
+          exists(/databases/$(database)/documents/portalProfiles/$(accessKey))
+          && get(/databases/$(database)/documents/portalProfiles/$(accessKey)).data.enabled == true
+        )
+      );
+      allow list: if isAdmin();
+      allow create: if isValidPortalKey(accessKey)
+        && isValidPortalControlRequest(incoming(), accessKey)
+        && (
+          (isSignedIn() && isAdmin()) ||
+          (
+            incoming().status == 'pending'
+            && incoming().requestedAt == request.time
+            && !('completedAt' in incoming())
+            && canCustomerSubmitControlAction(accessKey, incoming().action)
+            && incoming().umUsername == get(/databases/$(database)/documents/portalProfiles/$(accessKey)).data.umUsername
+          )
+        );
+      allow update: if isValidPortalKey(accessKey)
+        && isValidPortalControlRequest(incoming(), accessKey)
+        && incoming().accessKey == existing().accessKey
+        && (
+          (
+            isSignedIn() && isAdmin()
+            && incoming().umUsername == existing().umUsername
+            && incoming().action == existing().action
+            && incoming().requestedAt == existing().requestedAt
+            && (
+              !('completedAt' in incoming())
+              || incoming().completedAt == request.time
+              || ('completedAt' in existing() && incoming().completedAt == existing().completedAt)
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'completedAt', 'note'])
+          ) || (
+            incoming().status == 'pending'
+            && incoming().requestedAt == request.time
+            && (!('completedAt' in incoming()) || ('completedAt' in existing() && incoming().completedAt == existing().completedAt))
+            && (!('note' in incoming()) || ('note' in existing() && incoming().note == existing().note))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['umUsername', 'action', 'status', 'requestedAt', 'note', 'completedAt'])
+            && canCustomerSubmitControlAction(accessKey, incoming().action)
+            && incoming().umUsername == get(/databases/$(database)/documents/portalProfiles/$(accessKey)).data.umUsername
+          )
+        );
+      allow delete: if isValidPortalKey(accessKey) && isSignedIn() && isAdmin();
     }
 
     // App Auto-Update & Minimum Version Enforcement Policy (public get for pre-login version gate; admin-only write)

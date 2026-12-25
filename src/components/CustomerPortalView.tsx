@@ -10,16 +10,19 @@ import {
   Copy,
   CreditCard,
   Download,
-  ExternalLink,
   Eye,
   EyeOff,
   Gauge,
   Headphones,
+  Loader2,
   LogOut,
   MapPin,
   Moon,
   Package,
+  PauseCircle,
   Phone,
+  PlayCircle,
+  Power,
   Radio,
   RefreshCw,
   Send,
@@ -31,7 +34,6 @@ import {
 } from 'lucide-react';
 import { useNetWatch } from '../context/NetWatchContext';
 import { useWispOps } from '../context/WispOpsContext';
-import { sanitizePortalUrl } from '../lib/customerPortal';
 import {
   CUSTOMER_REFRESH_INTERVAL_OPTIONS,
   formatCountdownArabic,
@@ -59,8 +61,10 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
   const {
     customerProfile,
     customerRefreshOrder,
+    customerControlOrder,
     portalConfig,
     requestCustomerRefresh,
+    requestCustomerPackageToggle,
     logout,
   } = useNetWatch();
 
@@ -77,7 +81,9 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
   const [liveNote, setLiveNote] = useState<string | null>(null);
   const [showCreds, setShowCreds] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
-  const autoLoginFormRef = useRef<HTMLFormElement | null>(null);
+  const [toggleBusy, setToggleBusy] = useState(false);
+  const [toggleTone, setToggleTone] = useState<'idle' | 'pending' | 'ok' | 'err'>('idle');
+  const [toggleNote, setToggleNote] = useState<string | null>(null);
 
   // Customer Renewal & Support Ticket forms
   const [renewOpen, setRenewOpen] = useState(false);
@@ -226,6 +232,42 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
     return () => window.clearTimeout(timeoutId);
   }, [liveStatus]);
 
+  // Reflect real-time package pause/resume order completion pushed from Firebase / OpenWrt 24/7 server
+  useEffect(() => {
+    if (customerControlOrder.status === 'done') {
+      setToggleBusy(false);
+      setToggleTone('ok');
+      setToggleNote(
+        customerControlOrder.note ||
+          (customerControlOrder.action === 'pause'
+            ? 'تم إيقاف الباقة مؤقتاً وفصل الجلسة النشطة فوراً.'
+            : 'تم تشغيل الباقة بنجاح والإنترنت جاهز للعمل الآن.')
+      );
+    } else if (customerControlOrder.status === 'processing') {
+      setToggleTone('pending');
+      setToggleNote(customerControlOrder.note || 'جاري تنفيذ الأمر مباشرة على الميكروتيك الآن...');
+    } else if (customerControlOrder.status === 'pending') {
+      setToggleTone('pending');
+      setToggleNote((prev) => prev || 'تم إرسال الأمر للسيرفر — جاري التنفيذ على الميكروتيك...');
+    } else if (customerControlOrder.status === 'failed') {
+      setToggleBusy(false);
+      setToggleTone('err');
+      setToggleNote(customerControlOrder.note || 'تعذر تنفيذ الأمر على الميكروتيك حالياً.');
+    }
+  }, [customerControlOrder]);
+
+  useEffect(() => {
+    if (toggleTone !== 'pending') return;
+    const id = window.setTimeout(() => {
+      setToggleBusy(false);
+      setToggleTone('err');
+      setToggleNote(
+        'الأمر مسجل في السحابة بانتظار رد سيرفر OpenWrt أو جهاز الإدارة على الشبكة (تأكد من تحديث إضافة الأكسس).'
+      );
+    }, 22_000);
+    return () => window.clearTimeout(id);
+  }, [toggleTone]);
+
   // Initial background sync once customer logs in
   const initialSyncedKeyRef = useRef<string | null>(null);
   useEffect(() => {
@@ -293,7 +335,6 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
       ? 'Mossad Net'
       : customerProfile.wispName;
 
-  const safePortalUrl = sanitizePortalUrl(customerProfile.portalUrl);
   const totalUsed = customerProfile.downloadUsed + customerProfile.uploadUsed;
   const hasLimit = customerProfile.transferLimit > 0;
   const remainingBytes = hasLimit
@@ -316,20 +357,52 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
     }
   };
 
-  const handleAutoOpenPortal = () => {
-    if (autoLoginFormRef.current) {
-      autoLoginFormRef.current.submit();
-    }
-  };
-
   const supportPhone = customerProfile.supportPhone || '';
   const cleanSupportDigits = supportPhone.replace(/[^\d]/g, '');
   const whatsappUrl = cleanSupportDigits
     ? `https://wa.me/${cleanSupportDigits.startsWith('0') ? `2${cleanSupportDigits}` : cleanSupportDigits}`
     : null;
 
-  const isDisabled = customerProfile.status === 'disabled' || !customerProfile.enabled;
+  const isCustomerPaused =
+    customerProfile.status === 'disabled' && Boolean(customerProfile.customerPaused);
+  const isAdminDisabled =
+    (customerProfile.status === 'disabled' && !customerProfile.customerPaused) ||
+    !customerProfile.enabled;
+  const isDisabled = isCustomerPaused || isAdminDisabled;
   const isExpired = customerProfile.status === 'expired';
+  const isControlInFlight =
+    toggleBusy ||
+    customerControlOrder.status === 'pending' ||
+    customerControlOrder.status === 'processing';
+
+  const handleTogglePackage = async (nextAction: 'pause' | 'resume') => {
+    if (isControlInFlight) return;
+    setToggleBusy(true);
+    setToggleTone('pending');
+    setToggleNote(
+      nextAction === 'pause'
+        ? 'جاري إرسال أمر إيقاف الباقة وفصل الجلسة المفتوحة إلى السيرفر...'
+        : 'جاري إرسال أمر تشغيل الباقة إلى السيرفر...'
+    );
+    try {
+      const res = await requestCustomerPackageToggle(nextAction);
+      if (!res.ok) {
+        setToggleBusy(false);
+        setToggleTone('err');
+        setToggleNote(res.message);
+      } else if (res.source === 'demo') {
+        setToggleBusy(false);
+        setToggleTone('ok');
+        setToggleNote(res.message);
+      } else {
+        setToggleNote(res.message);
+      }
+    } catch {
+      setToggleBusy(false);
+      setToggleTone('err');
+      setToggleNote('تعذر الاتصال بالسحابة حالياً — حاول مرة أخرى.');
+    }
+  };
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100" dir="rtl">
@@ -417,23 +490,27 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                 </h1>
                 <span
                   className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-bold ${
-                    isDisabled
-                      ? 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300'
-                      : isExpired
-                        ? 'bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300'
-                        : customerProfile.online
-                          ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
-                          : 'bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300'
+                    isCustomerPaused
+                      ? 'bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300'
+                      : isDisabled
+                        ? 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300'
+                        : isExpired
+                          ? 'bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300'
+                          : customerProfile.online
+                            ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300'
                   }`}
                 >
                   <Wifi className="w-3 h-3" />
-                  {isDisabled
-                    ? 'الحساب موقوف'
-                    : isExpired
-                      ? 'الاشتراك منتهي'
-                      : customerProfile.online
-                        ? 'متصل الآن'
-                        : 'اشتراك فعّال'}
+                  {isCustomerPaused
+                    ? 'متوقف مؤقتاً بواسطتك'
+                    : isDisabled
+                      ? 'الحساب موقوف من الإدارة'
+                      : isExpired
+                        ? 'الاشتراك منتهي'
+                        : customerProfile.online
+                          ? 'متصل الآن'
+                          : 'اشتراك فعّال'}
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
@@ -925,52 +1002,88 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
           </div>
         </section>
 
-        {/* Direct Auto-Login to 10.10.10.1/user */}
-        <section className="rounded-2xl border border-sky-500/30 bg-sky-500/5 dark:bg-sky-950/20 p-5 sm:p-6 space-y-4">
+        {/* Remote Package Pause / Resume Controls + Router Account Credentials */}
+        <section
+          className={`rounded-2xl border p-5 sm:p-6 space-y-4 ${
+            isCustomerPaused
+              ? 'border-amber-500/40 bg-amber-500/5 dark:bg-amber-950/20'
+              : 'border-sky-500/30 bg-sky-500/5 dark:bg-sky-950/20'
+          }`}
+        >
           <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="space-y-1">
+            <div className="space-y-1 max-w-lg">
               <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <ExternalLink className="w-5 h-5 text-sky-500" />
-                صفحة المشترك المباشرة على الراوتر
+                <Power
+                  className={`w-5 h-5 ${
+                    isCustomerPaused ? 'text-amber-500' : 'text-emerald-500'
+                  }`}
+                />
+                التحكم في الباقة عن بُعد (تشغيل / إيقاف الإنترنت)
               </h2>
-              <p className="text-xs text-slate-600 dark:text-slate-300">
-                افتح صفحة{' '}
-                <span dir="ltr" className="font-mono-num font-bold text-sky-700 dark:text-sky-300">
-                  {safePortalUrl}
-                </span>{' '}
-                مباشرة مع إدخال اسم المستخدم وكلمة المرور تلقائياً دون كتابة شيء.
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                {isCustomerPaused
+                  ? 'الباقة متوقفة حالياً بطلبك وتم فصل الجلسة المفتوحة في المنزل — اضغط «تشغيل الباقة» في أي وقت لإعادة تفعيل الإنترنت واستكمال باقتك بشكل طبيعي.'
+                  : isAdminDisabled
+                    ? 'الحساب موقوف حالياً من قِبل إدارة الشبكة — لإعادة التفعيل يرجى إرسال طلب تجديد أو التواصل مع الإدارة.'
+                    : isExpired
+                      ? 'صلاحية الباقة الحالية منتهية — أرسل طلب تجديد من الأعلى لتفعيل الباقة من جديد.'
+                      : 'يمكنك إيقاف الإنترنت في المنزل مؤقتاً وفصل الجلسة المفتوحة وأنت بالخارج للحفاظ على باقتك، ثم إعادة تشغيلها فوراً وقت رجوعك.'}
               </p>
             </div>
 
-            <button
-              type="button"
-              onClick={handleAutoOpenPortal}
-              className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs sm:text-sm font-bold cursor-pointer shadow-xs"
-            >
-              <ExternalLink className="w-4 h-4" />
-              <span>فتح صفحة</span>
-              <span dir="ltr" className="font-mono-num">
-                {safePortalUrl.replace(/^https?:\/\//, '')}
-              </span>
-              <span>تلقائياً</span>
-            </button>
+            {isCustomerPaused ? (
+              <button
+                type="button"
+                data-testid="customer-resume-package-btn"
+                disabled={isControlInFlight}
+                onClick={() => void handleTogglePackage('resume')}
+                className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs sm:text-sm font-bold cursor-pointer shadow-xs transition-colors"
+              >
+                {isControlInFlight ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <PlayCircle className="w-4 h-4" />
+                )}
+                <span>{isControlInFlight ? 'جاري تشغيل الباقة...' : 'تشغيل الباقة الآن'}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="customer-pause-package-btn"
+                disabled={isControlInFlight || isAdminDisabled || isExpired}
+                onClick={() => void handleTogglePackage('pause')}
+                className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs sm:text-sm font-bold cursor-pointer shadow-xs transition-colors"
+              >
+                {isControlInFlight ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <PauseCircle className="w-4 h-4" />
+                )}
+                <span>{isControlInFlight ? 'جاري إيقاف الباقة...' : 'إيقاف الباقة مؤقتاً'}</span>
+              </button>
+            )}
           </div>
 
-          {/* Hidden Auto-Login POST Form for MikroTik /user */}
-          <form
-            ref={autoLoginFormRef}
-            method="POST"
-            action={safePortalUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="hidden"
-          >
-            <input type="hidden" name="name" value={customerProfile.umUsername} />
-            <input type="hidden" name="username" value={customerProfile.umUsername} />
-            {customerProfile.umPassword && (
-              <input type="hidden" name="password" value={customerProfile.umPassword} />
-            )}
-          </form>
+          {toggleNote && (
+            <div
+              role="status"
+              data-testid="customer-package-toggle-status"
+              className={`rounded-xl px-3.5 py-2.5 text-xs flex items-center gap-2 border ${
+                toggleTone === 'ok'
+                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : toggleTone === 'pending'
+                    ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                    : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+              }`}
+            >
+              {toggleTone === 'pending' ? (
+                <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+              ) : (
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+              )}
+              <span>{toggleNote}</span>
+            </div>
+          )}
 
           {/* Optional show/copy credentials */}
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 space-y-2.5">

@@ -215,11 +215,14 @@ export interface PortalProfile {
   framedIp?: string;
   portalPasswordHint?: string;
   enabled: boolean;
+  customerPaused?: boolean;
   lat?: number;
   lng?: number;
   lastSyncedAt: string;
   updatedAt?: string;
 }
+
+export type PortalControlAction = 'pause' | 'resume';
 
 export type PaymentMethod = 'cash' | 'vodafone_cash' | 'instapay' | 'fawry' | 'bank';
 export type BillingStatus = 'paid' | 'partial' | 'unpaid' | 'overdue';

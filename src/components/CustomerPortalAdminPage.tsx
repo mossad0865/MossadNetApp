@@ -229,6 +229,7 @@ export const CustomerPortalAdminPage: React.FC = () => {
       framedIp: editing?.framedIp,
       portalPasswordHint: hint,
       enabled: fEnabled,
+      customerPaused: false,
       lastSyncedAt: new Date().toISOString(),
     };
 
@@ -288,6 +289,7 @@ export const CustomerPortalAdminPage: React.FC = () => {
     const next: PortalProfile = {
       ...p,
       enabled: nextEnabled,
+      customerPaused: false,
       status: nextEnabled ? 'active' : 'disabled',
     };
     await savePortalProfile(next, p.accessKey);

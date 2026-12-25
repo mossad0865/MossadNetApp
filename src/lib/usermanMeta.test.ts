@@ -121,4 +121,28 @@ test('preservePortalMetadataOnPull keeps existing phone/comment if MikroTik fiel
   const preferred = preservePortalMetadataOnPull(updatedIncoming, map);
   assert.equal(preferred.phone, '01099998888');
   assert.equal(preferred.comment, 'محدث من الميكروتيك');
+
+  // Self-paused subscriber stays marked customerPaused while disabled in MikroTik, and keeps portal enabled
+  const pausedExisting: PortalProfile = {
+    ...existing,
+    status: 'disabled',
+    customerPaused: true,
+    enabled: true,
+  };
+  const pausedMap = new Map([[pausedExisting.umUsername, pausedExisting]]);
+  const stillDisabledPull = preservePortalMetadataOnPull(
+    { ...existing, status: 'disabled', online: false },
+    pausedMap
+  );
+  assert.equal(stillDisabledPull.customerPaused, true);
+  assert.equal(stillDisabledPull.enabled, true);
+  assert.equal(portalProfileToUserManInput(stillDisabledPull).enabled, false);
+
+  // Once re-enabled in MikroTik, customerPaused clears automatically
+  const resumedPull = preservePortalMetadataOnPull(
+    { ...existing, status: 'active', online: true },
+    pausedMap
+  );
+  assert.equal(resumedPull.customerPaused, false);
+  assert.equal(portalProfileToUserManInput(resumedPull).enabled, true);
 });

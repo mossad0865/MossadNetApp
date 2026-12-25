@@ -2,6 +2,7 @@ package ros
 
 import (
 	"bytes"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -104,5 +105,117 @@ func TestParseV7UserCommentAndUptime(t *testing.T) {
 	}
 	if sec := ParseUptimeSeconds("1d2h3m4s"); sec != 86400+7200+180+4 {
 		t.Fatalf("unexpected uptime sec: %d", sec)
+	}
+}
+
+func TestToggleSubscriberPackageAndCloseSessions(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var receivedCommands [][]string
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		writeReply := func(sentences ...[]string) {
+			var out []byte
+			for _, s := range sentences {
+				b, _ := EncodeSentence(s)
+				out = append(out, b...)
+			}
+			_, _ = conn.Write(out)
+		}
+
+		for {
+			// Read raw words manually via ReadWordLength to inspect exact command path & attributes
+			var words []string
+			for {
+				n, rErr := ReadWordLength(conn)
+				if rErr != nil {
+					return
+				}
+				if n == 0 {
+					if len(words) > 0 {
+						break
+					}
+					continue
+				}
+				buf := make([]byte, n)
+				if _, rErr := io.ReadFull(conn, buf); rErr != nil {
+					return
+				}
+				words = append(words, string(buf))
+			}
+			receivedCommands = append(receivedCommands, words)
+			cmd := words[0]
+			switch cmd {
+			case "/login":
+				writeReply([]string{"!done"})
+			case "/user-manager/user/print":
+				if len(words) > 1 && words[1] == "=count-only=" {
+					writeReply([]string{"!done", "=ret=1"})
+				} else {
+					writeReply([]string{"!re", "=.id=*1", "=name=ahmed.nasser"}, []string{"!done"})
+				}
+			case "/user-manager/user/set":
+				writeReply([]string{"!done"})
+			case "/ppp/secret/print":
+				writeReply([]string{"!re", "=.id=*A", "=name=ahmed.nasser"}, []string{"!done"})
+			case "/ppp/secret/set":
+				writeReply([]string{"!done"})
+			case "/ip/hotspot/user/print":
+				writeReply([]string{"!done"})
+			case "/ppp/active/print":
+				writeReply([]string{"!re", "=.id=*P1", "=name=ahmed.nasser"}, []string{"!done"})
+			case "/ppp/active/remove":
+				writeReply([]string{"!done"})
+			case "/ip/hotspot/active/print":
+				writeReply([]string{"!re", "=.id=*H1", "=user=ahmed.nasser"}, []string{"!done"})
+			case "/ip/hotspot/active/remove":
+				writeReply([]string{"!done"})
+			case "/ip/hotspot/cookie/print":
+				writeReply([]string{"!re", "=.id=*C1", "=user=ahmed.nasser"}, []string{"!done"})
+			case "/ip/hotspot/cookie/remove":
+				writeReply([]string{"!done"})
+			case "/user-manager/session/print":
+				writeReply([]string{"!re", "=.id=*S1", "=user=ahmed.nasser", "=active=true"}, []string{"!done"})
+			case "/user-manager/session/close-session":
+				writeReply([]string{"!done"})
+			default:
+				writeReply([]string{"!done"})
+			}
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	sess, err := Connect(ConnConfig{
+		Host:     host,
+		Port:     int(ParseInt64(portStr, 8728)),
+		Username: "admin",
+		Password: "pw",
+		Timeout:  3 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	kicked, err := sess.ToggleSubscriberPackage("v7", "ahmed.nasser", true)
+	if err != nil {
+		t.Fatalf("ToggleSubscriberPackage(pause=true) failed: %v", err)
+	}
+	if kicked != 3 {
+		t.Fatalf("expected 3 sessions closed (PPP + Hotspot + UM), got %d", kicked)
+	}
+
+	kickedResume, err := sess.ToggleSubscriberPackage("v7", "ahmed.nasser", false)
+	if err != nil || kickedResume != 0 {
+		t.Fatalf("ToggleSubscriberPackage(pause=false) failed: kicked=%d, err=%v", kickedResume, err)
 	}
 }

@@ -139,6 +139,7 @@ export function hasPortalProfileChanged(
   if (prev.status !== next.status) return true;
   if (Boolean(prev.online) !== Boolean(next.online)) return true;
   if (Boolean(prev.enabled) !== Boolean(next.enabled)) return true;
+  if (Boolean(prev.customerPaused) !== Boolean(next.customerPaused)) return true;
   if (normNum(prev.downloadUsed) !== normNum(next.downloadUsed)) return true;
   if (normNum(prev.uploadUsed) !== normNum(next.uploadUsed)) return true;
   if (normNum(prev.transferLimit) !== normNum(next.transferLimit)) return true;

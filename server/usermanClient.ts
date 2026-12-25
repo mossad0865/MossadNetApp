@@ -561,6 +561,25 @@ async function disconnectActiveSubscriberSessions(
     // Non-fatal: router may not run Hotspot or user may be offline
   }
 
+  // 2b. Remove Hotspot cookies so paused home devices do not auto-relogin
+  try {
+    const cookieRows = isRest
+      ? await runMikrotikCommand(mkCfg, '/ip/hotspot/cookie', undefined, 'GET')
+      : await runMikrotikCommand(mkCfg, '/ip/hotspot/cookie/print');
+    for (const row of cookieRows) {
+      const cid = String(row['.id'] ?? '');
+      if (cid && String(row.user ?? '').trim().toLowerCase() === cleanUser) {
+        if (isRest) {
+          await runMikrotikCommand(mkCfg, `/ip/hotspot/cookie/${encodeURIComponent(cid)}`, undefined, 'DELETE').catch(() => undefined);
+        } else {
+          await runMikrotikCommand(mkCfg, '/ip/hotspot/cookie/remove', { '.id': cid }).catch(() => undefined);
+        }
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+
   // 3. Close any open User Manager session rows
   try {
     const sessPath = version === 'v7' ? '/user-manager/session/print' : '/tool/user-manager/session/print';
@@ -575,7 +594,13 @@ async function disconnectActiveSubscriberSessions(
         if (isRest && version === 'v7') {
           await runMikrotikCommand(mkCfg, closePath, { '.id': sid }, 'POST').catch(() => undefined);
         } else {
-          await runMikrotikCommand(mkCfg, closePath, { '.id': sid }).catch(() => undefined);
+          await runMikrotikCommand(
+            mkCfg,
+            closePath,
+            version === 'v6' ? { numbers: sid } : { '.id': sid }
+          ).catch(() =>
+            runMikrotikCommand(mkCfg, closePath, { '.id': sid }).catch(() => undefined)
+          );
         }
         umClosed += 1;
       }
@@ -804,6 +829,7 @@ export async function executeUserManagerAction(
     case 'toggle_user': {
       if (!id) throw new Error('معرّف المشترك مطلوب.');
       const disabled = Boolean(params.disabled);
+      const username = sanitizeText(params.name || params.username || '', 64);
       if (version === 'v7') {
         if (isRest) {
           await runMikrotikCommand(
@@ -824,7 +850,10 @@ export async function executeUserManagerAction(
           disabled: disabled ? 'yes' : 'no',
         });
       }
-      return { message: disabled ? 'تم تعطيل المشترك.' : 'تم تفعيل المشترك.' };
+      if (disabled && username) {
+        await disconnectActiveSubscriberSessions(mkCfg, version, username).catch(() => undefined);
+      }
+      return { message: disabled ? 'تم تعطيل المشترك وفصل الجلسة النشطة.' : 'تم تفعيل المشترك.' };
     }
 
     case 'reset_counters': {
@@ -1183,6 +1212,9 @@ export async function syncSubscribersToUserManager(
               ...payload,
             });
           }
+        }
+        if (sub.enabled === false) {
+          await disconnectActiveSubscriberSessions(mkCfg, version, targetName).catch(() => undefined);
         }
         updated += 1;
       } else {

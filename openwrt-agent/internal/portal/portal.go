@@ -66,6 +66,7 @@ type Profile struct {
 	FramedIP           string
 	PortalPasswordHint string
 	Enabled            bool
+	CustomerPaused     bool
 	Lat                *float64
 	Lng                *float64
 	LastSyncedAt       string
@@ -250,10 +251,14 @@ func BuildFromUserMan(u ros.UMUser, cfg Config, existing *Profile, nowISO string
 	}
 
 	enabled := true
+	customerPaused := false
 	var lat, lng *float64
 	custID := sanitizeCustomerID("cust_"+nonIDRe.ReplaceAllString(umUsername, "_"), umUsername)
 	if existing != nil {
 		enabled = existing.Enabled
+		if u.Disabled && existing.CustomerPaused {
+			customerPaused = true
+		}
 		lat = existing.Lat
 		lng = existing.Lng
 		if existing.CustomerID != "" && safeIDRe.MatchString(existing.CustomerID) {
@@ -304,6 +309,7 @@ func BuildFromUserMan(u ros.UMUser, cfg Config, existing *Profile, nowISO string
 		FramedIP:           truncateRunes(u.FramedIP, 45),
 		PortalPasswordHint: truncateRunes(hint, 32),
 		Enabled:            enabled,
+		CustomerPaused:     customerPaused,
 		Lat:                lat,
 		Lng:                lng,
 		LastSyncedAt:       nowISO,
@@ -327,6 +333,7 @@ func HasMeaningfulChange(prev *Profile, next Profile) bool {
 		prev.Status != next.Status ||
 		prev.Online != next.Online ||
 		prev.Enabled != next.Enabled ||
+		prev.CustomerPaused != next.CustomerPaused ||
 		prev.Profile != next.Profile ||
 		prev.RateLimit != next.RateLimit ||
 		prev.FullName != next.FullName ||
@@ -349,22 +356,23 @@ func HasMeaningfulChange(prev *Profile, next Profile) bool {
 // ToFirestoreMap converts Profile to a map strictly compliant with isValidPortalProfile in firestore.rules.
 func (p Profile) ToFirestoreMap() map[string]any {
 	m := map[string]any{
-		"accessKey":     p.AccessKey,
-		"customerId":    p.CustomerID,
-		"phone":         p.Phone,
-		"fullName":      p.FullName,
-		"umUsername":    p.UMUsername,
-		"portalUrl":     p.PortalURL,
-		"profile":       p.Profile,
-		"rateLimit":     p.RateLimit,
-		"downloadUsed":  p.DownloadUsed,
-		"uploadUsed":    p.UploadUsed,
-		"transferLimit": p.TransferLimit,
-		"uptimeUsed":    p.UptimeUsed,
-		"status":        p.Status,
-		"online":        p.Online,
-		"enabled":       p.Enabled,
-		"lastSyncedAt":  p.LastSyncedAt,
+		"accessKey":      p.AccessKey,
+		"customerId":     p.CustomerID,
+		"phone":          p.Phone,
+		"fullName":       p.FullName,
+		"umUsername":     p.UMUsername,
+		"portalUrl":      p.PortalURL,
+		"profile":        p.Profile,
+		"rateLimit":      p.RateLimit,
+		"downloadUsed":   p.DownloadUsed,
+		"uploadUsed":     p.UploadUsed,
+		"transferLimit":  p.TransferLimit,
+		"uptimeUsed":     p.UptimeUsed,
+		"status":         p.Status,
+		"online":         p.Online,
+		"enabled":        p.Enabled,
+		"customerPaused": p.CustomerPaused,
+		"lastSyncedAt":   p.LastSyncedAt,
 	}
 	if p.Location != "" {
 		m["location"] = p.Location
@@ -467,6 +475,7 @@ func ProfileFromFirestoreMap(docID string, m map[string]any) Profile {
 		FramedIP:           str("framedIp"),
 		PortalPasswordHint: str("portalPasswordHint"),
 		Enabled:            boolean("enabled", true),
+		CustomerPaused:     boolean("customerPaused", false),
 		Lat:                latPtr,
 		Lng:                lngPtr,
 		LastSyncedAt:       str("lastSyncedAt"),
