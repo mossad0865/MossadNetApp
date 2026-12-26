@@ -2,13 +2,17 @@
   "entities": {
     "User": {
       "title": "User",
-      "description": "Dashboard user role and profile record.",
+      "description": "Dashboard user role, visible tabs, granular permissions, and profile record.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "email": { "type": "string", "format": "email", "maxLength": 160 },
         "displayName": { "type": "string", "maxLength": 100 },
-        "role": { "type": "string", "enum": ["admin", "viewer"] },
+        "role": { "type": "string", "enum": ["admin", "technician", "collector", "viewer", "pending"] },
+        "collectorZone": { "type": "string", "maxLength": 80 },
+        "allowedTabs": { "type": "array", "description": "Explicit list of dashboard tabs this user may view." },
+        "permissions": { "type": "object", "description": "Granular boolean action permissions for this staff member." },
+        "disabled": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "role"]

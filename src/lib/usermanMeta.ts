@@ -138,11 +138,22 @@ export function preservePortalMetadataOnPull(
   const key = incoming.umUsername.trim().toLowerCase();
   const prev = key ? existingByUsername.get(key) : undefined;
   if (!prev) return incoming;
+  const hasCustomPassword =
+    prev.portalPasswordHint === 'مخصص' ||
+    prev.portalPasswordHint === 'كلمة مرور مخصّصة' ||
+    (Boolean(prev.portalPassword) && prev.portalPassword !== incoming.portalPassword);
   return {
     ...incoming,
+    accessKey: hasCustomPassword && prev.accessKey ? prev.accessKey : incoming.accessKey,
     phone: incoming.phone.trim() || prev.phone.trim(),
     location: (incoming.location || '').trim() || (prev.location || '').trim() || undefined,
     comment: (incoming.comment || '').trim() || (prev.comment || '').trim() || undefined,
+    portalPassword: hasCustomPassword
+      ? prev.portalPassword || incoming.portalPassword
+      : incoming.portalPassword || prev.portalPassword,
+    portalPasswordHint: hasCustomPassword
+      ? prev.portalPasswordHint || 'مخصص'
+      : incoming.portalPasswordHint || prev.portalPasswordHint,
     enabled: prev.enabled,
     customerPaused: incoming.status === 'disabled' && Boolean(prev.customerPaused),
   };

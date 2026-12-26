@@ -20,4 +20,5 @@ contextBridge.exposeInMainWorld('mossadDesktop', {
   getSavedAuth: () => ipcRenderer.invoke('mossad:get-saved-auth'),
   saveAuth: (payload) => ipcRenderer.invoke('mossad:save-auth', payload),
   clearSavedAuth: () => ipcRenderer.invoke('mossad:clear-saved-auth'),
+  showNotification: (payload) => ipcRenderer.invoke('mossad:show-notification', payload),
 });

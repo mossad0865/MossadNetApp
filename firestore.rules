@@ -7,6 +7,10 @@ rules_version = '2';
 // Collection: adminInvites/{email}
 //   - email: string (required, matches doc ID, valid email <= 160)
 //   - invitedBy: string (required, request.auth.uid, valid ID)
+//   - role: string (optional, 'admin' | 'technician' | 'collector' | 'viewer')
+//   - collectorZone: string (optional, <= 80)
+//   - allowedTabs: list (optional, <= 20 allowlisted tab IDs)
+//   - permissions: map (optional, <= 12 allowlisted boolean permission flags)
 //   - note: string (optional, <= 120)
 //   - createdAt: timestamp (required, == request.time)
 //
@@ -17,8 +21,11 @@ rules_version = '2';
 //   - uid: string (required, immutable, == uid)
 //   - email: string (required, immutable for non-admins, 3..160)
 //   - displayName: string (optional, <= 100)
-//   - role: string (required, 'admin' | 'collector' | 'viewer' | 'pending'; self-create restricted to 'pending')
+//   - role: string (required, 'admin' | 'technician' | 'collector' | 'viewer' | 'pending'; self-create restricted to 'pending' or matching invite)
 //   - collectorZone: string (optional, <= 80)
+//   - allowedTabs: list (optional, <= 20 allowlisted tab IDs)
+//   - permissions: map (optional, <= 12 allowlisted boolean permission flags)
+//   - disabled: bool (optional; suspended accounts immediately lose all access)
 //   - createdAt: timestamp (optional, == request.time on create, immutable for non-admins)
 //
 // Collection: devices/{deviceId}
@@ -163,44 +170,103 @@ service cloud.firestore {
 
     function isInvitedAdmin() {
       return hasVerifiedEmail()
-        && exists(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower()));
+        && exists(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower()))
+        && (
+          !('role' in get(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower())).data)
+          || get(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower())).data.role == 'admin'
+        );
     }
 
     function hasUserDoc() {
       return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
     }
 
+    function userData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
     function userRole() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+      return userData().role;
+    }
+
+    function isUserEnabled() {
+      return !('disabled' in userData()) || userData().disabled != true;
     }
 
     function isAdmin() {
       return isBootstrappedAdmin()
-        || (isSignedIn() && request.auth.token.email_verified == true && hasUserDoc() && userRole() == 'admin')
-        || isInvitedAdmin();
+        || (isSignedIn() && request.auth.token.email_verified == true && hasUserDoc() && isUserEnabled() && userRole() == 'admin')
+        || (isInvitedAdmin() && (!hasUserDoc() || isUserEnabled()));
+    }
+
+    function isTechnician() {
+      return isSignedIn() && request.auth.token.email_verified == true && hasUserDoc() && isUserEnabled() && userRole() == 'technician';
     }
 
     function isCollector() {
-      return isSignedIn() && request.auth.token.email_verified == true && hasUserDoc() && userRole() == 'collector';
+      return isSignedIn() && request.auth.token.email_verified == true && hasUserDoc() && isUserEnabled() && userRole() == 'collector';
     }
 
     function isStaff() {
-      return isAdmin() || isCollector();
+      return isAdmin() || isTechnician() || isCollector();
     }
 
     function isAuthorizedReader() {
-      return isAdmin() || (isSignedIn() && hasUserDoc() && userRole() in ['admin', 'collector', 'viewer']);
+      return isAdmin() || (isSignedIn() && hasUserDoc() && isUserEnabled() && userRole() in ['admin', 'technician', 'collector', 'viewer']);
+    }
+
+    function isValidAllowedTabs(tabs) {
+      return tabs is list
+        && tabs.size() <= 20
+        && tabs.hasOnly(['setup', 'overview', 'mikrotik', 'userman', 'portal', 'billing', 'tickets', 'geomap', 'reports', 'alerts', 'clients', 'topology', 'backups', 'updates', 'users', 'settings']);
+    }
+
+    function isValidStaffPermissions(perms) {
+      return perms is map
+        && perms.size() <= 12
+        && perms.keys().hasOnly(['canManageUsers', 'canEditDevices', 'canControlMikrotik', 'canApproveRenewals', 'canManageBilling', 'canSettleCustody', 'canReplyTickets', 'canEditSettings', 'canExportBackups'])
+        && (!('canManageUsers' in perms) || perms.canManageUsers is bool)
+        && (!('canEditDevices' in perms) || perms.canEditDevices is bool)
+        && (!('canControlMikrotik' in perms) || perms.canControlMikrotik is bool)
+        && (!('canApproveRenewals' in perms) || perms.canApproveRenewals is bool)
+        && (!('canManageBilling' in perms) || perms.canManageBilling is bool)
+        && (!('canSettleCustody' in perms) || perms.canSettleCustody is bool)
+        && (!('canReplyTickets' in perms) || perms.canReplyTickets is bool)
+        && (!('canEditSettings' in perms) || perms.canEditSettings is bool)
+        && (!('canExportBackups' in perms) || perms.canExportBackups is bool);
+    }
+
+    function matchesStaffInviteOnCreate(data) {
+      return hasVerifiedEmail()
+        && exists(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower()))
+        && data.email.lower() == request.auth.token.email.lower()
+        && (!('disabled' in data) || data.disabled == false)
+        && (
+          (
+            !('role' in get(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower())).data)
+            && data.role == 'admin'
+          ) || (
+            'role' in get(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower())).data
+            && data.role == get(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower())).data.role
+          )
+        )
+        && sameOptionalField(data, get(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower())).data, 'collectorZone')
+        && sameOptionalField(data, get(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower())).data, 'allowedTabs')
+        && sameOptionalField(data, get(/databases/$(database)/documents/adminInvites/$(request.auth.token.email.lower())).data, 'permissions');
     }
 
     // --- Entity Validation Blueprints ---
     function isValidUser(data, uid) {
       return data.keys().hasAll(['uid', 'email', 'role'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'collectorZone', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'collectorZone', 'allowedTabs', 'permissions', 'disabled', 'createdAt'])
         && data.uid is string && data.uid == uid && isValidId(data.uid)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
-        && data.role is string && data.role in ['admin', 'collector', 'viewer', 'pending']
+        && data.role is string && data.role in ['admin', 'technician', 'collector', 'viewer', 'pending']
         && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 100))
         && (!('collectorZone' in data) || (data.collectorZone is string && data.collectorZone.size() <= 80))
+        && (!('allowedTabs' in data) || isValidAllowedTabs(data.allowedTabs))
+        && (!('permissions' in data) || isValidStaffPermissions(data.permissions))
+        && (!('disabled' in data) || data.disabled is bool)
         && (!('createdAt' in data) || data.createdAt is timestamp);
     }
 
@@ -225,18 +291,20 @@ service cloud.firestore {
     function isValidCommandParams(params) {
       return params is map
         && params.size() <= 12
-        && params.keys().hasOnly(['binary', 'clientId', 'clientName', 'kind', 'profile'])
+        && params.keys().hasOnly(['binary', 'clientId', 'clientName', 'kind', 'profile', 'accessKey', 'renewalId'])
         && (!('binary' in params) || params.binary is bool)
         && (!('clientId' in params) || (params.clientId is string && params.clientId.size() >= 1 && params.clientId.size() <= 128))
         && (!('clientName' in params) || (params.clientName is string && params.clientName.size() >= 1 && params.clientName.size() <= 128))
         && (!('kind' in params) || (params.kind is string && params.kind.size() >= 1 && params.kind.size() <= 32))
-        && (!('profile' in params) || (params.profile is string && params.profile.size() >= 1 && params.profile.size() <= 80));
+        && (!('profile' in params) || (params.profile is string && params.profile.size() >= 1 && params.profile.size() <= 80))
+        && (!('accessKey' in params) || isValidPortalKey(params.accessKey))
+        && (!('renewalId' in params) || isValidId(params.renewalId));
     }
 
     function isValidCommand(data) {
       return data.keys().hasAll(['type', 'deviceId', 'params', 'status', 'requestedBy', 'createdAt'])
         && data.keys().hasOnly(['type', 'deviceId', 'params', 'status', 'requestedBy', 'createdAt'])
-        && data.type is string && data.type in ['disconnect_client', 'disable_client', 'enable_client', 'change_profile', 'backup_now', 'reboot_device']
+        && data.type is string && data.type in ['disconnect_client', 'disable_client', 'enable_client', 'change_profile', 'renew_package', 'backup_now', 'reboot_device']
         && data.deviceId is string && isValidId(data.deviceId)
         && isValidCommandParams(data.params)
         && data.status is string && data.status == 'pending'
@@ -298,9 +366,26 @@ service cloud.firestore {
         && (!('updatedAt' in data) || data.updatedAt == request.time);
     }
 
+    function isValidPortalCatalog(data) {
+      return data.keys().hasAll(['wispName', 'packages'])
+        && data.keys().hasOnly(['wispName', 'supportPhone', 'whatsappSupportPhone', 'vodafoneCashNumber', 'instapayHandle', 'fawryCode', 'packages', 'updatedAt'])
+        && data.wispName is string && data.wispName.size() >= 1 && data.wispName.size() <= 80
+        && (!('supportPhone' in data) || (data.supportPhone is string && data.supportPhone.size() <= 32))
+        && (!('whatsappSupportPhone' in data) || (data.whatsappSupportPhone is string && data.whatsappSupportPhone.size() <= 32))
+        && (!('vodafoneCashNumber' in data) || (data.vodafoneCashNumber is string && data.vodafoneCashNumber.size() <= 32))
+        && (!('instapayHandle' in data) || (data.instapayHandle is string && data.instapayHandle.size() <= 80))
+        && (!('fawryCode' in data) || (data.fawryCode is string && data.fawryCode.size() <= 40))
+        && data.packages is list && data.packages.size() <= 40
+        && (!('updatedAt' in data) || data.updatedAt == request.time);
+    }
+
+    function sameOptionalField(a, b, key) {
+      return (!(key in b) && !(key in a)) || (key in b && key in a && a[key] == b[key]);
+    }
+
     function isValidPortalProfile(data, accessKey) {
       return data.keys().hasAll(['accessKey', 'customerId', 'fullName', 'umUsername', 'portalUrl', 'status', 'online', 'enabled', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'lastSyncedAt'])
-        && data.keys().hasOnly(['accessKey', 'customerId', 'phone', 'fullName', 'location', 'comment', 'umUsername', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'customerPaused', 'lat', 'lng', 'lastSyncedAt', 'updatedAt'])
+        && data.keys().hasOnly(['accessKey', 'customerId', 'phone', 'fullName', 'location', 'comment', 'umUsername', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPassword', 'portalPasswordHint', 'previousAccessKey', 'migratedToKey', 'enabled', 'customerPaused', 'lat', 'lng', 'lastSyncedAt', 'updatedAt'])
         && data.accessKey is string && data.accessKey == accessKey && isValidPortalKey(data.accessKey)
         && data.customerId is string && isValidId(data.customerId)
         && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
@@ -324,13 +409,76 @@ service cloud.firestore {
         && data.status is string && data.status in ['active', 'expired', 'disabled']
         && data.online is bool
         && (!('framedIp' in data) || (data.framedIp is string && data.framedIp.size() <= 45))
+        && (!('portalPassword' in data) || (data.portalPassword is string && data.portalPassword.size() <= 32))
         && (!('portalPasswordHint' in data) || (data.portalPasswordHint is string && data.portalPasswordHint.size() <= 32))
+        && (!('previousAccessKey' in data) || isValidPortalKey(data.previousAccessKey))
+        && (!('migratedToKey' in data) || isValidPortalKey(data.migratedToKey))
         && data.enabled is bool
         && (!('customerPaused' in data) || data.customerPaused is bool)
         && (!('lat' in data) || isValidLat(data.lat))
         && (!('lng' in data) || isValidLng(data.lng))
         && data.lastSyncedAt is string && data.lastSyncedAt.size() >= 1 && data.lastSyncedAt.size() <= 64
         && (!('updatedAt' in data) || data.updatedAt == request.time);
+    }
+
+    function isValidCustomerPasswordMigrationCreate(data, accessKey) {
+      return isValidPortalKey(accessKey)
+        && isValidPortalProfile(data, accessKey)
+        && 'previousAccessKey' in data
+        && isValidPortalKey(data.previousAccessKey)
+        && data.previousAccessKey != accessKey
+        && !('migratedToKey' in data)
+        && 'portalPassword' in data
+        && data.portalPassword is string
+        && data.portalPassword.size() >= 4
+        && data.portalPassword.size() <= 32
+        && 'portalPasswordHint' in data
+        && data.portalPasswordHint == 'مخصص'
+        && exists(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey))
+        && get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.enabled == true
+        && !('migratedToKey' in get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data)
+        && data.customerId == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.customerId
+        && data.fullName == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.fullName
+        && data.umUsername == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.umUsername
+        && data.portalUrl == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.portalUrl
+        && data.status == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.status
+        && data.online == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.online
+        && data.enabled == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.enabled
+        && data.downloadUsed == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.downloadUsed
+        && data.uploadUsed == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.uploadUsed
+        && data.transferLimit == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.transferLimit
+        && data.uptimeUsed == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.uptimeUsed
+        && data.lastSyncedAt == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.lastSyncedAt
+        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'phone')
+        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'location')
+        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'comment')
+        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'wispName')
+        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'supportPhone')
+        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'profile')
+        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'rateLimit')
+        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'price')
+        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'validity')
+        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'endTime')
+        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'uptimeLimit')
+        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'framedIp')
+        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'customerPaused')
+        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'lat')
+        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'lng');
+    }
+
+    function isValidCustomerPasswordMigrationDisableOld(data, prev, accessKey) {
+      return isValidPortalKey(accessKey)
+        && isValidPortalProfile(data, accessKey)
+        && prev.enabled == true
+        && !('migratedToKey' in prev)
+        && data.enabled == false
+        && 'migratedToKey' in data
+        && isValidPortalKey(data.migratedToKey)
+        && data.migratedToKey != accessKey
+        && data.diff(prev).affectedKeys().hasOnly(['enabled', 'migratedToKey', 'updatedAt'])
+        && existsAfter(/databases/$(database)/documents/portalProfiles/$(data.migratedToKey))
+        && getAfter(/databases/$(database)/documents/portalProfiles/$(data.migratedToKey)).data.previousAccessKey == accessKey
+        && getAfter(/databases/$(database)/documents/portalProfiles/$(data.migratedToKey)).data.umUsername == prev.umUsername;
     }
 
     function isValidPortalRefreshRequest(data, accessKey) {
@@ -367,9 +515,13 @@ service cloud.firestore {
 
     function isValidAdminInvite(data, email) {
       return data.keys().hasAll(['email', 'invitedBy', 'createdAt'])
-        && data.keys().hasOnly(['email', 'invitedBy', 'note', 'createdAt'])
+        && data.keys().hasOnly(['email', 'invitedBy', 'role', 'collectorZone', 'allowedTabs', 'permissions', 'note', 'createdAt'])
         && data.email is string && data.email == email && isValidEmailId(data.email)
         && data.invitedBy is string && data.invitedBy == request.auth.uid && isValidId(data.invitedBy)
+        && (!('role' in data) || (data.role is string && data.role in ['admin', 'technician', 'collector', 'viewer']))
+        && (!('collectorZone' in data) || (data.collectorZone is string && data.collectorZone.size() <= 80))
+        && (!('allowedTabs' in data) || isValidAllowedTabs(data.allowedTabs))
+        && (!('permissions' in data) || isValidStaffPermissions(data.permissions))
         && (!('note' in data) || (data.note is string && data.note.size() <= 120))
         && data.createdAt == request.time;
     }
@@ -468,7 +620,7 @@ service cloud.firestore {
 
     function isValidRenewalRequest(data) {
       return data.keys().hasAll(['accessKey', 'customerName', 'umUsername', 'requestedProfile', 'amountEgp', 'paymentMethod', 'status', 'createdAt'])
-        && data.keys().hasOnly(['accessKey', 'customerName', 'phone', 'umUsername', 'requestedProfile', 'amountEgp', 'paymentMethod', 'paymentReference', 'receiptNote', 'status', 'reviewedBy', 'adminNote', 'createdAt', 'reviewedAt'])
+        && data.keys().hasOnly(['accessKey', 'customerName', 'phone', 'umUsername', 'requestedProfile', 'amountEgp', 'paymentMethod', 'paymentReference', 'receiptNote', 'status', 'reviewedBy', 'adminNote', 'executionStatus', 'executionNote', 'createdAt', 'reviewedAt'])
         && isValidPortalKey(data.accessKey)
         && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120
         && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
@@ -481,6 +633,8 @@ service cloud.firestore {
         && data.status is string && data.status in ['pending', 'approved', 'rejected']
         && (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 160))
         && (!('adminNote' in data) || (data.adminNote is string && data.adminNote.size() <= 300))
+        && (!('executionStatus' in data) || (data.executionStatus is string && data.executionStatus in ['idle', 'queued', 'executing', 'completed', 'failed']))
+        && (!('executionNote' in data) || (data.executionNote is string && data.executionNote.size() <= 300))
         && isValidDateOrTimestamp(data.createdAt)
         && (!('reviewedAt' in data) || isValidOptionalDateOrTimestamp(data.reviewedAt));
     }
@@ -629,7 +783,7 @@ service cloud.firestore {
 
     // --- Collection Rules ---
 
-    // Admin Invites (Admin-managed allowlist for additional Firebase admin accounts sharing the same network)
+    // Admin Invites (Admin-managed allowlist for staff accounts with assigned role, visible tabs, and permissions)
     match /adminInvites/{email} {
       allow get: if isValidEmailId(email) && (
         isAdmin() ||
@@ -637,7 +791,7 @@ service cloud.firestore {
       );
       allow list: if isAdmin();
       allow create: if isSignedIn() && isValidEmailId(email) && isValidAdminInvite(incoming(), email) && isAdmin();
-      allow update: if false;
+      allow update: if isSignedIn() && isValidEmailId(email) && isValidAdminInvite(incoming(), email) && isAdmin();
       allow delete: if isValidEmailId(email) && isAdmin();
     }
 
@@ -651,18 +805,32 @@ service cloud.firestore {
       allow delete: if docId == 'main' && isSignedIn() && isAdmin();
     }
 
-    // Users (PII isolated: owner or admin only; self-registration restricted to 'pending', no role self-escalation)
+    // Users (PII isolated: owner or admin only; self-registration restricted to 'pending' or exact matching invite, no role self-escalation)
     match /users/{uid} {
       allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
       allow list: if isAdmin();
       allow create: if isSignedIn() && isValidId(uid) && isValidUser(incoming(), uid)
         && (!('createdAt' in incoming()) || incoming().createdAt == request.time) && (
           isAdmin() ||
-          (request.auth.uid == uid && incoming().role == 'pending')
+          (
+            request.auth.uid == uid
+            && incoming().role == 'pending'
+            && (!('disabled' in incoming()) || incoming().disabled == false)
+            && !('allowedTabs' in incoming())
+            && !('permissions' in incoming())
+          ) ||
+          (
+            request.auth.uid == uid
+            && matchesStaffInviteOnCreate(incoming())
+          )
         );
       allow update: if isSignedIn() && isValidId(uid) && isValidUser(incoming(), uid) && (
-        isAdmin() ||
         (
+          isAdmin()
+          && incoming().uid == existing().uid
+          && incoming().email == existing().email
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'collectorZone', 'allowedTabs', 'permissions', 'disabled'])
+        ) || (
           request.auth.uid == uid
           && incoming().role == existing().role
           && incoming().uid == existing().uid
@@ -673,12 +841,12 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(uid);
     }
 
-    // Devices (Non-secret inventory: admin write, admin/collector/viewer read)
+    // Devices (Non-secret inventory: admin/technician write, authorized staff/viewer read)
     match /devices/{deviceId} {
       allow get: if isValidId(deviceId) && isAuthorizedReader();
       allow list: if isAuthorizedReader();
-      allow create: if isSignedIn() && isValidId(deviceId) && isValidDevice(incoming()) && isAdmin();
-      allow update: if isSignedIn() && isValidId(deviceId) && isValidDevice(incoming()) && isAdmin()
+      allow create: if isSignedIn() && isValidId(deviceId) && isValidDevice(incoming()) && (isAdmin() || isTechnician());
+      allow update: if isSignedIn() && isValidId(deviceId) && isValidDevice(incoming()) && (isAdmin() || isTechnician())
         && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'ip', 'type', 'role', 'site', 'parentId', 'pollMode', 'enabled', 'maintenanceMode', 'notes', 'lat', 'lng', 'updatedAt']);
       allow delete: if isValidId(deviceId) && isAdmin();
     }
@@ -731,8 +899,11 @@ service cloud.firestore {
       allow list: if isAuthorizedReader();
       allow create: if isSignedIn() && isValidId(commandId) && isValidCommand(incoming())
         && !('result' in incoming())
-        && isAdmin()
-        && exists(/databases/$(database)/documents/devices/$(incoming().deviceId));
+        && (isAdmin() || isTechnician())
+        && (
+          incoming().deviceId == 'primary-mikrotik'
+          || exists(/databases/$(database)/documents/devices/$(incoming().deviceId))
+        );
       allow update: if isSignedIn() && isValidId(commandId) && isAdmin()
         && isValidCommandUpdate(incoming())
         && incoming().type == existing().type
@@ -801,15 +972,35 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Customer Portal Profiles (Admin manages & lists; customer reads ONLY own doc via 48-char SHA-256 accessKey; plaintext umPassword forbidden)
+    // Customer Public Package Catalog & Payment Info (Safe public get for customer portal; admin-only write; docId == 'main')
+    match /portalCatalog/{docId} {
+      allow get: if docId == 'main';
+      allow list: if false;
+      allow create: if isSignedIn() && docId == 'main' && isValidPortalCatalog(incoming()) && isAdmin();
+      allow update: if isSignedIn() && docId == 'main' && isValidPortalCatalog(incoming()) && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['wispName', 'supportPhone', 'whatsappSupportPhone', 'vodafoneCashNumber', 'instapayHandle', 'fawryCode', 'packages', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Customer Portal Profiles (Admin manages; staff lists/views; customer reads ONLY own doc via 48-char SHA-256 accessKey and may atomically migrate app login password without tampering with any subscriber field; plaintext umPassword forbidden)
     match /portalProfiles/{accessKey} {
-      allow get: if isValidPortalKey(accessKey) && (isAdmin() || (resource != null && existing().enabled == true));
-      allow list: if isAdmin();
-      allow create: if isSignedIn() && isValidPortalKey(accessKey) && isValidPortalProfile(incoming(), accessKey) && isAdmin();
-      allow update: if isSignedIn() && isValidPortalKey(accessKey) && isValidPortalProfile(incoming(), accessKey) && isAdmin()
+      allow get: if isValidPortalKey(accessKey) && (isStaff() || (resource != null && existing().enabled == true));
+      allow list: if isStaff();
+      allow create: if isValidPortalKey(accessKey) && isValidPortalProfile(incoming(), accessKey) && (
+        (isSignedIn() && isAdmin()) ||
+        isValidCustomerPasswordMigrationCreate(incoming(), accessKey)
+      );
+      allow update: if isValidPortalKey(accessKey) && isValidPortalProfile(incoming(), accessKey)
         && !('umPassword' in incoming())
         && incoming().accessKey == existing().accessKey
-        && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'phone', 'fullName', 'location', 'comment', 'umUsername', 'umPassword', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPasswordHint', 'enabled', 'customerPaused', 'lat', 'lng', 'lastSyncedAt', 'updatedAt']);
+        && (
+          (
+            isSignedIn() && isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'phone', 'fullName', 'location', 'comment', 'umUsername', 'umPassword', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPassword', 'portalPasswordHint', 'previousAccessKey', 'migratedToKey', 'enabled', 'customerPaused', 'lat', 'lng', 'lastSyncedAt', 'updatedAt'])
+          ) || (
+            isValidCustomerPasswordMigrationDisableOld(incoming(), existing(), accessKey)
+          )
+        );
       allow delete: if isValidPortalKey(accessKey) && isAdmin();
     }
 
@@ -997,6 +1188,8 @@ service cloud.firestore {
         && !('reviewedBy' in incoming())
         && !('adminNote' in incoming())
         && !('reviewedAt' in incoming())
+        && (!('executionStatus' in incoming()) || incoming().executionStatus == 'idle')
+        && (!('executionNote' in incoming()) || incoming().executionNote == '')
         && exists(/databases/$(database)/documents/portalProfiles/$(incoming().accessKey))
         && get(/databases/$(database)/documents/portalProfiles/$(incoming().accessKey)).data.enabled == true
         && incoming().umUsername == get(/databases/$(database)/documents/portalProfiles/$(incoming().accessKey)).data.umUsername;
@@ -1008,13 +1201,15 @@ service cloud.firestore {
           (
             isStaff()
             && incoming().createdAt == existing().createdAt
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'adminNote', 'reviewedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'adminNote', 'reviewedAt', 'executionStatus', 'executionNote'])
           ) || (
             isPortalKeyScopedId(requestId, existing().accessKey)
             && incoming().status == 'pending'
+            && (!('executionStatus' in incoming()) || incoming().executionStatus == 'idle')
+            && (!('executionNote' in incoming()) || incoming().executionNote == '')
             && exists(/databases/$(database)/documents/portalProfiles/$(incoming().accessKey))
             && get(/databases/$(database)/documents/portalProfiles/$(incoming().accessKey)).data.enabled == true
-            && incoming().diff(existing()).affectedKeys().hasOnly(['requestedProfile', 'amountEgp', 'paymentMethod', 'paymentReference', 'receiptNote', 'status', 'createdAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['requestedProfile', 'amountEgp', 'paymentMethod', 'paymentReference', 'receiptNote', 'status', 'executionStatus', 'executionNote', 'createdAt'])
           )
         );
       allow delete: if isValidId(requestId) && isAdmin();

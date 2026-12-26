@@ -16,6 +16,8 @@ import {
   RefreshCw,
   Router,
   Settings,
+  ShieldAlert,
+  ShieldCheck,
   Sliders,
   Sun,
   UserCheck,
@@ -26,8 +28,13 @@ import {
 import { AppUpdateGate } from './components/AppUpdateGate';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginScreen } from './components/LoginScreen';
+import {
+  LiveNotificationToastStack,
+  NotificationBellButton,
+} from './components/NotificationCenter';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { NetWatchProvider, useNetWatch } from './context/NetWatchContext';
+import { NotificationProvider } from './context/NotificationContext';
 import { WispOpsProvider, useWispOps } from './context/WispOpsContext';
 import {
   EXIT_CONFIRM_WINDOW_MS,
@@ -35,6 +42,13 @@ import {
   reduceBackNavigation,
 } from './lib/adminVault';
 import { nativeExitApp } from './lib/nativeBridge';
+import type { NotificationTargetTab } from './lib/notificationEngine';
+import {
+  ROLE_LABELS,
+  canUserViewTab,
+  getFirstAllowedTab,
+  isUserAccountActive,
+} from './lib/rbacPermissions';
 import type { ActiveTab } from './types/netwatch';
 
 const AdminSetupHubPage = lazy(() =>
@@ -88,6 +102,9 @@ const TopologyPage = lazy(() =>
 const UserManagerPage = lazy(() =>
   import('./components/UserManagerPage').then((m) => ({ default: m.UserManagerPage }))
 );
+const UsersPermissionsPage = lazy(() =>
+  import('./components/UsersPermissionsPage').then((m) => ({ default: m.UsersPermissionsPage }))
+);
 
 const PageLoadingFallback: React.FC = () => (
   <div className="min-h-[240px] flex items-center justify-center text-sm text-slate-500 dark:text-slate-400">
@@ -115,6 +132,7 @@ const NAV_ITEMS: Array<{
   { id: 'topology', label: 'خريطة الشبكة', icon: Network },
   { id: 'backups', label: 'النسخ الاحتياطي', icon: HardDrive },
   { id: 'updates', label: 'تحديث التطبيق', shortLabel: 'التحديثات', icon: RefreshCw },
+  { id: 'users', label: 'المستخدمين والصلاحيات', shortLabel: 'المستخدمين', icon: ShieldCheck },
   { id: 'settings', label: 'الإعدادات', icon: Settings },
 ];
 
@@ -206,11 +224,26 @@ const DashboardShell: React.FC = () => {
     [renewalRequests, supportTickets]
   );
 
+  const visibleNavItems = useMemo(
+    () => NAV_ITEMS.filter((item) => canUserViewTab(user, item.id)),
+    [user]
+  );
+
+  const visibleMobileBottomTabs = useMemo(() => {
+    const preferred = MOBILE_BOTTOM_TABS.filter((tabId) => canUserViewTab(user, tabId));
+    if (preferred.length >= 4) return preferred.slice(0, 4);
+    const seen = new Set<ActiveTab>(preferred);
+    const extras = visibleNavItems
+      .map((item) => item.id)
+      .filter((id) => !seen.has(id))
+      .slice(0, 4 - preferred.length);
+    return [...preferred, ...extras];
+  }, [user, visibleNavItems]);
+
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
   const [tabHistory, setTabHistory] = useState<ActiveTab[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [previewForceUpdate, setPreviewForceUpdate] = useState(false);
 
   // Double-swipe / double-back exit guard state
   const [exitToastVisible, setExitToastVisible] = useState(false);
@@ -232,6 +265,15 @@ const DashboardShell: React.FC = () => {
     window.localStorage.setItem('netwatch-theme', darkMode ? 'dark' : 'light');
   }, [darkMode]);
 
+  // Enforce RBAC tab access immediately if user role/allowedTabs changes
+  useEffect(() => {
+    if (mode !== 'firebase' || !user) return;
+    if (!canUserViewTab(user, activeTab)) {
+      setActiveTab(getFirstAllowedTab(user));
+      setSelectedDeviceId(null);
+    }
+  }, [mode, user, activeTab]);
+
   // Wait for Firestore cloud vault to finish hydrating before deciding whether first-run setup is needed,
   // so fresh installs / second admin phones automatically receive saved router settings without flashing setup.
   useEffect(() => {
@@ -242,11 +284,11 @@ const DashboardShell: React.FC = () => {
     if (!adminVaultCloudLoaded) return;
     if (!firstRunRedirectedRef.current) {
       firstRunRedirectedRef.current = true;
-      if (!isAdminVaultConfigured(adminVault)) {
+      if (!isAdminVaultConfigured(adminVault) && canUserViewTab(user, 'setup')) {
         setActiveTab('setup');
       }
     }
-  }, [mode, adminVault, adminVaultCloudLoaded]);
+  }, [mode, user, adminVault, adminVaultCloudLoaded]);
 
   const dismissExitToast = useCallback(() => {
     if (exitTimerRef.current !== null) {
@@ -278,7 +320,8 @@ const DashboardShell: React.FC = () => {
   const handleAndroidBack = useCallback(() => {
     const snap = navSnapshotRef.current;
     const now = Date.now();
-    const isAdminDashboard = snap.mode === 'firebase' || snap.mode === 'demo';
+    const isAdminDashboard = snap.mode === 'firebase';
+    const rootTab = getFirstAllowedTab(user);
 
     const decision = reduceBackNavigation(
       isAdminDashboard
@@ -287,7 +330,7 @@ const DashboardShell: React.FC = () => {
             selectedDeviceId: snap.selectedDeviceId,
             activeTab: snap.activeTab,
             tabHistory: snap.tabHistory,
-            rootTab: 'overview',
+            rootTab,
             lastExitPromptAt: lastExitPromptAtRef.current,
           }
         : {
@@ -342,7 +385,7 @@ const DashboardShell: React.FC = () => {
       dismissExitToast();
       void nativeExitApp();
     }
-  }, [dismissExitToast]);
+  }, [dismissExitToast, user]);
 
   // Listen to native Android back button / edge swipe-back event from MainActivity.java
   useEffect(() => {
@@ -407,7 +450,49 @@ const DashboardShell: React.FC = () => {
     );
   }
 
+  // Guard: suspended, pending, or zero-section accounts cannot view admin screens
+  if (!isUserAccountActive(user) || visibleNavItems.length === 0) {
+    return (
+      <div
+        className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-4"
+        dir="rtl"
+      >
+        <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 sm:p-8 text-center space-y-4 shadow-sm">
+          <div className="mx-auto w-12 h-12 rounded-xl bg-amber-100 dark:bg-amber-950/70 text-amber-600 dark:text-amber-400 flex items-center justify-center">
+            <ShieldAlert className="w-6 h-6" />
+          </div>
+          <h1 className="text-lg font-bold text-slate-900 dark:text-white">
+            {user?.disabled
+              ? 'الحساب موقوف مؤقتاً'
+              : user?.role === 'pending'
+                ? 'حسابك بانتظار موافقة الإدارة'
+                : 'لا توجد أقسام مفعّلة لحسابك'}
+          </h1>
+          <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+            {user?.disabled
+              ? 'تم إيقاف حسابك مؤقتاً من قِبل مدير الشبكة. تواصل مع الإدارة لإعادة تفعيل الصلاحيات.'
+              : user?.role === 'pending'
+                ? 'تم تسجيل حسابك بنجاح، يرجى التواصل مع مدير الشبكة لتحديد دورك والأقسام المسموح لك برؤيتها.'
+                : 'لم يتم تحديد أي أقسام مرئية لهذا الحساب بعد. تواصل مع مدير الشبكة لتفعيل الأقسام المطلوبة.'}
+          </p>
+          <div className="text-xs font-mono-num text-slate-400" dir="ltr">
+            {user?.email}
+          </div>
+          <button
+            type="button"
+            onClick={logout}
+            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 text-white text-xs font-bold transition-colors cursor-pointer"
+          >
+            <LogOut className="w-4 h-4" />
+            تسجيل الخروج
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   const handleNavClick = (tab: ActiveTab) => {
+    if (!canUserViewTab(user, tab)) return;
     if (tab !== activeTab) {
       setTabHistory((prev) => {
         const next = [...prev.filter((t) => t !== tab), activeTab];
@@ -423,6 +508,28 @@ const DashboardShell: React.FC = () => {
   const handleOpenDevice = (deviceId: string) => {
     setSelectedDeviceId(deviceId);
     dismissExitToast();
+  };
+
+  const handleNotificationNavigate = (tab: NotificationTargetTab, targetId?: string) => {
+    if (tab === 'alerts' && targetId) {
+      if (canUserViewTab(user, 'alerts')) handleNavClick('alerts');
+      return;
+    }
+    const adminTabs: ActiveTab[] = [
+      'overview',
+      'alerts',
+      'tickets',
+      'billing',
+      'portal',
+      'userman',
+      'users',
+      'settings',
+    ];
+    if (adminTabs.includes(tab as ActiveTab) && canUserViewTab(user, tab as ActiveTab)) {
+      handleNavClick(tab as ActiveTab);
+    } else if (tab === 'devices' && canUserViewTab(user, 'overview')) {
+      handleNavClick('overview');
+    }
   };
 
   const currentTitle = selectedDeviceId
@@ -446,7 +553,7 @@ const DashboardShell: React.FC = () => {
         </div>
 
         <nav className="flex-1 p-3 space-y-1 overflow-y-auto" aria-label="التنقل الرئيسي">
-          {NAV_ITEMS.map((item) => {
+          {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id && !selectedDeviceId;
             return (
@@ -494,12 +601,8 @@ const DashboardShell: React.FC = () => {
               {user?.displayName || user?.email}
             </div>
             <div className="text-slate-500 dark:text-slate-400">
-              {user?.role === 'admin'
-                ? 'صلاحية: مدير (Admin)'
-                : user?.role === 'collector'
-                  ? `صلاحية: محصّل (Collector)${user.collectorZone ? ` · ${user.collectorZone}` : ''}`
-                  : 'صلاحية: مشاهد (Viewer)'}
-              {mode === 'demo' ? ' · وضع تجريبي' : ''}
+              صلاحية: {user ? ROLE_LABELS[user.role] : 'مشاهد'}
+              {user?.collectorZone ? ` · ${user.collectorZone}` : ''}
             </div>
           </div>
           <button
@@ -535,7 +638,7 @@ const DashboardShell: React.FC = () => {
               </button>
             </div>
             <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
-              {NAV_ITEMS.map((item) => {
+              {visibleNavItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.id && !selectedDeviceId;
                 return (
@@ -606,13 +709,17 @@ const DashboardShell: React.FC = () => {
             </h1>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <PWAInstallButton />
+            <NotificationBellButton
+              testId="admin-notif-bell"
+              onNavigate={handleNotificationNavigate}
+            />
             <button
               type="button"
               onClick={() => setDarkMode((d) => !d)}
               aria-label={darkMode ? 'التبديل إلى الوضع الفاتح' : 'التبديل إلى الوضع الداكن'}
-              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
             >
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
@@ -653,10 +760,14 @@ const DashboardShell: React.FC = () => {
               <TopologyPage onSelectDevice={handleOpenDevice} />
             ) : activeTab === 'backups' ? (
               <BackupsPage />
-            ) : activeTab === 'updates' ? (
-              <AppUpdatesPage onPreviewForceGate={() => setPreviewForceUpdate(true)} />
+            ) : activeTab === 'updates' && canUserViewTab(user, 'updates') ? (
+              <AppUpdatesPage />
+            ) : activeTab === 'users' && canUserViewTab(user, 'users') ? (
+              <UsersPermissionsPage />
+            ) : canUserViewTab(user, 'settings') ? (
+              <SettingsPage onNavigateTab={handleNavClick} />
             ) : (
-              <SettingsPage />
+              <OverviewPage onSelectDevice={handleOpenDevice} />
             )}
           </Suspense>
         </main>
@@ -666,9 +777,17 @@ const DashboardShell: React.FC = () => {
       <nav
         aria-label="التنقل السريع للموبايل"
         data-testid="mobile-bottom-nav"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-16 border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md grid grid-cols-5"
+        className={`lg:hidden fixed bottom-0 inset-x-0 z-30 h-16 border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md grid ${
+          visibleMobileBottomTabs.length <= 1
+            ? 'grid-cols-2'
+            : visibleMobileBottomTabs.length === 2
+              ? 'grid-cols-3'
+              : visibleMobileBottomTabs.length === 3
+                ? 'grid-cols-4'
+                : 'grid-cols-5'
+        }`}
       >
-        {MOBILE_BOTTOM_TABS.map((tabId) => {
+        {visibleMobileBottomTabs.map((tabId) => {
           const item = NAV_ITEMS.find((n) => n.id === tabId)!;
           const Icon = item.icon;
           const active = activeTab === tabId && !selectedDeviceId;
@@ -708,11 +827,9 @@ const DashboardShell: React.FC = () => {
         </button>
       </nav>
 
-      <AppUpdateGate
-        previewBlocked={previewForceUpdate}
-        onClosePreview={() => setPreviewForceUpdate(false)}
-        onOpenAdminUpdates={() => handleNavClick('updates')}
-      />
+      <AppUpdateGate onOpenAdminUpdates={() => handleNavClick('updates')} />
+
+      <LiveNotificationToastStack onNavigate={handleNotificationNavigate} />
 
       <ExitGuardToast
         visible={exitToastVisible}
@@ -728,7 +845,9 @@ export default function App() {
     <ErrorBoundary>
       <NetWatchProvider>
         <WispOpsProvider>
-          <DashboardShell />
+          <NotificationProvider>
+            <DashboardShell />
+          </NotificationProvider>
         </WispOpsProvider>
       </NetWatchProvider>
     </ErrorBoundary>

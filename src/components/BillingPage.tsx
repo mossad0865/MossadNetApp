@@ -18,6 +18,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { useNetWatch } from '../context/NetWatchContext';
+import { useNotifications } from '../context/NotificationContext';
 import { useWispOps } from '../context/WispOpsContext';
 import {
   BILLING_STATUS_LABELS,
@@ -84,6 +85,7 @@ export const BillingPage: React.FC = () => {
     saveExpense,
     deleteExpense,
   } = useWispOps();
+  const { notify } = useNotifications();
 
   const [subTab, setSubTab] = useState<'invoices' | 'custody' | 'expenses'>('invoices');
   const [monthFilter, setMonthFilter] = useState<string>('');
@@ -203,7 +205,15 @@ export const BillingPage: React.FC = () => {
         payRef,
         payNotes
       );
-      setNotice(`تم تسجيل السداد للمشترك ${payTarget.customerName} (${payAmount} ج.م).`);
+      const msg = `تم تسجيل السداد للمشترك ${payTarget.customerName} (${payAmount} ج.م).`;
+      setNotice(msg);
+      notify({
+        title: 'تم تسجيل سداد الفاتورة',
+        body: msg,
+        severity: 'success',
+        category: 'billing',
+        targetTab: 'billing',
+      });
       setPayTarget(null);
     } finally {
       setBusy(false);
@@ -231,7 +241,15 @@ export const BillingPage: React.FC = () => {
         settledToAdmin: isAdmin,
         dueDate: newInvDue,
       });
-      setNotice(`تمت إضافة الفاتورة بنجاح للمشترك ${newInvName.trim()}.`);
+      const msg = `تمت إضافة الفاتورة بنجاح للمشترك ${newInvName.trim()}.`;
+      setNotice(msg);
+      notify({
+        title: 'تم إصدار فاتورة جديدة',
+        body: msg,
+        severity: 'success',
+        category: 'billing',
+        targetTab: 'billing',
+      });
       setShowNewInvoice(false);
       setNewInvName('');
       setNewInvPhone('');
@@ -247,10 +265,12 @@ export const BillingPage: React.FC = () => {
     if (!expTitle.trim() || !(Number(expAmount) > 0)) return;
     setBusy(true);
     try {
+      const title = expTitle.trim();
+      const amountNum = Number(expAmount);
       await saveExpense({
         category: expCategory,
-        title: expTitle.trim(),
-        amountEgp: Number(expAmount),
+        title,
+        amountEgp: amountNum,
         date: expDate,
         notes: expNotes.trim() || undefined,
         createdBy: user?.uid || 'admin',
@@ -259,6 +279,13 @@ export const BillingPage: React.FC = () => {
       setExpAmount('');
       setExpNotes('');
       setNotice('تم تسجيل المصروف وتحديث صافي الربح.');
+      notify({
+        title: 'تم تسجيل المصروف',
+        body: `${title} — ${amountNum} ج.م`,
+        severity: 'info',
+        category: 'billing',
+        targetTab: 'billing',
+      });
     } finally {
       setBusy(false);
     }

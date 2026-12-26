@@ -872,24 +872,14 @@ export const MikrotikExplorerPage: React.FC = () => {
             onSubmit={handleConnect}
             className="xl:col-span-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-5"
           >
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                  <Router className="w-5 h-5 text-sky-600 dark:text-sky-400" />
-                  الاتصال المباشر بجهاز الميكروتيك (MikroTik Live)
-                </h2>
-                <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                  أدخل بيانات الدخول لقراءة كل محتويات الراوتر مباشرة: الواجهات، عملاء PPPoE والهوتسبوت والوايرلس، سجلات DHCP Leases، الـ Queues، حساسات الحرارة والـ LEDs، والسجل الحي.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={handleStartDemo}
-                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 text-xs font-semibold hover:bg-sky-100 dark:hover:bg-sky-900/50 transition-colors cursor-pointer"
-              >
-                <PlugZap className="w-4 h-4" />
-                تشغيل محاكاة ميكروتيك حية
-              </button>
+            <div>
+              <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Router className="w-5 h-5 text-sky-600 dark:text-sky-400" />
+                الاتصال المباشر بجهاز الميكروتيك (MikroTik Live)
+              </h2>
+              <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+                أدخل بيانات الدخول لقراءة كل محتويات الراوتر مباشرة: الواجهات، عملاء PPPoE والهوتسبوت والوايرلس، سجلات DHCP Leases، الـ Queues، حساسات الحرارة والـ LEDs، والسجل الحي.
+              </p>
             </div>
 
             {errorMsg && (

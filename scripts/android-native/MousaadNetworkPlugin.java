@@ -11,6 +11,9 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import android.Manifest;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -21,6 +24,8 @@ import android.os.Build;
 import android.os.PowerManager;
 import android.provider.Settings;
 import androidx.core.app.ActivityCompat;
+import androidx.core.app.NotificationCompat;
+import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 
@@ -1455,6 +1460,138 @@ public class MousaadNetworkPlugin extends Plugin {
                     }
                 }
             });
+        }
+    }
+
+    private static final String ALERTS_CHANNEL_ID = "mossad_alerts_channel";
+
+    private void ensureAlertsNotificationChannel(Context ctx) {
+        if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            if (nm.getNotificationChannel(ALERTS_CHANNEL_ID) != null) return;
+            NotificationChannel ch = new NotificationChannel(
+                    ALERTS_CHANNEL_ID,
+                    "تنبيهات Mossad Net الفورية",
+                    NotificationManager.IMPORTANCE_HIGH
+            );
+            ch.setDescription("إشعارات أعطال الشبكة وطلبات التجديد وتحديثات الباقة والردود");
+            ch.enableVibration(true);
+            ch.setVibrationPattern(new long[]{0, 180, 90, 180});
+            nm.createNotificationChannel(ch);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean isNotificationPermissionGranted(Context ctx) {
+        if (ctx == null) return false;
+        if (Build.VERSION.SDK_INT >= 33) {
+            return ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS)
+                    == PackageManager.PERMISSION_GRANTED;
+        }
+        try {
+            return NotificationManagerCompat.from(ctx).areNotificationsEnabled();
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    @PluginMethod
+    public void getNotificationPermission(PluginCall call) {
+        Context ctx = getContext();
+        boolean granted = isNotificationPermissionGranted(ctx);
+        JSObject ret = new JSObject();
+        ret.put("granted", granted);
+        ret.put("denied", !granted && Build.VERSION.SDK_INT < 33);
+        ret.put("sdkInt", Build.VERSION.SDK_INT);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void requestNotificationPermission(PluginCall call) {
+        Context ctx = getContext();
+        ensureAlertsNotificationChannel(ctx);
+        boolean granted = isNotificationPermissionGranted(ctx);
+        boolean requested = false;
+        if (!granted && Build.VERSION.SDK_INT >= 33 && getActivity() != null) {
+            try {
+                ActivityCompat.requestPermissions(
+                        getActivity(),
+                        new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                        4403
+                );
+                requested = true;
+            } catch (Exception ignored) {
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("granted", isNotificationPermissionGranted(ctx));
+        ret.put("requested", requested);
+        ret.put("sdkInt", Build.VERSION.SDK_INT);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void showLocalNotification(PluginCall call) {
+        Context ctx = getContext();
+        String title = safeStr(call.getString("title", "تنبيه Mossad Net"), "تنبيه Mossad Net");
+        String body = safeStr(call.getString("body", ""), "");
+        String tag = safeStr(call.getString("tag", ""), "");
+        String severity = safeStr(call.getString("severity", "info"), "info").toLowerCase(Locale.US);
+
+        try {
+            ensureAlertsNotificationChannel(ctx);
+            if (!isNotificationPermissionGranted(ctx)) {
+                JSObject ret = new JSObject();
+                ret.put("ok", false);
+                call.resolve(ret);
+                return;
+            }
+
+            Intent openIntent = new Intent(ctx, MainActivity.class);
+            openIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                piFlags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent pendingIntent = PendingIntent.getActivity(ctx, 4410, openIntent, piFlags);
+
+            int smallIcon = ctx.getApplicationInfo().icon;
+            if (smallIcon == 0) {
+                smallIcon = android.R.drawable.ic_dialog_info;
+            }
+
+            int priority = "critical".equals(severity)
+                    ? NotificationCompat.PRIORITY_MAX
+                    : "warning".equals(severity)
+                    ? NotificationCompat.PRIORITY_HIGH
+                    : NotificationCompat.PRIORITY_DEFAULT;
+
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, ALERTS_CHANNEL_ID)
+                    .setSmallIcon(smallIcon)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                    .setContentIntent(pendingIntent)
+                    .setAutoCancel(true)
+                    .setPriority(priority)
+                    .setDefaults(NotificationCompat.DEFAULT_ALL);
+
+            int notifId = !tag.isEmpty()
+                    ? (Math.abs(tag.hashCode()) % 800000) + 10000
+                    : (int) (System.currentTimeMillis() % 800000) + 10000;
+
+            NotificationManagerCompat.from(ctx).notify(notifId, builder.build());
+
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            ret.put("notificationId", notifId);
+            call.resolve(ret);
+        } catch (Exception ex) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            call.resolve(ret);
         }
     }
 

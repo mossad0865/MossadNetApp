@@ -533,7 +533,7 @@ func (r *Runner) runFastCycle(ctx context.Context) {
 	if !r.isMikrotikInBackoff() {
 		r.fulfillRefreshRequests(cctx, fb, cfg)
 	}
-	if !r.isMikrotikInBackoff() && time.Since(r.lastCommandsRun) >= 60*time.Second {
+	if !r.isMikrotikInBackoff() && time.Since(r.lastCommandsRun) >= 30*time.Second {
 		r.lastCommandsRun = time.Now()
 		r.executePendingCommands(cctx, fb, cfg)
 	}
@@ -977,6 +977,98 @@ func (r *Runner) executePendingCommands(ctx context.Context, fb *firebase.Client
 				_ = r.telegram.SendDocument(ctx, cfg.TelegramBotToken, cfg.TelegramChatID, fname, data, "📦 نسخة احتياطية فورية من وحدة OpenWrt")
 			}
 		}
+
+		// When an auto-renewal command succeeds, immediately sync that subscriber's fresh portalProfile
+		var postOps []firebase.CommitOp
+		if cmdType == "renew_package" {
+			paramStr := func(k string) string {
+				if v, ok := params[k]; ok && v != nil {
+					return strings.TrimSpace(fmt.Sprintf("%v", v))
+				}
+				return ""
+			}
+			clientName := paramStr("clientName")
+			targetKey := paramStr("accessKey")
+			renewalID := paramStr("renewalId")
+			reqProf := paramStr("profile")
+
+			if execErr == nil && clientName != "" && portal.IsValidAccessKey(targetKey) {
+				var existingPtr *portal.Profile
+				if exDoc, exists, getErr := fb.GetDocument(ctx, "portalProfiles", targetKey); getErr == nil && exists {
+					exProf := portal.ProfileFromFirestoreMap(exDoc.ID, exDoc.Fields)
+					existingPtr = &exProf
+				}
+				nowISO := time.Now().UTC().Format(time.RFC3339)
+				var refreshed portal.Profile
+				hasRefreshed := false
+				if snap, snapErr := sess.FetchUserManSnapshot(cfg.UserManVersion); snapErr == nil && snap != nil {
+					r.updateMikrotikStatusFromSnap(snap)
+					pCfg := r.loadPortalConfig(ctx, fb)
+					for _, u := range snap.Users {
+						if strings.EqualFold(strings.TrimSpace(u.Name), clientName) {
+							if built, valid := portal.BuildFromUserMan(u, pCfg, existingPtr, nowISO); valid {
+								refreshed = built
+								hasRefreshed = true
+							}
+							break
+						}
+					}
+				}
+				if !hasRefreshed && existingPtr != nil {
+					refreshed = *existingPtr
+					refreshed.DownloadUsed = 0
+					refreshed.UploadUsed = 0
+					refreshed.UptimeUsed = "0s"
+					if reqProf != "" {
+						refreshed.Profile = reqProf
+					}
+					hasRefreshed = true
+				}
+				if hasRefreshed {
+					refreshed.AccessKey = targetKey
+					refreshed.Enabled = true
+					refreshed.CustomerPaused = false
+					refreshed.Status = "active"
+					refreshed.LastSyncedAt = nowISO
+					r.updatePortalCache(refreshed)
+					postOps = append(postOps, firebase.CommitOp{
+						Collection:       "portalProfiles",
+						DocID:            targetKey,
+						IsPatch:          false,
+						Fields:           refreshed.ToFirestoreMap(),
+						ServerTimeFields: []string{"updatedAt"},
+					})
+				}
+			}
+
+			if renewalID != "" {
+				execSt := "completed"
+				execNote := resMsg
+				if execErr != nil {
+					execSt = "failed"
+					execNote = "فشل التنفيذ على الميكروتيك: " + execErr.Error()
+				}
+				postOps = append(postOps, firebase.CommitOp{
+					Collection: "renewalRequests",
+					DocID:      renewalID,
+					IsPatch:    true,
+					Fields: map[string]any{
+						"executionStatus": execSt,
+						"executionNote":   truncateStr(execNote, 290),
+					},
+				})
+			}
+
+			if cfg.TelegramBotToken != "" && cfg.TelegramChatID != "" {
+				if execErr == nil {
+					_ = r.telegram.SendHTML(ctx, cfg.TelegramBotToken, cfg.TelegramChatID,
+						fmt.Sprintf("✅ <b>اكتمل التجديد التلقائي — Mossad Net</b>\nالمشترك: <code>%s</code>\nالباقة: <b>%s</b>\nتم تصفير الاستهلاك وإعادة التفعيل على الميكروتيك بنجاح.", clientName, reqProf))
+				} else {
+					_ = r.telegram.SendHTML(ctx, cfg.TelegramBotToken, cfg.TelegramChatID,
+						fmt.Sprintf("⚠️ <b>تعذر التجديد التلقائي — Mossad Net</b>\nالمشترك: <code>%s</code>\nالباقة: <b>%s</b>\nالسبب: %s", clientName, reqProf, truncateStr(execErr.Error(), 200)))
+				}
+			}
+		}
 		_ = sess.Close()
 
 		st := "done"
@@ -984,7 +1076,7 @@ func (r *Runner) executePendingCommands(ctx context.Context, fb *firebase.Client
 			st = "failed"
 			resMsg = "فشل التنفيذ: " + execErr.Error()
 		}
-		if err := fb.CommitWrites(ctx, []firebase.CommitOp{{
+		allOps := append([]firebase.CommitOp{{
 			Collection: "commands",
 			DocID:      cmdDoc.ID,
 			IsPatch:    true,
@@ -992,7 +1084,8 @@ func (r *Runner) executePendingCommands(ctx context.Context, fb *firebase.Client
 				"status": st,
 				"result": truncateStr(resMsg, 480),
 			},
-		}}); err != nil {
+		}}, postOps...)
+		if err := fb.CommitWrites(ctx, allOps); err != nil {
 			r.noteRulesHintIfNeeded(err)
 		} else {
 			r.mu.Lock()
@@ -1062,10 +1155,16 @@ func (r *Runner) SyncPortalProfilesNow(ctx context.Context, deltaOnly bool) (int
 		}
 		for _, d := range existingDocs {
 			prof := portal.ProfileFromFirestoreMap(d.ID, d.Fields)
+			// Skip superseded old keys created when a customer changed their app password
+			if prof.MigratedToKey != "" {
+				continue
+			}
 			existingByKey[prof.AccessKey] = prof
 			uKey := strings.ToLower(strings.TrimSpace(prof.UMUsername))
 			if uKey != "" {
-				existingByUser[uKey] = prof
+				if prev, exists := existingByUser[uKey]; !exists || (!prev.Enabled && prof.Enabled) {
+					existingByUser[uKey] = prof
+				}
 			}
 		}
 		r.mu.Lock()

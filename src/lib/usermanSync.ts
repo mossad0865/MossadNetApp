@@ -3,6 +3,7 @@ import { isAdminVaultConfigured } from './adminVault';
 import { buildBackendApiHeaders, resolveApiBaseUrl, shouldUseDirectNativeNetwork } from './apiBase';
 import {
   nativeConnectUserManager,
+  nativeExecuteUserManagerAction,
   nativeSyncSubscribersToUserManager,
   parseUserManUrlClient,
   type NativeUserManConfig,
@@ -278,4 +279,182 @@ export async function pullUserManagerSnapshot(
     };
   }
 }
+
+export interface MikroTikRenewResult {
+  ok: boolean;
+  message: string;
+  snapshot?: UserManSnapshot;
+  skippedReason?: 'vault_unconfigured' | 'unreachable';
+  error?: string;
+}
+
+/**
+ * Executes an atomic package renewal (clear old profile, reset counters, enable account,
+ * activate requested profile, and disconnect active sessions) directly on MikroTik User Manager
+ * when the admin device is on the local LAN (Android Native TCP or Desktop/Local Express).
+ */
+export async function renewSubscriberOnMikrotik(
+  adminVault: LocalAdminVault,
+  portalConfig: PortalConfig,
+  umUsername: string,
+  profile: string,
+  options?: { timeoutMs?: number }
+): Promise<MikroTikRenewResult> {
+  const cleanUser = umUsername.trim();
+  const cleanProfile = profile.trim();
+  if (!cleanUser || !cleanProfile) {
+    return {
+      ok: false,
+      message: 'اسم المشترك والباقة المطلوبة إلزاميان للتجديد.',
+      error: 'اسم المشترك والباقة المطلوبة إلزاميان للتجديد.',
+    };
+  }
+
+  const cfgRes = resolveUserManSyncConfig(adminVault, portalConfig);
+  if (!cfgRes.ok) {
+    return {
+      ok: false,
+      skippedReason: 'vault_unconfigured',
+      message: 'بيانات دخول الميكروتيك غير مضبوطة على هذا الجهاز.',
+      error: 'بيانات دخول الميكروتيك غير مضبوطة على هذا الجهاز.',
+    };
+  }
+
+  const usingNative = shouldUseDirectNativeNetwork(false);
+  try {
+    if (usingNative) {
+      const parsed = parseUserManUrlClient(cfgRes.url);
+      const nativeCfg: NativeUserManConfig = {
+        url: parsed.normalizedUrl,
+        host: parsed.host,
+        webPort: parsed.webPort,
+        apiPort: cfgRes.apiPort,
+        basePath: parsed.basePath,
+        useHttps: parsed.useHttps,
+        useApiTls: cfgRes.useApiTls,
+        username: cfgRes.username,
+        password: cfgRes.password,
+        preferredVersion: cfgRes.version,
+        transport: 'api',
+      };
+      const conn = await nativeConnectUserManager(nativeCfg);
+      const matchedUser = conn.snapshot.users.find(
+        (u) => u.name.trim().toLowerCase() === cleanUser.toLowerCase()
+      );
+      const res = await nativeExecuteUserManagerAction(nativeCfg, conn.version, 'renew_package', {
+        id: matchedUser?.id || '',
+        name: matchedUser?.name || cleanUser,
+        username: matchedUser?.name || cleanUser,
+        profile: cleanProfile,
+        group: matchedUser?.group || '',
+        disconnectSession: true,
+      });
+      return {
+        ok: true,
+        message: res.message,
+        snapshot: res.snapshot,
+      };
+    }
+
+    const controller = new AbortController();
+    const timeoutId =
+      typeof window !== 'undefined'
+        ? window.setTimeout(() => controller.abort(), options?.timeoutMs ?? 15_000)
+        : null;
+    let sessionToken = '';
+    const apiBase = resolveApiBaseUrl(false, '');
+    const headers = await buildBackendApiHeaders();
+
+    try {
+      const connRes = await fetch(`${apiBase}/api/userman/connect`, {
+        method: 'POST',
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify({
+          url: cfgRes.url,
+          version: cfgRes.version,
+          transport: 'api',
+          apiPort: cfgRes.apiPort,
+          useApiTls: cfgRes.useApiTls,
+          username: cfgRes.username,
+          password: cfgRes.password,
+        }),
+      });
+      const connData = await connRes.json().catch(() => ({}));
+      if (!connRes.ok || !connData.sessionToken || !connData.snapshot) {
+        const errText = String(connData.error || 'تعذر الوصول للميكروتيك على الشبكة المحلية.');
+        return {
+          ok: false,
+          skippedReason: 'unreachable',
+          message: errText,
+          error: errText,
+        };
+      }
+      sessionToken = String(connData.sessionToken);
+      const snap = connData.snapshot as UserManSnapshot;
+      const matchedUser = snap.users.find(
+        (u) => u.name.trim().toLowerCase() === cleanUser.toLowerCase()
+      );
+
+      const actRes = await fetch(`${apiBase}/api/userman/action`, {
+        method: 'POST',
+        headers: {
+          ...headers,
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          action: 'renew_package',
+          params: {
+            id: matchedUser?.id || '',
+            name: matchedUser?.name || cleanUser,
+            username: matchedUser?.name || cleanUser,
+            profile: cleanProfile,
+            group: matchedUser?.group || '',
+            disconnectSession: true,
+          },
+        }),
+      });
+      const actData = await actRes.json().catch(() => ({}));
+      if (!actRes.ok) {
+        const errText = String(actData.error || 'فشل تنفيذ تجديد الباقة في اليوزر مانجر.');
+        return {
+          ok: false,
+          message: errText,
+          error: errText,
+        };
+      }
+      return {
+        ok: true,
+        message: String(actData.message || `تم تجديد الباقة (${cleanProfile}) وتصفير الاستهلاك بنجاح.`),
+        snapshot: actData.snapshot as UserManSnapshot | undefined,
+      };
+    } finally {
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      if (sessionToken) {
+        void fetch(`${apiBase}/api/userman/disconnect`, {
+          method: 'POST',
+          headers: {
+            ...headers,
+            Authorization: `Bearer ${sessionToken}`,
+          },
+        }).catch(() => undefined);
+      }
+    }
+  } catch (err) {
+    const msg =
+      err instanceof Error
+        ? err.name === 'AbortError'
+          ? 'انتهت مهلة الاتصال بالراوتر على الشبكة المحلية.'
+          : err.message
+        : 'تعذر الاتصال باليوزر مانجر بالميكروتيك.';
+    return {
+      ok: false,
+      skippedReason: 'unreachable',
+      message: msg,
+      error: msg,
+    };
+  }
+}
+
 

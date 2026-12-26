@@ -125,6 +125,25 @@ interface MousaadNetworkPluginInterface {
     batteryOptimizationIgnored: boolean;
   }>;
 
+  showLocalNotification(options: {
+    title: string;
+    body: string;
+    tag?: string;
+    severity?: string;
+  }): Promise<{ ok: boolean; notificationId?: number }>;
+
+  getNotificationPermission(): Promise<{
+    granted: boolean;
+    denied: boolean;
+    sdkInt: number;
+  }>;
+
+  requestNotificationPermission(): Promise<{
+    granted: boolean;
+    requested: boolean;
+    sdkInt: number;
+  }>;
+
   exitApp(): Promise<void>;
 }
 
@@ -2240,4 +2259,55 @@ export async function nativeFetchCustomerPortalUsage(
     };
   }
 }
+
+// =========================================================================
+// Native Android High-Priority Local Notifications
+// =========================================================================
+
+export async function nativeGetNotificationPermission(): Promise<{
+  granted: boolean;
+  denied: boolean;
+  sdkInt: number;
+} | null> {
+  if (!isNativeAndroidNetworkAvailable()) return null;
+  try {
+    return await MousaadNetwork.getNotificationPermission();
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeRequestNotificationPermission(): Promise<{
+  granted: boolean;
+  requested: boolean;
+  sdkInt: number;
+} | null> {
+  if (!isNativeAndroidNetworkAvailable()) return null;
+  try {
+    return await MousaadNetwork.requestNotificationPermission();
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeShowLocalNotification(opts: {
+  title: string;
+  body: string;
+  tag?: string;
+  severity?: string;
+}): Promise<boolean> {
+  if (!isNativeAndroidNetworkAvailable()) return false;
+  try {
+    const res = await MousaadNetwork.showLocalNotification({
+      title: opts.title,
+      body: opts.body,
+      tag: opts.tag || '',
+      severity: opts.severity || 'info',
+    });
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
 

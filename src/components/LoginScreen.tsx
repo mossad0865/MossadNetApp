@@ -5,7 +5,6 @@ import {
   Lock,
   Mail,
   Phone,
-  PlayCircle,
   Radio,
   Shield,
   ShieldCheck,
@@ -20,9 +19,7 @@ export const LoginScreen: React.FC = () => {
   const {
     loginWithEmail,
     loginWithGoogle,
-    enterDemoMode,
     loginAsCustomer,
-    enterDemoCustomerMode,
     authError,
     firebaseReachable,
   } = useNetWatch();
@@ -166,7 +163,7 @@ export const LoginScreen: React.FC = () => {
 
         {!firebaseReachable && (
           <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-xs text-amber-800 dark:text-amber-200">
-            يتعذر الاتصال حالياً بخادم Firebase. يمكنك المتابعة عبر الوضع التجريبي أو الشبكة المحلية.
+            يتعذر الاتصال حالياً بخادم Firebase. تحقق من اتصال الإنترنت أو الشبكة المحلية ثم حاول مرة أخرى.
           </div>
         )}
 
@@ -261,21 +258,6 @@ export const LoginScreen: React.FC = () => {
                 {submitting ? 'جاري فتح حسابك...' : 'دخول لحسابي ومتابعة الاستهلاك'}
               </button>
             </form>
-
-            <div className="relative flex items-center py-0.5">
-              <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
-              <span className="mx-3 text-xs text-slate-400">أو</span>
-              <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
-            </div>
-
-            <button
-              type="button"
-              onClick={enterDemoCustomerMode}
-              className="w-full py-2.5 px-4 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
-            >
-              <PlayCircle className="w-4 h-4 text-sky-500" />
-              معاينة بوابة العميل (تجريبي)
-            </button>
 
             <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-start gap-2 text-xs text-slate-500 dark:text-slate-400">
               <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
@@ -378,15 +360,6 @@ export const LoginScreen: React.FC = () => {
                 className="w-full py-2.5 px-4 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 text-sm font-medium transition-colors cursor-pointer"
               >
                 تسجيل الدخول بحساب Google
-              </button>
-
-              <button
-                type="button"
-                onClick={enterDemoMode}
-                className="w-full py-2.5 px-4 rounded-lg bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 text-white text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer"
-              >
-                <PlayCircle className="w-4 h-4" />
-                معاينة لوحة الإدارة بالوضع التجريبي (Demo)
               </button>
             </div>
 

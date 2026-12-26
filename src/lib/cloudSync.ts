@@ -104,7 +104,10 @@ export function sanitizePortalProfileForCloud(
     status,
     online: Boolean(raw.online),
     framedIp: trimSlice(raw.framedIp, 45) || undefined,
+    portalPassword: trimSlice(raw.portalPassword, 32) || undefined,
     portalPasswordHint: trimSlice(raw.portalPasswordHint, 32) || undefined,
+    previousAccessKey: isValidCloudAccessKey(raw.previousAccessKey) ? raw.previousAccessKey : undefined,
+    migratedToKey: isValidCloudAccessKey(raw.migratedToKey) ? raw.migratedToKey : undefined,
     enabled: raw.enabled !== false,
     customerPaused: raw.status === 'disabled' ? Boolean(raw.customerPaused) : false,
     lat:
@@ -148,7 +151,10 @@ export function sanitizePortalProfileForCloud(
   if (normalized.endTime) firestoreData.endTime = normalized.endTime;
   if (normalized.uptimeLimit) firestoreData.uptimeLimit = normalized.uptimeLimit;
   if (normalized.framedIp) firestoreData.framedIp = normalized.framedIp;
+  if (normalized.portalPassword) firestoreData.portalPassword = normalized.portalPassword;
   if (normalized.portalPasswordHint) firestoreData.portalPasswordHint = normalized.portalPasswordHint;
+  if (normalized.previousAccessKey) firestoreData.previousAccessKey = normalized.previousAccessKey;
+  if (normalized.migratedToKey) firestoreData.migratedToKey = normalized.migratedToKey;
   if (normalized.lat !== undefined) firestoreData.lat = normalized.lat;
   if (normalized.lng !== undefined) firestoreData.lng = normalized.lng;
   if (updatedAtSentinel !== undefined) firestoreData.updatedAt = updatedAtSentinel;

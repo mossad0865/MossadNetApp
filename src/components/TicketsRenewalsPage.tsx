@@ -3,16 +3,20 @@ import {
   AlertTriangle,
   Bell,
   CheckCircle2,
+  Clock,
   CreditCard,
   Headphones,
+  Loader2,
   Megaphone,
   MessageCircle,
   Plus,
   Send,
   Trash2,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import { useNetWatch } from '../context/NetWatchContext';
+import { useNotifications } from '../context/NotificationContext';
 import { useWispOps } from '../context/WispOpsContext';
 import {
   PAYMENT_METHOD_LABELS,
@@ -38,6 +42,7 @@ export const TicketsRenewalsPage: React.FC = () => {
     saveAnnouncement,
     deleteAnnouncement,
   } = useWispOps();
+  const { notify } = useNotifications();
 
   const [subTab, setSubTab] = useState<'renewals' | 'tickets' | 'announcements'>('renewals');
   const [ticketFilter, setTicketFilter] = useState<'all' | TicketStatus>('all');
@@ -70,12 +75,21 @@ export const TicketsRenewalsPage: React.FC = () => {
   const handleReviewRenewal = async (requestId: string, decision: 'approved' | 'rejected') => {
     setBusy(true);
     try {
-      await reviewRenewalRequest(requestId, decision, adminNotes[requestId] || undefined);
-      setNotice(
-        decision === 'approved'
-          ? 'تمت الموافقة على طلب التجديد وتسجيل فاتورة مسددة تلقائياً في دفتر الحسابات.'
-          : 'تم رفض طلب التجديد وإبلاغ المشترك في بوابته.'
-      );
+      const res = await reviewRenewalRequest(requestId, decision, adminNotes[requestId] || undefined);
+      const msg =
+        res?.message ||
+        (decision === 'approved'
+          ? 'تمت الموافقة على طلب التجديد وتفعيل الباقة تلقائياً وتسجيل الفاتورة.'
+          : 'تم رفض طلب التجديد وإبلاغ المشترك في بوابته.');
+      setNotice(msg);
+      notify({
+        title: decision === 'approved' ? 'تمت الموافقة على طلب التجديد' : 'تم رفض طلب التجديد',
+        body: msg,
+        severity: decision === 'approved' ? 'success' : 'warning',
+        category: 'renewal',
+        targetTab: 'tickets',
+        persistInInbox: true,
+      });
     } finally {
       setBusy(false);
     }
@@ -88,7 +102,15 @@ export const TicketsRenewalsPage: React.FC = () => {
         status,
         adminReply: replyDrafts[ticketId],
       });
-      setNotice(`تم تحديث حالة البلاغ إلى (${TICKET_STATUS_LABELS[status]}).`);
+      const msg = `تم تحديث حالة البلاغ إلى (${TICKET_STATUS_LABELS[status]}).`;
+      setNotice(msg);
+      notify({
+        title: 'تم إرسال الرد وتحديث البلاغ',
+        body: msg,
+        severity: status === 'resolved' ? 'success' : 'info',
+        category: 'ticket',
+        targetTab: 'tickets',
+      });
     } finally {
       setBusy(false);
     }
@@ -99,8 +121,9 @@ export const TicketsRenewalsPage: React.FC = () => {
     if (!annTitle.trim() || !annMessage.trim()) return;
     setBusy(true);
     try {
+      const title = annTitle.trim();
       await saveAnnouncement({
-        title: annTitle.trim(),
+        title,
         message: annMessage.trim(),
         severity: annSeverity,
         affectedSite: annSite.trim() || 'الكل',
@@ -108,7 +131,15 @@ export const TicketsRenewalsPage: React.FC = () => {
       });
       setAnnTitle('');
       setAnnMessage('');
-      setNotice('تم نشر الإعلان — يظهر الآن مباشرة أعلى بوابة كل المشتركين.');
+      const msg = 'تم نشر الإعلان — يظهر الآن مباشرة أعلى بوابة كل المشتركين مع إشعار فوري.';
+      setNotice(msg);
+      notify({
+        title: `تم نشر إعلان: ${title}`,
+        body: msg,
+        severity: annSeverity === 'outage' ? 'warning' : 'success',
+        category: 'announcement',
+        targetTab: 'tickets',
+      });
     } finally {
       setBusy(false);
     }
@@ -285,17 +316,20 @@ export const TicketsRenewalsPage: React.FC = () => {
                         />
                         <div className="flex items-center gap-2">
                           <button
+                            type="button"
+                            data-testid={`approve-renew-${req.id}`}
                             disabled={busy}
                             onClick={() => handleReviewRenewal(req.id, 'approved')}
-                            className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
+                            className="flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
                           >
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            اعتماد وتسجيل السداد
+                            <Zap className="w-3.5 h-3.5" />
+                            موافقة وتجديد تلقائي
                           </button>
                           <button
+                            type="button"
                             disabled={busy}
                             onClick={() => handleReviewRenewal(req.id, 'rejected')}
-                            className="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-lg bg-rose-600/15 hover:bg-rose-600/25 text-rose-600 dark:text-rose-400 text-xs font-semibold"
+                            className="inline-flex items-center justify-center gap-1 px-3 py-2.5 rounded-lg bg-rose-600/15 hover:bg-rose-600/25 disabled:opacity-50 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
                           >
                             <XCircle className="w-3.5 h-3.5" />
                             رفض
@@ -303,22 +337,61 @@ export const TicketsRenewalsPage: React.FC = () => {
                         </div>
                       </div>
                     ) : (
-                      <div className="flex items-center justify-between pt-1 text-[11px] text-slate-500">
-                        <span>
-                          بواسطة: {req.reviewedBy || 'الإدارة'}
-                          {req.adminNote ? ` — ${req.adminNote}` : ''}
-                        </span>
-                        {req.status === 'approved' && (
-                          <a
-                            href={receiptUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-green-600/15 text-green-700 dark:text-green-400 font-semibold"
+                      <div className="space-y-2 pt-1">
+                        {req.status === 'approved' && req.executionStatus && req.executionStatus !== 'idle' && (
+                          <div
+                            className={`rounded-lg border px-3 py-2 text-[11px] flex items-start gap-2 ${
+                              req.executionStatus === 'completed'
+                                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                : req.executionStatus === 'failed'
+                                  ? 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                                  : req.executionStatus === 'executing'
+                                    ? 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                                    : 'border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
+                            }`}
                           >
-                            <MessageCircle className="w-3 h-3" />
-                            إرسال إيصال واتساب
-                          </a>
+                            {req.executionStatus === 'completed' ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            ) : req.executionStatus === 'executing' ? (
+                              <Loader2 className="w-3.5 h-3.5 shrink-0 mt-0.5 animate-spin" />
+                            ) : req.executionStatus === 'failed' ? (
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            ) : (
+                              <Clock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            )}
+                            <div>
+                              <div className="font-bold">
+                                {req.executionStatus === 'completed'
+                                  ? 'تم تفعيل الباقة وتصفير العدادات على الميكروتيك'
+                                  : req.executionStatus === 'executing'
+                                    ? 'جاري التنفيذ التلقائي على الميكروتيك...'
+                                    : req.executionStatus === 'failed'
+                                      ? 'تعذر التفعيل التلقائي'
+                                      : 'مجدول لدى سيرفر OpenWrt للتنفيذ التلقائي'}
+                              </div>
+                              {req.executionNote && (
+                                <div className="opacity-90 mt-0.5">{req.executionNote}</div>
+                              )}
+                            </div>
+                          </div>
                         )}
+                        <div className="flex items-center justify-between text-[11px] text-slate-500">
+                          <span>
+                            بواسطة: {req.reviewedBy || 'الإدارة'}
+                            {req.adminNote ? ` — ${req.adminNote}` : ''}
+                          </span>
+                          {req.status === 'approved' && (
+                            <a
+                              href={receiptUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-green-600/15 text-green-700 dark:text-green-400 font-semibold"
+                            >
+                              <MessageCircle className="w-3 h-3" />
+                              إرسال إيصال واتساب
+                            </a>
+                          )}
+                        </div>
                       </div>
                     )}
                   </div>

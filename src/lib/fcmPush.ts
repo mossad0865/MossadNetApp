@@ -1,8 +1,29 @@
 import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { db, firebaseApp } from './firebase';
+import {
+  isNativeAndroidNetworkAvailable,
+  nativeGetNotificationPermission,
+  nativeRequestNotificationPermission,
+  nativeShowLocalNotification,
+} from './nativeBridge';
+import type { NotificationSeverity } from './notificationEngine';
 
 const VAPID_STORAGE_KEY = 'mossad_fcm_vapid_key_v1';
 const FCM_TOKEN_STORAGE_KEY = 'mossad_fcm_device_token_v1';
+
+export type NotificationPlatform = 'web' | 'android' | 'desktop';
+export type UnifiedNotificationPermission = NotificationPermission | 'unsupported';
+
+export function detectNotificationPlatform(): NotificationPlatform {
+  if (isNativeAndroidNetworkAvailable()) return 'android';
+  if (
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as { mossadDesktop?: { isDesktop?: boolean } }).mossadDesktop?.isDesktop)
+  ) {
+    return 'desktop';
+  }
+  return 'web';
+}
 
 export function loadSavedVapidKey(): string {
   try {
@@ -31,33 +52,60 @@ export function loadSavedFcmToken(): string {
   }
 }
 
+export async function getUnifiedNotificationPermission(): Promise<UnifiedNotificationPermission> {
+  if (isNativeAndroidNetworkAvailable()) {
+    const res = await nativeGetNotificationPermission();
+    if (res) return res.granted ? 'granted' : res.denied ? 'denied' : 'default';
+  }
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return 'unsupported';
+  }
+  return Notification.permission;
+}
+
+export async function requestUnifiedNotificationPermission(): Promise<UnifiedNotificationPermission> {
+  if (isNativeAndroidNetworkAvailable()) {
+    const res = await nativeRequestNotificationPermission();
+    if (res) return res.granted ? 'granted' : 'denied';
+  }
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return 'unsupported';
+  }
+  try {
+    return await Notification.requestPermission();
+  } catch {
+    return Notification.permission;
+  }
+}
+
 export interface FcmRegistrationResult {
   ok: boolean;
   token?: string;
-  permission: NotificationPermission | 'unsupported';
+  permission: UnifiedNotificationPermission;
   message: string;
 }
 
 /**
- * Requests browser Notification permission, registers `/firebase-messaging-sw.js`,
+ * Requests OS/browser Notification permission, registers `/firebase-messaging-sw.js`,
  * retrieves a real Firebase Cloud Messaging device token (when VAPID key is configured),
  * and persists it under `/fcmTokens/{docId}` for admin push alerts.
  */
 export async function registerAdminFcmPush(opts: {
   uid: string;
   vapidKey?: string;
-  platform: 'web' | 'android' | 'desktop';
-  isDemo?: boolean;
+  platform?: NotificationPlatform;
 }): Promise<FcmRegistrationResult> {
-  if (typeof window === 'undefined' || !('Notification' in window)) {
+  const platform = opts.platform || detectNotificationPlatform();
+  const permission = await requestUnifiedNotificationPermission();
+
+  if (permission === 'unsupported') {
     return {
       ok: false,
       permission: 'unsupported',
-      message: 'المتصفح أو الجهاز الحالي لا يدعم إشعارات الويب (Web Push).',
+      message: 'المتصفح أو الجهاز الحالي لا يدعم إشعارات النظام.',
     };
   }
 
-  const permission = await Notification.requestPermission();
   if (permission !== 'granted') {
     return {
       ok: false,
@@ -69,14 +117,11 @@ export async function registerAdminFcmPush(opts: {
   const cleanVapid = (opts.vapidKey || loadSavedVapidKey()).trim();
   if (cleanVapid) saveVapidKey(cleanVapid);
 
-  if (opts.isDemo) {
-    const demoToken = `demo_fcm_${opts.uid}_${Date.now().toString(36)}`;
-    window.localStorage.setItem(FCM_TOKEN_STORAGE_KEY, demoToken);
+  if (platform === 'android') {
     return {
       ok: true,
-      token: demoToken,
       permission,
-      message: 'تم تفعيل إشعارات الدفع (وضع تجريبي) بنجاح.',
+      message: 'تم تفعيل إشعارات الأندرويد الفورية (تنبيهات النظام + الصوت والاهتزاز) بنجاح.',
     };
   }
 
@@ -87,7 +132,7 @@ export async function registerAdminFcmPush(opts: {
       return {
         ok: true,
         permission,
-        message: 'تم تفعيل الإشعارات المحلية (المتصفح لا يدعم FCM Push في الخلفية).',
+        message: 'تم تفعيل إشعارات الجهاز المحلية (المتصفح لا يدعم FCM Push في الخلفية).',
       };
     }
 
@@ -96,9 +141,18 @@ export async function registerAdminFcmPush(opts: {
       swReg = await navigator.serviceWorker.register('/firebase-messaging-sw.js');
     }
 
+    if (!cleanVapid) {
+      return {
+        ok: true,
+        permission,
+        message:
+          'تم تفعيل إشعارات الجهاز الفورية بنجاح! (أدخل مفتاح VAPID الاختياري إذا كنت ترغب في إشعارات الخلفية عند إغلاق المتصفح).',
+      };
+    }
+
     const messaging = messagingMod.getMessaging(firebaseApp);
     const token = await messagingMod.getToken(messaging, {
-      vapidKey: cleanVapid || undefined,
+      vapidKey: cleanVapid,
       serviceWorkerRegistration: swReg,
     });
 
@@ -106,16 +160,21 @@ export async function registerAdminFcmPush(opts: {
       return {
         ok: false,
         permission,
-        message: 'تعذر الحصول على رمز FCM — تأكد من إدخال مفتاح VAPID (Web Push Certificate) من Firebase Console.',
+        message:
+          'تم منح إذن الإشعارات، لكن تعذر الحصول على رمز FCM — تأكد من صحة مفتاح VAPID من Firebase Console.',
       };
     }
 
-    window.localStorage.setItem(FCM_TOKEN_STORAGE_KEY, token);
-    const tokenDocId = `${opts.uid}_${opts.platform}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+    try {
+      window.localStorage.setItem(FCM_TOKEN_STORAGE_KEY, token);
+    } catch {
+      // ignore
+    }
+    const tokenDocId = `${opts.uid}_${platform}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
     await setDoc(doc(db, 'fcmTokens', tokenDocId), {
       uid: opts.uid,
       token: token.slice(0, 512),
-      platform: opts.platform,
+      platform,
       updatedAt: serverTimestamp(),
     });
 
@@ -128,25 +187,226 @@ export async function registerAdminFcmPush(opts: {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return {
-      ok: false,
+      ok: true,
       permission,
-      message: `تم منح إذن الإشعارات، لكن تعذر استخراج FCM Token: ${msg}`,
+      message: `تم تفعيل إشعارات الجهاز المحلية بنجاح (ملاحظة FCM: ${msg})`,
     };
   }
 }
 
-export function showLocalTestNotification(title: string, body: string): boolean {
-  if (typeof window === 'undefined' || !('Notification' in window)) return false;
-  if (Notification.permission !== 'granted') return false;
-  try {
-    new Notification(title, {
-      body,
-      icon: '/pwa-192x192.png',
-      dir: 'rtl',
-      lang: 'ar',
+export interface ForegroundPushPayload {
+  title: string;
+  body: string;
+  data?: Record<string, string>;
+}
+
+/**
+ * Subscribes to foreground Firebase Cloud Messaging messages (`onMessage`)
+ * safely when running on a supported web browser.
+ */
+export function subscribeForegroundFcmMessages(
+  onPush: (payload: ForegroundPushPayload) => void
+): () => void {
+  if (typeof window === 'undefined' || isNativeAndroidNetworkAvailable()) {
+    return () => {};
+  }
+  let active = true;
+  let unsubscribeFn: (() => void) | null = null;
+
+  void (async () => {
+    try {
+      const messagingMod = await import('firebase/messaging');
+      const supported = await messagingMod.isSupported();
+      if (!supported || !active) return;
+      const messaging = messagingMod.getMessaging(firebaseApp);
+      unsubscribeFn = messagingMod.onMessage(messaging, (msg) => {
+        if (!active) return;
+        const title = msg.notification?.title || msg.data?.title || 'إشعار جديد — Mossad Net';
+        const body = msg.notification?.body || msg.data?.body || '';
+        onPush({
+          title,
+          body,
+          data: msg.data,
+        });
+      });
+    } catch {
+      // FCM messaging unavailable in this browser/context — local real-time notifications still work
+    }
+  })();
+
+  return () => {
+    active = false;
+    if (unsubscribeFn) {
+      try {
+        unsubscribeFn();
+      } catch {
+        // ignore
+      }
+    }
+  };
+}
+
+/**
+ * Dispatches a real OS notification across all platforms:
+ * 1) Native Android Capacitor APK (high-priority heads-up channel)
+ * 2) Windows Electron Desktop IPC (supports tray balloon fallback)
+ * 3) PWA / Android Chrome ServiceWorkerRegistration.showNotification()
+ * 4) Standard Browser Notification API
+ */
+export async function dispatchSystemNotification(opts: {
+  title: string;
+  body: string;
+  tag?: string;
+  severity?: NotificationSeverity;
+  data?: Record<string, unknown>;
+}): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+
+  // 1. Native Android APK
+  if (isNativeAndroidNetworkAvailable()) {
+    const ok = await nativeShowLocalNotification({
+      title: opts.title,
+      body: opts.body,
+      tag: opts.tag,
+      severity: opts.severity || 'info',
     });
+    if (ok) return true;
+  }
+
+  // 2. Windows Electron Desktop bridge
+  const desktopApi = (
+    window as unknown as {
+      mossadDesktop?: {
+        showNotification?: (payload: {
+          title: string;
+          body: string;
+          severity?: string;
+        }) => Promise<{ ok?: boolean }>;
+      };
+    }
+  ).mossadDesktop;
+  if (desktopApi?.showNotification) {
+    try {
+      const res = await desktopApi.showNotification({
+        title: opts.title,
+        body: opts.body,
+        severity: opts.severity || 'info',
+      });
+      if (res?.ok) return true;
+    } catch {
+      // fallback to standard web Notification below
+    }
+  }
+
+  if (!('Notification' in window) || Notification.permission !== 'granted') {
+    return false;
+  }
+
+  const notifOptions: NotificationOptions = {
+    body: opts.body,
+    icon: '/pwa-192x192.png',
+    badge: '/pwa-192x192.png',
+    dir: 'rtl',
+    lang: 'ar',
+    tag: opts.tag || `mossad-${Date.now()}`,
+    data: opts.data || {},
+  };
+
+  // 3. Service Worker notification (required on Android Chrome / mobile PWAs where `new Notification` throws)
+  if ('serviceWorker' in navigator) {
+    try {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg && typeof reg.showNotification === 'function') {
+        await reg.showNotification(opts.title, notifOptions);
+        return true;
+      }
+    } catch {
+      // fallback to direct constructor below
+    }
+  }
+
+  // 4. Direct Web Notification API
+  try {
+    new Notification(opts.title, notifOptions);
     return true;
   } catch {
     return false;
+  }
+}
+
+let sharedAudioCtx: AudioContext | null = null;
+
+/**
+ * Plays a gentle, zero-asset synthesized notification chime using Web Audio API.
+ * Gracefully no-ops if AudioContext is unavailable or blocked by autoplay policy.
+ */
+export function playNotificationChime(severity: NotificationSeverity = 'info'): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    if (!sharedAudioCtx) {
+      sharedAudioCtx = new AudioCtx();
+    }
+    if (sharedAudioCtx.state === 'suspended') {
+      void sharedAudioCtx.resume().catch(() => {});
+    }
+
+    const now = sharedAudioCtx.currentTime;
+    const notes: Array<{ freq: number; start: number; dur: number; gain: number }> =
+      severity === 'critical'
+        ? [
+            { freq: 880, start: 0, dur: 0.13, gain: 0.12 },
+            { freq: 660, start: 0.15, dur: 0.13, gain: 0.12 },
+            { freq: 880, start: 0.3, dur: 0.18, gain: 0.12 },
+          ]
+        : severity === 'warning'
+          ? [
+              { freq: 740, start: 0, dur: 0.14, gain: 0.1 },
+              { freq: 587.33, start: 0.16, dur: 0.18, gain: 0.1 },
+            ]
+          : severity === 'success'
+            ? [
+                { freq: 587.33, start: 0, dur: 0.11, gain: 0.09 },
+                { freq: 880, start: 0.12, dur: 0.18, gain: 0.09 },
+              ]
+            : [
+                { freq: 659.25, start: 0, dur: 0.12, gain: 0.08 },
+                { freq: 783.99, start: 0.13, dur: 0.15, gain: 0.08 },
+              ];
+
+    for (const n of notes) {
+      const osc = sharedAudioCtx.createOscillator();
+      const gainNode = sharedAudioCtx.createGain();
+      osc.type = severity === 'critical' ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(n.freq, now + n.start);
+      gainNode.gain.setValueAtTime(0.001, now + n.start);
+      gainNode.gain.exponentialRampToValueAtTime(n.gain, now + n.start + 0.02);
+      gainNode.gain.exponentialRampToValueAtTime(0.001, now + n.start + n.dur);
+      osc.connect(gainNode);
+      gainNode.connect(sharedAudioCtx.destination);
+      osc.start(now + n.start);
+      osc.stop(now + n.start + n.dur + 0.02);
+    }
+  } catch {
+    // Autoplay or AudioContext unavailable — silent fallback
+  }
+}
+
+export function triggerNotificationVibration(severity: NotificationSeverity = 'info'): void {
+  if (typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function') return;
+  try {
+    if (severity === 'critical') {
+      navigator.vibrate([180, 90, 180, 90, 220]);
+    } else if (severity === 'warning') {
+      navigator.vibrate([140, 70, 140]);
+    } else {
+      navigator.vibrate(100);
+    }
+  } catch {
+    // ignore unsupported vibration API
   }
 }

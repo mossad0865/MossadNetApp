@@ -9,11 +9,24 @@ export type CommandType =
   | 'disable_client'
   | 'enable_client'
   | 'change_profile'
+  | 'renew_package'
   | 'backup_now'
   | 'reboot_device';
 export type CommandStatus = 'pending' | 'running' | 'done' | 'failed';
-export type UserRole = 'admin' | 'collector' | 'viewer' | 'pending';
+export type UserRole = 'admin' | 'technician' | 'collector' | 'viewer' | 'pending';
 export type MetricRange = '1h' | '24h' | '7d';
+
+export interface StaffPermissions {
+  canManageUsers: boolean;
+  canEditDevices: boolean;
+  canControlMikrotik: boolean;
+  canApproveRenewals: boolean;
+  canManageBilling: boolean;
+  canSettleCustody: boolean;
+  canReplyTickets: boolean;
+  canEditSettings: boolean;
+  canExportBackups: boolean;
+}
 
 export interface UserProfile {
   uid: string;
@@ -21,12 +34,19 @@ export interface UserProfile {
   displayName?: string;
   role: UserRole;
   collectorZone?: string;
+  allowedTabs?: ActiveTab[];
+  permissions?: Partial<StaffPermissions>;
+  disabled?: boolean;
   createdAt?: string;
 }
 
 export interface AdminInvite {
   email: string;
   invitedBy: string;
+  role?: UserRole;
+  collectorZone?: string;
+  allowedTabs?: ActiveTab[];
+  permissions?: Partial<StaffPermissions>;
   note?: string;
   createdAt?: string;
 }
@@ -172,6 +192,30 @@ export interface TopologyLayout {
 
 export type PortalPasswordMode = 'fixed' | 'username' | 'custom';
 
+export interface PortalPackageOption {
+  id: string;
+  profileName: string;
+  displayName: string;
+  priceEgp: number;
+  speedLabel: string;
+  quotaLabel: string;
+  validityLabel: string;
+  description?: string;
+  enabled: boolean;
+  sortOrder?: number;
+}
+
+export interface PublicPortalCatalog {
+  wispName: string;
+  supportPhone?: string;
+  whatsappSupportPhone?: string;
+  vodafoneCashNumber?: string;
+  instapayHandle?: string;
+  fawryCode?: string;
+  packages: PortalPackageOption[];
+  updatedAt?: string;
+}
+
 export interface PortalConfig {
   wispName: string;
   supportPhone: string;
@@ -185,6 +229,7 @@ export interface PortalConfig {
   instapayHandle?: string;
   fawryCode?: string;
   whatsappSupportPhone?: string;
+  availablePackages?: PortalPackageOption[];
   updatedAt?: string;
 }
 
@@ -213,7 +258,10 @@ export interface PortalProfile {
   status: 'active' | 'expired' | 'disabled';
   online: boolean;
   framedIp?: string;
+  portalPassword?: string;
   portalPasswordHint?: string;
+  previousAccessKey?: string;
+  migratedToKey?: string;
   enabled: boolean;
   customerPaused?: boolean;
   lat?: number;
@@ -266,6 +314,8 @@ export interface ExpenseRecord {
   updatedAt?: string;
 }
 
+export type RenewalExecutionStatus = 'idle' | 'queued' | 'executing' | 'completed' | 'failed';
+
 export interface RenewalRequest {
   id: string;
   accessKey: string;
@@ -280,6 +330,8 @@ export interface RenewalRequest {
   status: 'pending' | 'approved' | 'rejected';
   reviewedBy?: string;
   adminNote?: string;
+  executionStatus?: RenewalExecutionStatus;
+  executionNote?: string;
   createdAt: string;
   reviewedAt?: string;
 }
@@ -366,6 +418,7 @@ export type ActiveTab =
   | 'topology'
   | 'backups'
   | 'updates'
+  | 'users'
   | 'settings';
 
 export const DEVICE_TYPE_LABELS: Record<DeviceType, string> = {
@@ -417,6 +470,7 @@ export const COMMAND_TYPE_LABELS: Record<CommandType, string> = {
   disable_client: 'تعطيل حساب PPPoE',
   enable_client: 'تفعيل حساب PPPoE',
   change_profile: 'تغيير باقة السرعة',
+  renew_package: 'تجديد باقة وتصفير العدادات',
   backup_now: 'نسخ احتياطي فوري',
   reboot_device: 'إعادة تشغيل الجهاز',
 };

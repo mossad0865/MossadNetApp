@@ -247,6 +247,7 @@ export function buildPortalProfileFromUserMan(
     status,
     online: Boolean(activeSession),
     framedIp: (activeSession?.framedIp || '').slice(0, 45),
+    portalPassword: portalPass.slice(0, 32),
     portalPasswordHint: hint.slice(0, 32),
     enabled: true,
     lastSyncedAt: new Date().toISOString(),

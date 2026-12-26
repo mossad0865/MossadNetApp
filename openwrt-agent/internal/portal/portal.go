@@ -64,7 +64,9 @@ type Profile struct {
 	Status             string // "active" | "expired" | "disabled"
 	Online             bool
 	FramedIP           string
+	PortalPassword     string
 	PortalPasswordHint string
+	MigratedToKey      string
 	Enabled            bool
 	CustomerPaused     bool
 	Lat                *float64
@@ -205,11 +207,18 @@ func BuildFromUserMan(u ros.UMUser, cfg Config, existing *Profile, nowISO string
 	}
 	pass, hint := ResolveCustomerPortalPassword(umUsername, cfg)
 	accessKey := ComputePortalAccessKey(loginID, pass)
+	portalPass := pass
 
-	// Preserve existing accessKey if admin assigned a custom portal password or phone was preserved
-	if existing != nil && IsValidAccessKey(existing.AccessKey) {
-		if preservedPhone || existing.PortalPasswordHint == "مخصص" {
+	// Preserve existing accessKey & custom password if customer or admin set a custom password, or phone was preserved
+	if existing != nil && IsValidAccessKey(existing.AccessKey) && existing.MigratedToKey == "" {
+		hasCustomPass := existing.PortalPasswordHint == "مخصص" ||
+			existing.PortalPasswordHint == "كلمة مرور مخصّصة" ||
+			(strings.TrimSpace(existing.PortalPassword) != "" && strings.TrimSpace(existing.PortalPassword) != pass)
+		if preservedPhone || hasCustomPass {
 			accessKey = existing.AccessKey
+			if strings.TrimSpace(existing.PortalPassword) != "" {
+				portalPass = strings.TrimSpace(existing.PortalPassword)
+			}
 			if existing.PortalPasswordHint != "" {
 				hint = existing.PortalPasswordHint
 			}
@@ -307,6 +316,7 @@ func BuildFromUserMan(u ros.UMUser, cfg Config, existing *Profile, nowISO string
 		Status:             status,
 		Online:             u.Online,
 		FramedIP:           truncateRunes(u.FramedIP, 45),
+		PortalPassword:     truncateRunes(portalPass, 32),
 		PortalPasswordHint: truncateRunes(hint, 32),
 		Enabled:            enabled,
 		CustomerPaused:     customerPaused,
@@ -340,7 +350,8 @@ func HasMeaningfulChange(prev *Profile, next Profile) bool {
 		prev.Phone != next.Phone ||
 		prev.EndTime != next.EndTime ||
 		prev.TransferLimit != next.TransferLimit ||
-		prev.FramedIP != next.FramedIP {
+		prev.FramedIP != next.FramedIP ||
+		prev.PortalPassword != next.PortalPassword {
 		return true
 	}
 	// Write usage delta if changed by >= 1 MiB (saves Firestore daily write quota on idle connections)
@@ -400,6 +411,9 @@ func (p Profile) ToFirestoreMap() map[string]any {
 	}
 	if p.FramedIP != "" {
 		m["framedIp"] = p.FramedIP
+	}
+	if p.PortalPassword != "" {
+		m["portalPassword"] = p.PortalPassword
 	}
 	if p.PortalPasswordHint != "" {
 		m["portalPasswordHint"] = p.PortalPasswordHint
@@ -473,7 +487,9 @@ func ProfileFromFirestoreMap(docID string, m map[string]any) Profile {
 		Status:             str("status"),
 		Online:             boolean("online", false),
 		FramedIP:           str("framedIp"),
+		PortalPassword:     str("portalPassword"),
 		PortalPasswordHint: str("portalPasswordHint"),
+		MigratedToKey:      str("migratedToKey"),
 		Enabled:            boolean("enabled", true),
 		CustomerPaused:     boolean("customerPaused", false),
 		Lat:                latPtr,

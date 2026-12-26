@@ -875,6 +875,125 @@ func (s *Session) ToggleSubscriberPackage(preferredVersion, username string, pau
 	return kicked, nil
 }
 
+// RenewSubscriberPackage resets counters, enables the subscriber, assigns/activates the requested profile
+// on RouterOS v7 or v6 User Manager (plus matching local PPP/Hotspot entries), and kicks active sessions
+// so the fresh quota begins metering from 0 bytes immediately.
+func (s *Session) RenewSubscriberPackage(preferredVersion, username, newProfile string) (kicked int, err error) {
+	cleanUser := strings.TrimSpace(username)
+	cleanProf := strings.TrimSpace(newProfile)
+	if cleanUser == "" || cleanProf == "" {
+		return 0, errors.New("اسم المستخدم واسم الباقة مطلوبان للتجديد")
+	}
+
+	ver, detErr := s.DetectUserManVersion(preferredVersion)
+	if detErr != nil {
+		return 0, fmt.Errorf("تعذر اكتشاف إصدار اليوزر مانجر: %w", detErr)
+	}
+
+	if ver == "v7" {
+		userID := ""
+		if rows, cmdErr := s.Command([]string{"/user-manager/user/print"}, 14*time.Second); cmdErr == nil {
+			for _, r := range rows {
+				uName := strings.TrimSpace(firstNonEmpty(r["name"], r["username"]))
+				if strings.EqualFold(uName, cleanUser) {
+					userID = r[".id"]
+					break
+				}
+			}
+		}
+		if userID == "" {
+			return 0, fmt.Errorf("لم يُعثر على المشترك (%s) في User Manager v7", cleanUser)
+		}
+
+		// Remove previous user-profile assignments for this subscriber
+		if upRows, upErr := s.Command([]string{"/user-manager/user-profile/print"}, 10*time.Second); upErr == nil {
+			for _, r := range upRows {
+				if strings.EqualFold(strings.TrimSpace(r["user"]), cleanUser) && r[".id"] != "" {
+					_, _ = s.Command([]string{"/user-manager/user-profile/remove", "=.id=" + r[".id"]}, 6*time.Second)
+				}
+			}
+		}
+
+		_, _ = s.Command([]string{"/user-manager/user/reset-counters", "=.id=" + userID}, 8*time.Second)
+		_, _ = s.Command([]string{"/user-manager/user/set", "=.id=" + userID, "=disabled=no"}, 8*time.Second)
+		if _, addErr := s.Command([]string{"/user-manager/user-profile/add", "=user=" + cleanUser, "=profile=" + cleanProf}, 10*time.Second); addErr != nil {
+			return 0, fmt.Errorf("فشل تفعيل الباقة (%s) للمشترك (%s): %w", cleanProf, cleanUser, addErr)
+		}
+	} else {
+		userID := ""
+		actualName := cleanUser
+		if rows, cmdErr := s.Command([]string{"/tool/user-manager/user/print"}, 14*time.Second); cmdErr == nil {
+			for _, r := range rows {
+				uName := strings.TrimSpace(firstNonEmpty(r["username"], r["name"]))
+				if strings.EqualFold(uName, cleanUser) {
+					userID = r[".id"]
+					actualName = uName
+					break
+				}
+			}
+		}
+		if userID == "" {
+			return 0, fmt.Errorf("لم يُعثر على المشترك (%s) في User Manager v6", cleanUser)
+		}
+
+		numTarget := userID
+		if numTarget == "" {
+			numTarget = actualName
+		}
+
+		// 1. Clear old/expired profiles (non-fatal if none active)
+		if _, clrErr := s.Command([]string{"/tool/user-manager/user/clear-profiles", "=numbers=" + numTarget}, 8*time.Second); clrErr != nil {
+			_, _ = s.Command([]string{"/tool/user-manager/user/clear-profiles", "=numbers=" + actualName}, 8*time.Second)
+		}
+		// 2. Reset consumption counters
+		if _, rstErr := s.Command([]string{"/tool/user-manager/user/reset-counters", "=numbers=" + numTarget}, 8*time.Second); rstErr != nil {
+			_, _ = s.Command([]string{"/tool/user-manager/user/reset-counters", "=numbers=" + actualName}, 8*time.Second)
+		}
+		// 3. Re-enable subscriber
+		if _, setErr := s.Command([]string{"/tool/user-manager/user/set", "=.id=" + userID, "=disabled=no"}, 8*time.Second); setErr != nil {
+			_, _ = s.Command([]string{"/tool/user-manager/user/set", "=numbers=" + actualName, "=disabled=no"}, 8*time.Second)
+		}
+		// 4. Create & activate new profile
+		cust := s.detectV6Customer()
+		if _, actErr := s.Command([]string{
+			"/tool/user-manager/user/create-and-activate-profile",
+			"=customer=" + cust,
+			"=numbers=" + actualName,
+			"=profile=" + cleanProf,
+		}, 10*time.Second); actErr != nil {
+			if _, actErr2 := s.Command([]string{
+				"/tool/user-manager/user/create-and-activate-profile",
+				"=customer=" + cust,
+				"=numbers=" + userID,
+				"=profile=" + cleanProf,
+			}, 10*time.Second); actErr2 != nil {
+				return 0, fmt.Errorf("فشل تفعيل الباقة (%s) للمشترك (%s): %w", cleanProf, actualName, actErr2)
+			}
+		}
+	}
+
+	// Ensure matching local PPPoE secret & Hotspot user are enabled as well
+	if rows, cmdErr := s.Command([]string{"/ppp/secret/print"}, 8*time.Second); cmdErr == nil {
+		for _, r := range rows {
+			if strings.EqualFold(strings.TrimSpace(r["name"]), cleanUser) && r[".id"] != "" {
+				_, _ = s.Command([]string{"/ppp/secret/set", "=.id=" + r[".id"], "=disabled=no"}, 6*time.Second)
+			}
+		}
+	}
+	if rows, cmdErr := s.Command([]string{"/ip/hotspot/user/print"}, 6*time.Second); cmdErr == nil {
+		for _, r := range rows {
+			uName := strings.TrimSpace(r["name"])
+			if uName != "default-trial" && strings.EqualFold(uName, cleanUser) && r[".id"] != "" {
+				_, _ = s.Command([]string{"/ip/hotspot/user/set", "=.id=" + r[".id"], "=disabled=no"}, 6*time.Second)
+			}
+		}
+	}
+
+	// Kick active sessions so fresh quota begins cleanly
+	kicked = s.DisconnectSubscriberSessions(preferredVersion, cleanUser)
+	return kicked, nil
+}
+
 // ExecuteRemoteCommand executes an admin command document against MikroTik.
 func (s *Session) ExecuteRemoteCommand(cmdType string, params map[string]any) (string, error) {
 	strParam := func(k string) string {
@@ -948,6 +1067,21 @@ func (s *Session) ExecuteRemoteCommand(cmdType string, params map[string]any) (s
 			}
 		}
 		return fmt.Sprintf("تم تغيير باقة %s إلى %s.", clientName, newProfile), nil
+
+	case "renew_package":
+		clientName := strParam("clientName")
+		newProfile := strParam("profile")
+		if clientName == "" || newProfile == "" {
+			return "", errors.New("اسم المشترك واسم الباقة مطلوبان للتجديد التلقائي")
+		}
+		kicked, err := s.RenewSubscriberPackage("auto", clientName, newProfile)
+		if err != nil {
+			return "", err
+		}
+		if kicked > 0 {
+			return fmt.Sprintf("تم تجديد باقة %s (%s) وتصفير العدادات وفصل %d جلسة نشطة بنجاح.", clientName, newProfile, kicked), nil
+		}
+		return fmt.Sprintf("تم تجديد باقة %s (%s) وتصفير العدادات وتفعيلها بنجاح.", clientName, newProfile), nil
 
 	case "backup_now":
 		name := fmt.Sprintf("mossadnet-%s", time.Now().UTC().Format("20060102-150405"))

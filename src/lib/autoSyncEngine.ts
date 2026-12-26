@@ -136,6 +136,8 @@ export function hasPortalProfileChanged(
   if (normStr(prev.portalUrl) !== normStr(next.portalUrl)) return true;
   if (normStr(prev.wispName) !== normStr(next.wispName)) return true;
   if (normStr(prev.supportPhone) !== normStr(next.supportPhone)) return true;
+  if (normStr(prev.portalPassword) !== normStr(next.portalPassword)) return true;
+  if (normStr(prev.portalPasswordHint) !== normStr(next.portalPasswordHint)) return true;
   if (prev.status !== next.status) return true;
   if (Boolean(prev.online) !== Boolean(next.online)) return true;
   if (Boolean(prev.enabled) !== Boolean(next.enabled)) return true;

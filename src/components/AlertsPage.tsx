@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Bell, BellRing, CheckCircle2, ExternalLink } from 'lucide-react';
 import { useNetWatch } from '../context/NetWatchContext';
+import { useNotifications } from '../context/NotificationContext';
 import { ALERT_LEVEL_LABELS, type AlertLevel } from '../types/netwatch';
 import { formatRelativeArabic } from '../utils/metrics';
 
@@ -10,6 +11,7 @@ interface Props {
 
 export const AlertsPage: React.FC<Props> = ({ onSelectDevice }) => {
   const { alerts, devices } = useNetWatch();
+  const { osPermission, enableOsNotifications } = useNotifications();
   const [view, setView] = useState<'active' | 'history'>('active');
   const [levelFilter, setLevelFilter] = useState<'all' | AlertLevel>('all');
   const [pushStatus, setPushStatus] = useState<string | null>(null);
@@ -30,19 +32,13 @@ export const AlertsPage: React.FC<Props> = ({ onSelectDevice }) => {
   }, [alerts, view, levelFilter]);
 
   const handleEnablePush = async () => {
-    if (typeof window === 'undefined' || !('Notification' in window)) {
-      setPushStatus('المتصفح لا يدعم إشعارات الدفع (Push Notifications).');
-      return;
-    }
-    try {
-      const perm = await Notification.requestPermission();
-      if (perm === 'granted') {
-        setPushStatus('تم تفعيل إشعارات المتصفح (FCM) للتنبيهات الحرجة بنجاح.');
-      } else {
-        setPushStatus('تم رفض إذن الإشعارات من المتصفح.');
-      }
-    } catch {
-      setPushStatus('تعذر طلب إذن الإشعارات.');
+    const perm = await enableOsNotifications();
+    if (perm === 'granted') {
+      setPushStatus('تم تفعيل إشعارات الجهاز للتنبيهات الحرجة بنجاح.');
+    } else if (perm === 'unsupported') {
+      setPushStatus('إشعارات التطبيق الداخلية مفعّلة (الجهاز لا يدعم إشعارات النظام).');
+    } else {
+      setPushStatus('تم رفض إذن الإشعارات — يمكنك تفعيلها من إعدادات المتصفح أو الهاتف.');
     }
   };
 
@@ -56,14 +52,21 @@ export const AlertsPage: React.FC<Props> = ({ onSelectDevice }) => {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={handleEnablePush}
-          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <BellRing className="w-4 h-4 text-sky-600 dark:text-sky-400" />
-          تفعيل إشعارات FCM الحرجة
-        </button>
+        {osPermission === 'granted' ? (
+          <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-xs font-semibold text-emerald-700 dark:text-emerald-300 whitespace-nowrap shrink-0">
+            <BellRing className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+            إشعارات الجهاز الحرجة مفعّلة ✓
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => void handleEnablePush()}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <BellRing className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+            تفعيل إشعارات الجهاز الحرجة
+          </button>
+        )}
       </div>
 
       {pushStatus && (

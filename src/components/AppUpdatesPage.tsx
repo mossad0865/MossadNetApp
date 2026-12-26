@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   CloudDownload,
   Download,
-  Eye,
   GitBranch,
   Laptop,
   Loader2,
@@ -38,7 +37,7 @@ import {
 import type { AppUpdatePolicy } from '../types/netwatch';
 
 interface AppUpdatesPageProps {
-  onPreviewForceGate: () => void;
+  onPreviewForceGate?: () => void;
 }
 
 const PLATFORM_LABELS: Record<NativeAppRuntimeInfo['platform'], string> = {
@@ -348,14 +347,6 @@ export const AppUpdatesPage: React.FC<AppUpdatesPageProps> = ({ onPreviewForceGa
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={onPreviewForceGate}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950/70 text-xs font-semibold cursor-pointer"
-          >
-            <Eye className="w-3.5 h-3.5" />
-            معاينة شاشة إيقاف النسخة القديمة
-          </button>
           <button
             type="button"
             disabled={checkingGithub}

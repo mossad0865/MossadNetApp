@@ -55,6 +55,14 @@ import {
   sanitizePortalUrl,
 } from '../lib/customerPortal';
 import {
+  DEFAULT_DEMO_PACKAGES,
+  buildAdminPasswordResetProfile,
+  buildCustomerPasswordMigratedProfile,
+  buildPublicPortalCatalogPayload,
+  sanitizePortalPackages,
+  validateCustomerPasswordChange,
+} from '../lib/portalCatalogAndPassword';
+import {
   clearLocalAdminVault,
   isAdminVaultConfigured,
   loadLocalAdminVault,
@@ -115,7 +123,18 @@ import {
   sanitizePortalProfileForCloud,
   shouldAutoSeedEmptyCloud,
 } from '../lib/cloudSync';
+import {
+  ROLE_LABELS,
+  normalizeStaffAccessUpdate,
+  normalizeUserRole,
+  resolveUserAllowedTabs,
+  resolveUserPermissions,
+  sanitizeAllowedTabs,
+  sanitizeStaffPermissions,
+  type StaffAccessUpdateInput,
+} from '../lib/rbacPermissions';
 import type {
+  ActiveTab,
   AdminInvite,
   AgentCommand,
   AgentHeartbeat,
@@ -132,14 +151,19 @@ import type {
   NetworkSettings,
   PortalConfig,
   PortalControlAction,
+  PortalPackageOption,
   PortalProfile,
+  PublicPortalCatalog,
+  StaffPermissions,
   TopologyLayout,
   UserProfile,
+  UserRole,
 } from '../types/netwatch';
 import { validateDeviceInput, type DeviceFormInput } from '../utils/metrics';
 
 const LOCAL_DEVICES_KEY = 'mousaad_local_devices_v1';
 const LOCAL_PORTAL_CONFIG_KEY = 'mousaad_portal_config_v1';
+const LOCAL_PORTAL_CATALOG_KEY = 'mousaad_portal_catalog_v1';
 const LOCAL_PORTAL_PROFILES_KEY = 'mousaad_portal_profiles_v1';
 const LOCAL_APP_UPDATE_POLICY_KEY = 'mousaad_app_update_policy_v1';
 const LOCAL_ANDROID_BG_ENABLED_KEY = 'mossad_android_bg_enabled_v1';
@@ -218,7 +242,10 @@ function mapPortalProfileDoc(id: string, data: Record<string, unknown>): PortalP
     status,
     online: Boolean(data.online),
     framedIp: data.framedIp ? String(data.framedIp) : undefined,
+    portalPassword: data.portalPassword ? String(data.portalPassword) : undefined,
     portalPasswordHint: data.portalPasswordHint ? String(data.portalPasswordHint) : undefined,
+    previousAccessKey: data.previousAccessKey ? String(data.previousAccessKey) : undefined,
+    migratedToKey: data.migratedToKey ? String(data.migratedToKey) : undefined,
     enabled: data.enabled !== false,
     customerPaused: status === 'disabled' ? Boolean(data.customerPaused) : false,
     lat: typeof data.lat === 'number' ? data.lat : undefined,
@@ -265,6 +292,8 @@ export interface NetWatchContextValue {
   authReady: boolean;
   user: UserProfile | null;
   isAdmin: boolean;
+  userPermissions: StaffPermissions;
+  allowedTabs: ActiveTab[];
   emailVerified: boolean;
   authError: string | null;
   loadingData: boolean;
@@ -283,6 +312,7 @@ export interface NetWatchContextValue {
 
   // Customer Portal state
   customerProfile: PortalProfile | null;
+  isDemoCustomer: boolean;
   customerRefreshOrder: {
     status: 'idle' | 'pending' | 'processing' | 'done' | 'failed';
     requestedAt?: string;
@@ -297,6 +327,8 @@ export interface NetWatchContextValue {
     note?: string;
   };
   portalConfig: PortalConfig;
+  portalPackages: PortalPackageOption[];
+  publicPortalCatalog: PublicPortalCatalog;
   portalProfiles: PortalProfile[];
   cloudPortalSyncedCount: number;
   lastCloudSyncError: string | null;
@@ -319,13 +351,11 @@ export interface NetWatchContextValue {
   loginWithEmail: (email: string, password: string, remember?: boolean) => Promise<void>;
   loginWithGoogle: () => Promise<void>;
   sendVerificationEmail: () => Promise<void>;
-  enterDemoMode: () => void;
   loginAsCustomer: (
     identifier: string,
     password: string,
     remember?: boolean
   ) => Promise<PortalProfile>;
-  enterDemoCustomerMode: () => void;
   updateCustomerLiveProfile: (patch: Partial<PortalProfile>) => void;
   requestCustomerRefresh: (opts?: { silent?: boolean }) => Promise<{
     source: 'mikrotik_lan' | 'firebase_order' | 'firebase_cache' | 'demo';
@@ -335,6 +365,15 @@ export interface NetWatchContextValue {
   requestCustomerPackageToggle: (action: PortalControlAction) => Promise<{
     ok: boolean;
     source: 'firebase_order' | 'demo' | 'blocked' | 'error';
+    message: string;
+  }>;
+  changeCustomerPortalPassword: (
+    oldPassword: string,
+    newPassword: string,
+    confirmPassword: string
+  ) => Promise<{
+    ok: boolean;
+    cloudSynced?: boolean;
     message: string;
   }>;
   logout: () => Promise<void>;
@@ -362,17 +401,37 @@ export interface NetWatchContextValue {
   applyLiveDeviceStates: (updates: Record<string, DeviceState>) => void;
   simulateAgentOfflineToggle: () => void;
 
-  // Shared Admin Team management
-  inviteAdminEmail: (email: string, note?: string) => Promise<void>;
+  // Shared Admin Team & RBAC management
+  inviteAdminEmail: (
+    email: string,
+    note?: string,
+    options?: {
+      role?: UserRole;
+      collectorZone?: string;
+      allowedTabs?: ActiveTab[];
+      permissions?: Partial<StaffPermissions>;
+    }
+  ) => Promise<void>;
   revokeAdminInvite: (email: string) => Promise<void>;
-  setTeamUserRole: (uid: string, role: 'admin' | 'collector' | 'viewer', collectorZone?: string) => Promise<void>;
+  setTeamUserRole: (uid: string, role: UserRole, collectorZone?: string) => Promise<void>;
+  updateTeamUserPermissions: (uid: string, input: StaffAccessUpdateInput) => Promise<void>;
 
   // Customer Portal admin operations
   savePortalConfig: (next: PortalConfig) => Promise<{ cloudSynced: boolean; cloudError?: string }>;
+  savePortalPackages: (
+    packages: PortalPackageOption[]
+  ) => Promise<{ cloudSynced: boolean; cloudError?: string }>;
   savePortalProfile: (
     profile: PortalProfile,
     previousAccessKey?: string
   ) => Promise<{ cloudSynced: boolean; cloudError?: string }>;
+  resetCustomerPortalPassword: (profile: PortalProfile) => Promise<{
+    ok: boolean;
+    resetPassword: string;
+    cloudSynced: boolean;
+    message: string;
+    cloudError?: string;
+  }>;
   syncPortalProfilesBatch: (
     profiles: PortalProfile[],
     options?: { deltaOnly?: boolean; silentAudit?: boolean }
@@ -419,18 +478,9 @@ const NetWatchContext = createContext<NetWatchContextValue | null>(null);
 const BOOTSTRAPPED_ADMIN_EMAIL = 'mohs76766@gmail.com';
 
 export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [mode, setMode] = useState<'unauthenticated' | 'demo' | 'firebase' | 'customer'>(() => {
-    if (typeof window !== 'undefined') {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get('autostart') === '1' || params.get('demo') === '1') {
-        return 'demo';
-      }
-      if (params.get('customer') === '1') {
-        return 'customer';
-      }
-    }
-    return 'unauthenticated';
-  });
+  const [mode, setMode] = useState<'unauthenticated' | 'demo' | 'firebase' | 'customer'>(
+    'unauthenticated'
+  );
 
   const [authReady, setAuthReady] = useState(false);
   const [fbUser, setFbUser] = useState<FirebaseUser | null>(null);
@@ -468,6 +518,22 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [portalConfig, setPortalConfig] = useState<PortalConfig>(() => ({
     ...DEFAULT_PORTAL_CONFIG,
     ...readLocalJson<Partial<PortalConfig>>(LOCAL_PORTAL_CONFIG_KEY, {}),
+  }));
+
+  const [portalPackages, setPortalPackages] = useState<PortalPackageOption[]>(() => {
+    if (mode === 'demo' || mode === 'customer') return DEFAULT_DEMO_PACKAGES;
+    const saved = sanitizePortalPackages(readLocalJson<unknown>(LOCAL_PORTAL_CATALOG_KEY, []));
+    return saved;
+  });
+
+  const [publicPortalCatalog, setPublicPortalCatalog] = useState<PublicPortalCatalog>(() => ({
+    wispName: portalConfig.wispName,
+    supportPhone: portalConfig.supportPhone || undefined,
+    whatsappSupportPhone: portalConfig.whatsappSupportPhone || undefined,
+    vodafoneCashNumber: portalConfig.vodafoneCashNumber || undefined,
+    instapayHandle: portalConfig.instapayHandle || undefined,
+    fawryCode: portalConfig.fawryCode || undefined,
+    packages: portalPackages,
   }));
 
   const demoPortalSeed = useMemo(
@@ -532,7 +598,9 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, []);
   const adminVaultRef = useRef<LocalAdminVault>(adminVault);
   const portalConfigRef = useRef<PortalConfig>(portalConfig);
+  const portalPackagesRef = useRef<PortalPackageOption[]>(portalPackages);
   const portalProfilesRef = useRef<PortalProfile[]>(portalProfiles);
+  const autoSeededCatalogRef = useRef<boolean>(false);
   const autoSyncPrefsRef = useRef<AutoSyncPreferences>(autoSyncPrefs);
   const autoSyncInFlightRef = useRef<boolean>(false);
   const autoSyncFailuresRef = useRef<number>(0);
@@ -562,6 +630,9 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   useEffect(() => {
     portalConfigRef.current = portalConfig;
   }, [portalConfig]);
+  useEffect(() => {
+    portalPackagesRef.current = portalPackages;
+  }, [portalPackages]);
   useEffect(() => {
     portalProfilesRef.current = portalProfiles;
   }, [portalProfiles]);
@@ -706,74 +777,108 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return;
     }
 
-    let isInvited = false;
+    let inviteData: Record<string, unknown> | null = null;
     if (isEmailVerified && lowerEmail) {
       try {
         const invSnap = await getDoc(doc(db, 'adminInvites', lowerEmail));
-        isInvited = invSnap.exists();
+        if (invSnap.exists()) {
+          inviteData = invSnap.data() as Record<string, unknown>;
+        }
       } catch {
-        isInvited = false;
+        inviteData = null;
       }
     }
-    const shouldBeAdmin = isInvited;
+    const invitedRole: UserRole | null = inviteData
+      ? normalizeUserRole(inviteData.role ?? 'admin')
+      : null;
+    const invitedZone =
+      inviteData && typeof inviteData.collectorZone === 'string' && inviteData.collectorZone.trim()
+        ? inviteData.collectorZone.trim().slice(0, 80)
+        : undefined;
+    const invitedTabs = inviteData ? sanitizeAllowedTabs(inviteData.allowedTabs) : undefined;
+    const invitedPerms =
+      inviteData && invitedRole && inviteData.permissions
+        ? sanitizeStaffPermissions(inviteData.permissions, invitedRole)
+        : undefined;
+
     try {
       const userRef = doc(db, 'users', nextUser.uid);
       const snap = await getDoc(userRef);
       if (snap.exists()) {
         const data = snap.data();
-        const storedRole =
-          data.role === 'admin' ||
-          data.role === 'collector' ||
-          data.role === 'viewer' ||
-          data.role === 'pending'
-            ? data.role
-            : 'pending';
-        const resolvedRole: 'admin' | 'collector' | 'viewer' | 'pending' = shouldBeAdmin
-          ? 'admin'
-          : (storedRole === 'admin' || storedRole === 'collector') && !isEmailVerified
-            ? 'pending'
-            : storedRole;
-        if (shouldBeAdmin && data.role !== 'admin') {
+        const storedRole = normalizeUserRole(data.role);
+        const isDisabled = data.disabled === true;
+        const resolvedRole: UserRole =
+          storedRole === 'pending' && invitedRole && invitedRole !== 'pending'
+            ? invitedRole
+            : (storedRole === 'admin' || storedRole === 'technician' || storedRole === 'collector') &&
+                !isEmailVerified
+              ? 'pending'
+              : storedRole;
+        const resolvedZone = data.collectorZone
+          ? String(data.collectorZone)
+          : invitedZone;
+        const resolvedTabs =
+          sanitizeAllowedTabs(data.allowedTabs) ?? invitedTabs;
+        const resolvedPerms = data.permissions
+          ? sanitizeStaffPermissions(data.permissions, resolvedRole)
+          : invitedPerms;
+
+        if (storedRole === 'pending' && invitedRole && invitedRole !== 'pending') {
           try {
-            await updateDoc(userRef, { role: 'admin' });
+            const upgradePatch: Record<string, unknown> = { role: invitedRole };
+            if (invitedZone) upgradePatch.collectorZone = invitedZone;
+            if (invitedTabs) upgradePatch.allowedTabs = invitedTabs;
+            if (invitedPerms) upgradePatch.permissions = invitedPerms;
+            await updateDoc(userRef, upgradePatch);
           } catch {
             // Non-fatal
           }
         }
-        if (resolvedRole === 'pending') {
-          setUserProfile({
-            uid: nextUser.uid,
-            email: data.email || nextUser.email || '',
-            displayName: data.displayName || nextUser.displayName || '',
-            role: 'pending',
-            ...(data.collectorZone ? { collectorZone: String(data.collectorZone) } : {}),
-          });
+
+        const hydratedProfile: UserProfile = {
+          uid: nextUser.uid,
+          email: data.email || nextUser.email || '',
+          displayName: data.displayName || nextUser.displayName || '',
+          role: resolvedRole,
+          disabled: isDisabled,
+          ...(resolvedZone ? { collectorZone: resolvedZone } : {}),
+          ...(resolvedTabs ? { allowedTabs: resolvedTabs } : {}),
+          ...(resolvedPerms ? { permissions: resolvedPerms } : {}),
+        };
+
+        if (isDisabled) {
+          setUserProfile(hydratedProfile);
+          setAuthError('تم إيقاف حسابك مؤقتاً من قِبل مدير الشبكة. تواصل مع الإدارة لإعادة التفعيل.');
+          setMode('unauthenticated');
+        } else if (resolvedRole === 'pending') {
+          setUserProfile(hydratedProfile);
           setAuthError(
-            !isEmailVerified && (data.role === 'admin' || data.role === 'collector')
+            !isEmailVerified &&
+              (data.role === 'admin' || data.role === 'technician' || data.role === 'collector')
               ? 'يرجى تفعيل بريدك الإلكتروني أولاً لتفعيل صلاحيات الحساب.'
-              : 'حسابك بانتظار موافقة مدير الشبكة (Pending). تواصل مع الإدارة لتفعيل الصلاحيات.'
+              : 'حسابك بانتظار موافقة مدير الشبكة وتحديد صلاحياتك. تواصل مع الإدارة لتفعيل الحساب.'
           );
           setMode('unauthenticated');
         } else {
           setAuthError(null);
-          setUserProfile({
-            uid: nextUser.uid,
-            email: data.email || nextUser.email || '',
-            displayName: data.displayName || nextUser.displayName || '',
-            role: resolvedRole,
-            ...(data.collectorZone ? { collectorZone: String(data.collectorZone) } : {}),
-          });
+          setUserProfile(hydratedProfile);
           setMode('firebase');
         }
       } else {
-        const resolvedRole: 'admin' | 'pending' = shouldBeAdmin ? 'admin' : 'pending';
-        const profilePayload = {
+        const resolvedRole: UserRole =
+          invitedRole && invitedRole !== 'pending' ? invitedRole : 'pending';
+        const profilePayload: Record<string, unknown> = {
           uid: nextUser.uid,
           email: nextUser.email || 'user@netwatch.local',
           displayName: nextUser.displayName || (nextUser.email?.split('@')[0] ?? 'مستخدم'),
           role: resolvedRole,
+          disabled: false,
           createdAt: serverTimestamp(),
         };
+        if (invitedZone) profilePayload.collectorZone = invitedZone;
+        if (invitedTabs) profilePayload.allowedTabs = invitedTabs;
+        if (invitedPerms) profilePayload.permissions = invitedPerms;
         try {
           await setDoc(userRef, profilePayload);
         } catch (writeErr) {
@@ -781,9 +886,13 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
         setUserProfile({
           uid: nextUser.uid,
-          email: profilePayload.email,
-          displayName: profilePayload.displayName,
+          email: String(profilePayload.email),
+          displayName: String(profilePayload.displayName),
           role: resolvedRole,
+          disabled: false,
+          ...(invitedZone ? { collectorZone: invitedZone } : {}),
+          ...(invitedTabs ? { allowedTabs: invitedTabs } : {}),
+          ...(invitedPerms ? { permissions: invitedPerms } : {}),
         });
         if (resolvedRole === 'pending') {
           setAuthError('تم تسجيل حسابك بنجاح وهو بانتظار موافقة مدير الشبكة لتفعيل الصلاحيات.');
@@ -795,12 +904,15 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
     } catch (err) {
       console.error('Failed loading user profile:', err);
-      if (shouldBeAdmin) {
+      if (invitedRole && invitedRole !== 'pending') {
         setUserProfile({
           uid: nextUser.uid,
           email: nextUser.email || '',
-          displayName: nextUser.displayName || 'مدير الشبكة',
-          role: 'admin',
+          displayName: nextUser.displayName || 'عضو الإدارة',
+          role: invitedRole,
+          ...(invitedZone ? { collectorZone: invitedZone } : {}),
+          ...(invitedTabs ? { allowedTabs: invitedTabs } : {}),
+          ...(invitedPerms ? { permissions: invitedPerms } : {}),
         });
         setMode('firebase');
       } else {
@@ -821,20 +933,9 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         autoSeededConfigRef.current = false;
         autoSeededProfilesRef.current = false;
 
-        const isQueryDemo =
-          typeof window !== 'undefined' &&
-          (() => {
-            const params = new URLSearchParams(window.location.search);
-            return (
-              params.get('autostart') === '1' ||
-              params.get('demo') === '1' ||
-              params.get('customer') === '1'
-            );
-          })();
-
         // Attempt silent automatic re-login ONCE on startup using saved device credentials
         // (survives PC reboots via Windows DPAPI and phone restarts via Android SharedPreferences)
-        if (!isQueryDemo && !explicitLogoutRef.current && !autoReloginAttemptedRef.current) {
+        if (!explicitLogoutRef.current && !autoReloginAttemptedRef.current) {
           autoReloginAttemptedRef.current = true;
           try {
             const saved = await loadSavedAuth();
@@ -902,31 +1003,25 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         (snap) => {
           if (!snap.exists()) return;
           const d = snap.data();
-          const nextRole: 'admin' | 'collector' | 'viewer' | 'pending' =
-            isBootEmail || d.role === 'admin'
-              ? 'admin'
-              : d.role === 'collector'
-                ? 'collector'
-                : d.role === 'pending'
-                  ? 'pending'
-                  : 'viewer';
+          const nextRole: UserRole = isBootEmail ? 'admin' : normalizeUserRole(d.role);
           const nextZone = d.collectorZone ? String(d.collectorZone) : undefined;
-          setUserProfile((prev) => {
-            if (
-              prev &&
-              prev.role === nextRole &&
-              prev.displayName === (d.displayName || prev.displayName) &&
-              prev.collectorZone === nextZone
-            ) {
-              return prev;
-            }
-            return {
-              uid: fbUser.uid,
-              email: String(d.email || fbUser.email || ''),
-              displayName: String(d.displayName || fbUser.displayName || ''),
-              role: nextRole,
-              ...(nextZone ? { collectorZone: nextZone } : {}),
-            };
+          const nextTabs = sanitizeAllowedTabs(d.allowedTabs);
+          const nextPerms = d.permissions
+            ? sanitizeStaffPermissions(d.permissions, nextRole)
+            : undefined;
+          const nextDisabled = isBootEmail ? false : d.disabled === true;
+          if (nextDisabled) {
+            setAuthError('تم إيقاف حسابك مؤقتاً من قِبل مدير الشبكة. تواصل مع الإدارة لإعادة التفعيل.');
+          }
+          setUserProfile({
+            uid: fbUser.uid,
+            email: String(d.email || fbUser.email || ''),
+            displayName: String(d.displayName || fbUser.displayName || ''),
+            role: nextRole,
+            disabled: nextDisabled,
+            ...(nextZone ? { collectorZone: nextZone } : {}),
+            ...(nextTabs ? { allowedTabs: nextTabs } : {}),
+            ...(nextPerms ? { permissions: nextPerms } : {}),
           });
         },
         () => {
@@ -941,10 +1036,29 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           doc(db, 'adminInvites', lowerEmail),
           (snap) => {
             if (!snap.exists()) return;
-            setUserProfile((prev) =>
-              prev && prev.role !== 'admin' ? { ...prev, role: 'admin' } : prev
-            );
-            void updateDoc(doc(db, 'users', fbUser.uid), { role: 'admin' }).catch(() => undefined);
+            const inv = snap.data() as Record<string, unknown>;
+            const invRole = normalizeUserRole(inv.role ?? 'admin');
+            const invZone =
+              typeof inv.collectorZone === 'string' && inv.collectorZone.trim()
+                ? inv.collectorZone.trim().slice(0, 80)
+                : undefined;
+            const invTabs = sanitizeAllowedTabs(inv.allowedTabs);
+            const invPerms = inv.permissions
+              ? sanitizeStaffPermissions(inv.permissions, invRole)
+              : undefined;
+            if (invRole === 'admin') {
+              setUserProfile((prev) =>
+                prev && prev.role === 'pending'
+                  ? {
+                      ...prev,
+                      role: invRole,
+                      ...(invZone ? { collectorZone: invZone } : {}),
+                      ...(invTabs ? { allowedTabs: invTabs } : {}),
+                      ...(invPerms ? { permissions: invPerms } : {}),
+                    }
+                  : prev
+              );
+            }
           },
           () => {
             // Ignore when invite doc does not exist
@@ -1345,14 +1459,57 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         )
       );
 
+      // 11b-2. Public Portal Package Catalog (/portalCatalog/main)
+      unsubs.push(
+        onSnapshot(
+          doc(db, 'portalCatalog', 'main'),
+          (snap) => {
+            if (snap.exists()) {
+              const d = snap.data() as Record<string, unknown>;
+              const pkgs = sanitizePortalPackages(d.packages);
+              setPortalPackages(pkgs);
+              writeLocalJson(LOCAL_PORTAL_CATALOG_KEY, pkgs);
+              setPublicPortalCatalog({
+                wispName: String(d.wispName ?? portalConfigRef.current.wispName),
+                supportPhone: d.supportPhone ? String(d.supportPhone) : undefined,
+                whatsappSupportPhone: d.whatsappSupportPhone
+                  ? String(d.whatsappSupportPhone)
+                  : undefined,
+                vodafoneCashNumber: d.vodafoneCashNumber
+                  ? String(d.vodafoneCashNumber)
+                  : undefined,
+                instapayHandle: d.instapayHandle ? String(d.instapayHandle) : undefined,
+                fawryCode: d.fawryCode ? String(d.fawryCode) : undefined,
+                packages: pkgs,
+                updatedAt: d.updatedAt ? toIso(d.updatedAt) : undefined,
+              });
+            } else if (!autoSeededCatalogRef.current) {
+              autoSeededCatalogRef.current = true;
+              const localPkgs = sanitizePortalPackages(
+                readLocalJson<unknown>(LOCAL_PORTAL_CATALOG_KEY, [])
+              );
+              const payload = buildPublicPortalCatalogPayload(
+                portalConfigRef.current,
+                localPkgs,
+                serverTimestamp()
+              );
+              void setDoc(doc(db, 'portalCatalog', 'main'), payload).catch(() => undefined);
+            }
+          },
+          (error) => console.warn('portalCatalog/main warning:', error)
+        )
+      );
+
       // 11c. Customer Portal Profiles (/portalProfiles)
       unsubs.push(
         onSnapshot(
           query(collection(db, 'portalProfiles'), limit(1500)),
           (snap) => {
-            const cloudProfiles = snap.docs.map((d) =>
+            const allCloudProfiles = snap.docs.map((d) =>
               mapPortalProfileDoc(d.id, d.data() as Record<string, unknown>)
             );
+            // Hide superseded password-migration tombstones from the admin list
+            const cloudProfiles = allCloudProfiles.filter((p) => !p.migratedToKey);
             setCloudPortalSyncedCount(cloudProfiles.length);
 
             // If cloud is initially empty (e.g. upgrading from old local-only build) and this phone
@@ -1414,19 +1571,20 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           (snap) => {
             const list: UserProfile[] = snap.docs.map((d) => {
               const data = d.data();
+              const role = normalizeUserRole(data.role);
+              const allowedTabs = sanitizeAllowedTabs(data.allowedTabs);
+              const permissions = data.permissions
+                ? sanitizeStaffPermissions(data.permissions, role)
+                : undefined;
               return {
                 uid: d.id,
                 email: String(data.email ?? ''),
                 displayName: data.displayName ? String(data.displayName) : undefined,
-                role:
-                  data.role === 'admin'
-                    ? 'admin'
-                    : data.role === 'collector'
-                      ? 'collector'
-                      : data.role === 'pending'
-                        ? 'pending'
-                        : 'viewer',
+                role,
+                disabled: data.disabled === true,
                 ...(data.collectorZone ? { collectorZone: String(data.collectorZone) } : {}),
+                ...(allowedTabs ? { allowedTabs } : {}),
+                ...(permissions ? { permissions } : {}),
                 createdAt: data.createdAt ? toIso(data.createdAt) : undefined,
               };
             });
@@ -1442,9 +1600,18 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           (snap) => {
             const list: AdminInvite[] = snap.docs.map((d) => {
               const data = d.data();
+              const role = data.role ? normalizeUserRole(data.role) : 'admin';
+              const allowedTabs = sanitizeAllowedTabs(data.allowedTabs);
+              const permissions = data.permissions
+                ? sanitizeStaffPermissions(data.permissions, role)
+                : undefined;
               return {
                 email: String(data.email ?? d.id),
                 invitedBy: String(data.invitedBy ?? ''),
+                role,
+                ...(data.collectorZone ? { collectorZone: String(data.collectorZone) } : {}),
+                ...(allowedTabs ? { allowedTabs } : {}),
+                ...(permissions ? { permissions } : {}),
                 note: data.note ? String(data.note) : undefined,
                 createdAt: data.createdAt ? toIso(data.createdAt) : undefined,
               };
@@ -1870,36 +2037,57 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
   }, [mode, customerAccessKey]);
 
-  const enterDemoMode = useCallback(() => {
-    setAuthError(null);
-    setCustomerProfile(null);
-    setUserProfile({
-      uid: 'demo-admin',
-      email: 'admin@netwatch.local',
-      displayName: 'مدير الشبكة (تجريبي)',
-      role: 'admin',
-    });
-    setDevices(DEMO_DEVICES);
-    setDeviceStates(DEMO_DEVICE_STATES);
-    setClients(DEMO_CLIENTS);
-    setAlerts(DEMO_ALERTS);
-    setCommands(DEMO_COMMANDS);
-    setBackups(DEMO_BACKUPS);
-    setAuditLogs(DEMO_AUDIT);
-    setSettings(DEFAULT_SETTINGS);
-    setTopology(DEFAULT_TOPOLOGY_LAYOUT);
-    setAgentHeartbeat({ ...DEMO_AGENT_HEARTBEAT, lastHeartbeat: new Date().toISOString() });
-    setPortalConfig(DEFAULT_PORTAL_CONFIG);
-    setPortalProfiles(demoPortalSeed);
-    setMode('demo');
-  }, [demoPortalSeed]);
+  // Fetch public /portalCatalog/main once per customer session (1 read) for live packages & payment numbers
+  useEffect(() => {
+    if (mode !== 'customer') return;
+    let active = true;
+    const isDemoCust =
+      Boolean(customerProfile?.accessKey) &&
+      demoPortalSeed.some((p) => p.accessKey === customerProfile?.accessKey);
+    if (isDemoCust) {
+      setPublicPortalCatalog({
+        wispName: portalConfigRef.current.wispName,
+        supportPhone: portalConfigRef.current.supportPhone || '01012345678',
+        whatsappSupportPhone:
+          portalConfigRef.current.whatsappSupportPhone ||
+          portalConfigRef.current.supportPhone ||
+          '01012345678',
+        vodafoneCashNumber: portalConfigRef.current.vodafoneCashNumber || '01012345678',
+        instapayHandle: portalConfigRef.current.instapayHandle || 'mossadnet@instapay',
+        fawryCode: portalConfigRef.current.fawryCode || '78842',
+        packages:
+          portalPackagesRef.current.length > 0 ? portalPackagesRef.current : DEFAULT_DEMO_PACKAGES,
+      });
+      return;
+    }
 
-  const enterDemoCustomerMode = useCallback(() => {
-    setAuthError(null);
-    setUserProfile(null);
-    setCustomerProfile(demoPortalSeed[0] ?? null);
-    setMode('customer');
-  }, [demoPortalSeed]);
+    void (async () => {
+      try {
+        const snap = await getDoc(doc(db, 'portalCatalog', 'main'));
+        if (!active || !snap.exists()) return;
+        const d = snap.data() as Record<string, unknown>;
+        const pkgs = sanitizePortalPackages(d.packages);
+        setPublicPortalCatalog({
+          wispName: String(d.wispName ?? portalConfigRef.current.wispName),
+          supportPhone: d.supportPhone ? String(d.supportPhone) : undefined,
+          whatsappSupportPhone: d.whatsappSupportPhone
+            ? String(d.whatsappSupportPhone)
+            : undefined,
+          vodafoneCashNumber: d.vodafoneCashNumber ? String(d.vodafoneCashNumber) : undefined,
+          instapayHandle: d.instapayHandle ? String(d.instapayHandle) : undefined,
+          fawryCode: d.fawryCode ? String(d.fawryCode) : undefined,
+          packages: pkgs,
+          updatedAt: d.updatedAt ? toIso(d.updatedAt) : undefined,
+        });
+      } catch {
+        // Offline or catalog not yet published -> keep local fallback gracefully
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [mode, customerProfile?.accessKey, demoPortalSeed]);
 
   const loginAsCustomer = useCallback(
     async (
@@ -2865,6 +3053,138 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     });
   }, [mode]);
 
+  // ===== Customer Self-Service App Login Password Change (Requires Old Password) =====
+  const changeCustomerPortalPassword = useCallback(
+    async (
+      oldPassword: string,
+      newPassword: string,
+      confirmPassword: string
+    ): Promise<{ ok: boolean; cloudSynced?: boolean; message: string }> => {
+      const current = customerProfile;
+      if (!current) {
+        return { ok: false, message: 'لا يوجد حساب عميل مسجّل دخول حالياً.' };
+      }
+
+      const validation = validateCustomerPasswordChange(
+        current,
+        oldPassword,
+        newPassword,
+        confirmPassword
+      );
+      if (!validation.ok || !validation.newAccessKey || !validation.normalizedNewPassword) {
+        return {
+          ok: false,
+          message: validation.error || 'تعذر التحقق من كلمة المرور الجديدة.',
+        };
+      }
+      const nextAccessKey = validation.newAccessKey;
+      const nextPassword = validation.normalizedNewPassword;
+
+      const migrated = buildCustomerPasswordMigratedProfile(
+        current,
+        nextAccessKey,
+        nextPassword
+      );
+
+      const updateSavedPassword = () => {
+        try {
+          const prevSaved = loadSavedAuthSync();
+          if (prevSaved.customer.identifier) {
+            void persistSavedAuth({
+              ...prevSaved,
+              customer: {
+                ...prevSaved.customer,
+                password: prevSaved.customer.remember ? nextPassword : '',
+              },
+            });
+          }
+        } catch {
+          // Non-fatal
+        }
+      };
+
+      const isDemoCust = demoPortalSeed.some(
+        (p) =>
+          p.accessKey === current.accessKey ||
+          (p.umUsername &&
+            current.umUsername &&
+            p.umUsername.toLowerCase() === current.umUsername.toLowerCase() &&
+            mode === 'customer' &&
+            !portalProfilesRef.current.some((x) => x.accessKey === current.accessKey))
+      );
+
+      let cloudSynced = false;
+      if (!isDemoCust && mode === 'customer' && /^[a-f0-9]{48}$/.test(current.accessKey)) {
+        try {
+          const oldRef = doc(db, 'portalProfiles', current.accessKey);
+          const oldSnap = await getDoc(oldRef);
+          if (oldSnap.exists()) {
+            const rawPrev = { ...(oldSnap.data() as Record<string, unknown>) };
+            if (rawPrev.enabled === false || rawPrev.migratedToKey) {
+              return {
+                ok: false,
+                message: 'تم تحديث كلمة المرور بالفعل من جلسة أخرى — يرجى تسجيل الدخول بكلمة المرور الجديدة.',
+              };
+            }
+            const newRef = doc(db, 'portalProfiles', nextAccessKey);
+            const existingTarget = await getDoc(newRef).catch(() => null);
+            if (existingTarget && existingTarget.exists()) {
+              return {
+                ok: false,
+                message: 'يرجى اختيار كلمة مرور مختلفة لم تُستخدم مؤخراً.',
+              };
+            }
+
+            delete rawPrev.migratedToKey;
+            const newDocData: Record<string, unknown> = {
+              ...rawPrev,
+              accessKey: nextAccessKey,
+              previousAccessKey: current.accessKey,
+              portalPassword: nextPassword,
+              portalPasswordHint: 'مخصص',
+              updatedAt: serverTimestamp(),
+            };
+
+            const batch = writeBatch(db);
+            batch.set(newRef, newDocData);
+            batch.update(oldRef, {
+              enabled: false,
+              migratedToKey: nextAccessKey,
+              updatedAt: serverTimestamp(),
+            });
+            await batch.commit();
+            cloudSynced = true;
+          }
+        } catch (err) {
+          console.error('changeCustomerPortalPassword Firestore migration failed:', err);
+          if (!isDemoCust) {
+            return {
+              ok: false,
+              message:
+                'تعذر حفظ كلمة المرور الجديدة في السحابة حالياً — تأكد من اتصالك بالإنترنت أو تواصل مع مدير الشبكة.',
+            };
+          }
+        }
+      }
+
+      setCustomerProfile(migrated);
+      setPortalProfiles((prev) => {
+        if (!prev.some((p) => p.accessKey === current.accessKey)) return prev;
+        const next = [migrated, ...prev.filter((p) => p.accessKey !== current.accessKey)];
+        writeLocalJson(LOCAL_PORTAL_PROFILES_KEY, next);
+        return next;
+      });
+      updateSavedPassword();
+
+      return {
+        ok: true,
+        cloudSynced,
+        message: 'تم تغيير كلمة مرور الدخول للتطبيق بنجاح! استخدم كلمة المرور الجديدة في المرات القادمة.',
+      };
+    },
+    [customerProfile, demoPortalSeed, mode]
+  );
+
   // ===== Customer Portal Admin Operations =====
   const savePortalConfig = useCallback(
     async (next: PortalConfig): Promise<{ cloudSynced: boolean; cloudError?: string }> => {
@@ -2893,6 +3213,16 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       setPortalConfig(clean);
       writeLocalJson(LOCAL_PORTAL_CONFIG_KEY, clean);
+      setPublicPortalCatalog({
+        wispName: clean.wispName,
+        supportPhone: clean.supportPhone || undefined,
+        whatsappSupportPhone: clean.whatsappSupportPhone || undefined,
+        vodafoneCashNumber: clean.vodafoneCashNumber || undefined,
+        instapayHandle: clean.instapayHandle || undefined,
+        fawryCode: clean.fawryCode || undefined,
+        packages: portalPackagesRef.current,
+        updatedAt: clean.updatedAt,
+      });
 
       if (mode === 'demo') {
         await appendAudit('update_portal_config', `تحديث إعدادات بوابة العملاء (${clean.customerPortalUrl})`);
@@ -2915,11 +3245,62 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ...(clean.whatsappSupportPhone ? { whatsappSupportPhone: clean.whatsappSupportPhone } : {}),
           updatedAt: serverTimestamp(),
         });
+        // Mirror non-secret public fields & package catalog to /portalCatalog/main for customer portal reads
+        await setDoc(
+          doc(db, 'portalCatalog', 'main'),
+          buildPublicPortalCatalogPayload(clean, portalPackagesRef.current, serverTimestamp())
+        ).catch((catErr) => console.warn('portalCatalog/main mirror warning:', catErr));
         setLastCloudSyncError(null);
         await appendAudit('update_portal_config', `حفظ إعدادات بوابة العملاء (${clean.customerPortalUrl})`);
         return { cloudSynced: true };
       } catch (err) {
         console.error('savePortalConfig Firestore write failed:', err);
+        const cloudError = formatCloudSyncError(err);
+        setLastCloudSyncError(cloudError);
+        return { cloudSynced: false, cloudError };
+      }
+    },
+    [mode, appendAudit]
+  );
+
+  const savePortalPackages = useCallback(
+    async (
+      packages: PortalPackageOption[]
+    ): Promise<{ cloudSynced: boolean; cloudError?: string }> => {
+      const cleanPkgs = sanitizePortalPackages(packages);
+      const nowIso = new Date().toISOString();
+      setPortalPackages(cleanPkgs);
+      portalPackagesRef.current = cleanPkgs;
+      writeLocalJson(LOCAL_PORTAL_CATALOG_KEY, cleanPkgs);
+      setPublicPortalCatalog({
+        wispName: portalConfigRef.current.wispName,
+        supportPhone: portalConfigRef.current.supportPhone || undefined,
+        whatsappSupportPhone: portalConfigRef.current.whatsappSupportPhone || undefined,
+        vodafoneCashNumber: portalConfigRef.current.vodafoneCashNumber || undefined,
+        instapayHandle: portalConfigRef.current.instapayHandle || undefined,
+        fawryCode: portalConfigRef.current.fawryCode || undefined,
+        packages: cleanPkgs,
+        updatedAt: nowIso,
+      });
+
+      if (mode === 'demo') {
+        await appendAudit('update_portal_catalog', `تحديث كتالوج الباقات (${cleanPkgs.length} باقة)`);
+        return { cloudSynced: false };
+      }
+
+      try {
+        await setDoc(
+          doc(db, 'portalCatalog', 'main'),
+          buildPublicPortalCatalogPayload(portalConfigRef.current, cleanPkgs, serverTimestamp())
+        );
+        setLastCloudSyncError(null);
+        await appendAudit(
+          'update_portal_catalog',
+          `نشر كتالوج الباقات على بوابة العملاء (${cleanPkgs.length} باقة)`
+        );
+        return { cloudSynced: true };
+      } catch (err) {
+        console.error('savePortalPackages Firestore write failed:', err);
         const cloudError = formatCloudSyncError(err);
         setLastCloudSyncError(cloudError);
         return { cloudSynced: false, cloudError };
@@ -2958,6 +3339,13 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         isValidCloudAccessKey(previousAccessKey)
       ) {
         staleKeys.add(previousAccessKey);
+      }
+      if (
+        profile.previousAccessKey &&
+        profile.previousAccessKey !== updatedProfile.accessKey &&
+        isValidCloudAccessKey(profile.previousAccessKey)
+      ) {
+        staleKeys.add(profile.previousAccessKey);
       }
       for (const existingItem of portalProfiles) {
         if (
@@ -3010,6 +3398,47 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
     },
     [mode, portalProfiles, portalConfig, appendAudit]
+  );
+
+  const resetCustomerPortalPassword = useCallback(
+    async (
+      profile: PortalProfile
+    ): Promise<{
+      ok: boolean;
+      resetPassword: string;
+      cloudSynced: boolean;
+      message: string;
+      cloudError?: string;
+    }> => {
+      const { profile: resetProf, resetPassword } = buildAdminPasswordResetProfile(
+        profile,
+        portalConfigRef.current
+      );
+      const res = await savePortalProfile(
+        { ...resetProf, previousAccessKey: profile.previousAccessKey },
+        profile.accessKey
+      );
+      if (mode !== 'demo' && !res.cloudSynced && res.cloudError) {
+        return {
+          ok: false,
+          resetPassword,
+          cloudSynced: false,
+          cloudError: res.cloudError,
+          message: `تم التحديث محلياً لكن تعذر الرفع للسحابة: ${res.cloudError}`,
+        };
+      }
+      await appendAudit(
+        'reset_portal_password',
+        `إعادة تعيين كلمة مرور التطبيق للمشترك ${profile.fullName} إلى الافتراضي (${resetPassword})`
+      );
+      return {
+        ok: true,
+        resetPassword,
+        cloudSynced: res.cloudSynced,
+        message: `تم إعادة تعيين كلمة مرور دخول ${profile.fullName} إلى (${resetPassword}) بنجاح.`,
+      };
+    },
+    [mode, savePortalProfile, appendAudit]
   );
 
   const syncPortalProfilesBatch = useCallback(
@@ -3544,85 +3973,103 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, [mode, portalProfiles, appendAudit]);
 
   const inviteAdminEmail = useCallback(
-    async (rawEmail: string, note?: string) => {
+    async (
+      rawEmail: string,
+      note?: string,
+      options?: {
+        role?: UserRole;
+        collectorZone?: string;
+        allowedTabs?: ActiveTab[];
+        permissions?: Partial<StaffPermissions>;
+      }
+    ) => {
       const email = normalizeAdminInviteEmail(rawEmail);
       if (!email) {
         throw new Error('يرجى إدخال بريد إلكتروني صحيح.');
       }
       const cleanNote = (note || '').trim().slice(0, 120);
-      if (mode === 'demo') {
-        setAdminInvites((prev) => [
-          {
-            email,
-            invitedBy: userProfile?.uid || 'demo-admin',
-            note: cleanNote || undefined,
-            createdAt: new Date().toISOString(),
-          },
-          ...prev.filter((i) => i.email !== email),
-        ]);
-        await appendAudit('invite_admin', `اعتماد حساب إدارة مشترك: ${email}`);
-        return;
-      }
+      const normalized = normalizeStaffAccessUpdate({
+        role: options?.role ?? 'admin',
+        collectorZone: options?.collectorZone,
+        allowedTabs: options?.allowedTabs,
+        permissions: options?.permissions,
+        disabled: false,
+      });
 
       const actorUid = fbUser?.uid || userProfile?.uid;
       if (!actorUid) throw new Error('يجب تسجيل الدخول كمدير أولاً.');
       const payload: Record<string, unknown> = {
         email,
         invitedBy: actorUid,
+        role: normalized.role,
+        allowedTabs: normalized.allowedTabs,
+        permissions: normalized.permissions,
         createdAt: serverTimestamp(),
       };
       if (cleanNote) payload.note = cleanNote;
+      if (normalized.collectorZone) payload.collectorZone = normalized.collectorZone;
       await setDoc(doc(db, 'adminInvites', email), payload);
 
-      // If this email already registered in users/{uid}, promote them right away
+      // If this email already registered in users/{uid}, apply the assigned role & permissions immediately
       const existingMember = teamUsers.find((u) => u.email.trim().toLowerCase() === email);
-      if (existingMember && existingMember.role !== 'admin') {
-        await updateDoc(doc(db, 'users', existingMember.uid), { role: 'admin' }).catch(() => undefined);
+      if (existingMember) {
+        const userPatch: Record<string, unknown> = {
+          role: normalized.role,
+          allowedTabs: normalized.allowedTabs,
+          permissions: normalized.permissions,
+          disabled: false,
+        };
+        if (normalized.collectorZone) {
+          userPatch.collectorZone = normalized.collectorZone;
+        }
+        await updateDoc(doc(db, 'users', existingMember.uid), userPatch).catch(() => undefined);
       }
-      await appendAudit('invite_admin', `اعتماد حساب إدارة مشترك: ${email}`);
+      await appendAudit(
+        'invite_staff',
+        `دعوة واعتماد حساب ${email} بصلاحية ${ROLE_LABELS[normalized.role]} (${normalized.allowedTabs.length} أقسام)`
+      );
     },
-    [mode, fbUser, userProfile, teamUsers, appendAudit]
+    [fbUser, userProfile, teamUsers, appendAudit]
   );
 
   const revokeAdminInvite = useCallback(
     async (rawEmail: string) => {
       const email = normalizeAdminInviteEmail(rawEmail);
       if (!email) return;
-      if (mode === 'demo') {
-        setAdminInvites((prev) => prev.filter((i) => i.email !== email));
-        return;
-      }
       await deleteDoc(doc(db, 'adminInvites', email));
-      await appendAudit('revoke_admin_invite', `إزالة بريد من قائمة المدراء: ${email}`);
+      await appendAudit('revoke_admin_invite', `إلغاء دعوة الحساب: ${email}`);
     },
-    [mode, appendAudit]
+    [appendAudit]
+  );
+
+  const updateTeamUserPermissions = useCallback(
+    async (uid: string, input: StaffAccessUpdateInput) => {
+      if (!uid) return;
+      const normalized = normalizeStaffAccessUpdate(input);
+      const patch: Record<string, unknown> = {
+        role: normalized.role,
+        allowedTabs: normalized.allowedTabs,
+        permissions: normalized.permissions,
+        disabled: normalized.disabled,
+        collectorZone: normalized.collectorZone,
+      };
+      await updateDoc(doc(db, 'users', uid), patch);
+      await appendAudit(
+        'update_user_permissions',
+        `تحديث صلاحيات المستخدم ${uid} إلى ${ROLE_LABELS[normalized.role]} (${normalized.allowedTabs.length} أقسام${normalized.disabled ? ' - موقوف' : ''})`
+      );
+    },
+    [appendAudit]
   );
 
   const setTeamUserRole = useCallback(
-    async (uid: string, role: 'admin' | 'collector' | 'viewer', collectorZone?: string) => {
-      if (!uid) return;
-      const cleanZone = collectorZone?.trim().slice(0, 80) || undefined;
-      if (mode === 'demo') {
-        setTeamUsers((prev) =>
-          prev.map((u) =>
-            u.uid === uid
-              ? { ...u, role, collectorZone: role === 'collector' ? cleanZone : undefined }
-              : u
-          )
-        );
-        return;
-      }
-      const patch: Record<string, unknown> = { role };
-      if (role === 'collector' && cleanZone) {
-        patch.collectorZone = cleanZone;
-      }
-      await updateDoc(doc(db, 'users', uid), patch);
-      await appendAudit(
-        'update_user_role',
-        `تغيير صلاحية المستخدم ${uid} إلى ${role}${cleanZone ? ` (${cleanZone})` : ''}`
-      );
+    async (uid: string, role: UserRole, collectorZone?: string) => {
+      await updateTeamUserPermissions(uid, {
+        role,
+        collectorZone,
+      });
     },
-    [mode, appendAudit]
+    [updateTeamUserPermissions]
   );
 
   const deletePortalProfile = useCallback(
@@ -3735,10 +4182,14 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
     }
 
-    // 2. Push Portal Config
+    // 2. Push Portal Config & Public Package Catalog
     const cfgRes = await savePortalConfig(portalConfig);
     configSynced = cfgRes.cloudSynced;
     if (cfgRes.cloudError) errors.push(cfgRes.cloudError);
+    if (portalPackagesRef.current.length > 0) {
+      const catRes = await savePortalPackages(portalPackagesRef.current);
+      if (catRes.cloudError) errors.push(catRes.cloudError);
+    }
 
     // 3. Push ALL local Portal Profiles (deduplicated & sanitized)
     const uniqueProfiles = findDuplicatePortalProfiles(portalProfiles).unique;
@@ -3782,7 +4233,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       cloudSynced,
       cloudError,
     };
-  }, [mode, adminVault, portalConfig, portalProfiles, fbUser, userProfile, savePortalConfig, appendAudit]);
+  }, [mode, adminVault, portalConfig, portalProfiles, fbUser, userProfile, savePortalConfig, savePortalPackages, appendAudit]);
 
   const saveAppUpdatePolicy = useCallback(
     async (
@@ -3862,12 +4313,30 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [devices]
   );
 
+  const isDemoCustomer = useMemo(
+    () =>
+      mode === 'customer' &&
+      Boolean(customerProfile) &&
+      demoPortalSeed.some(
+        (p) =>
+          p.accessKey === customerProfile?.accessKey ||
+          (p.customerId === customerProfile?.customerId &&
+            p.umUsername === customerProfile?.umUsername)
+      ),
+    [mode, customerProfile, demoPortalSeed]
+  );
+
+  const userPermissions = useMemo(() => resolveUserPermissions(userProfile), [userProfile]);
+  const allowedTabs = useMemo(() => resolveUserAllowedTabs(userProfile), [userProfile]);
+
   const value = useMemo<NetWatchContextValue>(
     () => ({
       mode,
       authReady,
       user: userProfile,
       isAdmin,
+      userPermissions,
+      allowedTabs,
       emailVerified,
       authError,
       loadingData,
@@ -3883,9 +4352,12 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       topology,
       agentHeartbeat,
       customerProfile,
+      isDemoCustomer,
       customerRefreshOrder,
       customerControlOrder,
       portalConfig,
+      portalPackages,
+      publicPortalCatalog,
       portalProfiles,
       cloudPortalSyncedCount,
       lastCloudSyncError,
@@ -3901,12 +4373,11 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       loginWithEmail,
       loginWithGoogle,
       sendVerificationEmail,
-      enterDemoMode,
       loginAsCustomer,
-      enterDemoCustomerMode,
       updateCustomerLiveProfile,
       requestCustomerRefresh,
       requestCustomerPackageToggle,
+      changeCustomerPortalPassword,
       logout,
       saveDevice,
       deleteDevice,
@@ -3922,8 +4393,11 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       inviteAdminEmail,
       revokeAdminInvite,
       setTeamUserRole,
+      updateTeamUserPermissions,
       savePortalConfig,
+      savePortalPackages,
       savePortalProfile,
+      resetCustomerPortalPassword,
       syncPortalProfilesBatch,
       cleanupDuplicatePortalProfiles,
       deletePortalProfile,
@@ -3942,6 +4416,8 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       authReady,
       userProfile,
       isAdmin,
+      userPermissions,
+      allowedTabs,
       emailVerified,
       authError,
       loadingData,
@@ -3957,9 +4433,12 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       topology,
       agentHeartbeat,
       customerProfile,
+      isDemoCustomer,
       customerRefreshOrder,
       customerControlOrder,
       portalConfig,
+      portalPackages,
+      publicPortalCatalog,
       portalProfiles,
       cloudPortalSyncedCount,
       lastCloudSyncError,
@@ -3975,12 +4454,11 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       loginWithEmail,
       loginWithGoogle,
       sendVerificationEmail,
-      enterDemoMode,
       loginAsCustomer,
-      enterDemoCustomerMode,
       updateCustomerLiveProfile,
       requestCustomerRefresh,
       requestCustomerPackageToggle,
+      changeCustomerPortalPassword,
       logout,
       saveDevice,
       deleteDevice,
@@ -3996,8 +4474,11 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       inviteAdminEmail,
       revokeAdminInvite,
       setTeamUserRole,
+      updateTeamUserPermissions,
       savePortalConfig,
+      savePortalPackages,
       savePortalProfile,
+      resetCustomerPortalPassword,
       syncPortalProfilesBatch,
       cleanupDuplicatePortalProfiles,
       deletePortalProfile,

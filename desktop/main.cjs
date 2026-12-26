@@ -6,7 +6,7 @@ const https = require('node:https');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, safeStorage, shell } = require('electron');
+const { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeImage, safeStorage, shell } = require('electron');
 const { installNode16FetchPolyfill } = require('./fetchPolyfill.cjs');
 const { resolveStartupExecutablePath, syncWindowsStartupScript } = require('./startupHelper.cjs');
 
@@ -491,6 +491,44 @@ function registerDesktopUpdateIpc() {
   ipcMain.handle('mossad:get-saved-auth', () => readSavedAuthFile());
   ipcMain.handle('mossad:save-auth', (_event, payload) => writeSavedAuthFile(payload));
   ipcMain.handle('mossad:clear-saved-auth', () => clearSavedAuthFile());
+
+  ipcMain.handle('mossad:show-notification', (_event, payload) => {
+    const title =
+      payload && typeof payload.title === 'string' && payload.title.trim()
+        ? payload.title.trim().slice(0, 120)
+        : 'Mossad Net';
+    const body =
+      payload && typeof payload.body === 'string'
+        ? payload.body.trim().slice(0, 300)
+        : '';
+    try {
+      if (Notification && typeof Notification.isSupported === 'function' && Notification.isSupported()) {
+        const icoPath = path.join(__dirname, 'build-resources', 'icon.ico');
+        const n = new Notification({
+          title,
+          body,
+          icon: fs.existsSync(icoPath) ? icoPath : undefined,
+        });
+        n.on('click', () => showMainWindow());
+        n.show();
+        return { ok: true };
+      }
+    } catch {
+      // fallback to tray balloon on legacy Windows 7
+    }
+    try {
+      if (tray && process.platform === 'win32' && typeof tray.displayBalloon === 'function') {
+        tray.displayBalloon({
+          title,
+          content: body || title,
+        });
+        return { ok: true };
+      }
+    } catch {
+      // ignore
+    }
+    return { ok: false };
+  });
 }
 
 async function createMainWindow() {

@@ -4,15 +4,20 @@ import {
   Check,
   CloudUpload,
   Copy,
+  Download,
   Edit3,
+  Eye,
+  EyeOff,
   ExternalLink,
   Globe,
   KeyRound,
+  Layers,
   MessageCircle,
   Phone,
   Plus,
   Power,
   RefreshCw,
+  RotateCcw,
   Router,
   Save,
   Search,
@@ -31,10 +36,23 @@ import {
   resolveCustomerPortalPassword,
   sanitizePortalUrl,
 } from '../lib/customerPortal';
-import { pushSubscribersToMikrotikUserManager } from '../lib/usermanSync';
+import {
+  mergeMikrotikProfilesIntoCatalog,
+  resolveVisiblePortalPassword,
+} from '../lib/portalCatalogAndPassword';
+import { createDemoUserManSnapshot } from '../data/mikrotikDemo';
+import {
+  pullUserManagerSnapshot,
+  pushSubscribersToMikrotikUserManager,
+} from '../lib/usermanSync';
 import { buildExpiryReminderMessage, buildWhatsAppUrl } from '../lib/whatsappTemplates';
 import { parsePriceEgp } from '../lib/wispBilling';
-import type { PortalConfig, PortalPasswordMode, PortalProfile } from '../types/netwatch';
+import type {
+  PortalConfig,
+  PortalPackageOption,
+  PortalPasswordMode,
+  PortalProfile,
+} from '../types/netwatch';
 import { formatBytes } from '../utils/metrics';
 import { AutoSyncControlCard } from './AutoSyncControlCard';
 
@@ -48,12 +66,15 @@ export const CustomerPortalAdminPage: React.FC = () => {
     mode,
     adminVault,
     portalConfig,
+    portalPackages,
     portalProfiles,
     cloudPortalSyncedCount,
     lastCloudSyncError,
     duplicatePortalCount,
     savePortalConfig,
+    savePortalPackages,
     savePortalProfile,
+    resetCustomerPortalPassword,
     cleanupDuplicatePortalProfiles,
     deletePortalProfile,
     pushAllLocalToFirebase,
@@ -67,6 +88,23 @@ export const CustomerPortalAdminPage: React.FC = () => {
   const [pushingCloud, setPushingCloud] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [revealedPassKeys, setRevealedPassKeys] = useState<Record<string, boolean>>({});
+  const [resettingKey, setResettingKey] = useState<string | null>(null);
+
+  // Package Catalog state
+  const [catalogDraft, setCatalogDraft] = useState<PortalPackageOption[]>(portalPackages);
+  const [savingCatalog, setSavingCatalog] = useState(false);
+  const [importingCatalog, setImportingCatalog] = useState(false);
+  const [pkgModalOpen, setPkgModalOpen] = useState(false);
+  const [editingPkgId, setEditingPkgId] = useState<string | null>(null);
+  const [pkgDisplayName, setPkgDisplayName] = useState('');
+  const [pkgProfileName, setPkgProfileName] = useState('');
+  const [pkgPriceEgp, setPkgPriceEgp] = useState('200');
+  const [pkgSpeedLabel, setPkgSpeedLabel] = useState('');
+  const [pkgQuotaLabel, setPkgQuotaLabel] = useState('');
+  const [pkgValidityLabel, setPkgValidityLabel] = useState('30 يوم');
+  const [pkgDescription, setPkgDescription] = useState('');
+  const [pkgEnabled, setPkgEnabled] = useState(true);
 
   // Profiles search & modal
   const [search, setSearch] = useState('');
@@ -93,9 +131,142 @@ export const CustomerPortalAdminPage: React.FC = () => {
     setCfg(portalConfig);
   }, [portalConfig]);
 
+  useEffect(() => {
+    setCatalogDraft(portalPackages);
+  }, [portalPackages]);
+
   const showToast = (msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast(null), 4500);
+    window.setTimeout(() => setToast(null), 5000);
+  };
+
+  const openAddPkgModal = () => {
+    setEditingPkgId(null);
+    setPkgDisplayName('');
+    setPkgProfileName('');
+    setPkgPriceEgp('200');
+    setPkgSpeedLabel('');
+    setPkgQuotaLabel('');
+    setPkgValidityLabel('30 يوم');
+    setPkgDescription('');
+    setPkgEnabled(true);
+    setPkgModalOpen(true);
+  };
+
+  const openEditPkgModal = (pkg: PortalPackageOption) => {
+    setEditingPkgId(pkg.id);
+    setPkgDisplayName(pkg.displayName);
+    setPkgProfileName(pkg.profileName);
+    setPkgPriceEgp(String(pkg.priceEgp));
+    setPkgSpeedLabel(pkg.speedLabel || '');
+    setPkgQuotaLabel(pkg.quotaLabel || '');
+    setPkgValidityLabel(pkg.validityLabel || '');
+    setPkgDescription(pkg.description || '');
+    setPkgEnabled(pkg.enabled);
+    setPkgModalOpen(true);
+  };
+
+  const handleSavePkgModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const profName = pkgProfileName.trim() || pkgDisplayName.trim();
+    const dispName = pkgDisplayName.trim() || profName;
+    if (!profName) return;
+
+    const newItem: PortalPackageOption = {
+      id: editingPkgId || `pkg_${Date.now().toString(36)}`,
+      profileName: profName,
+      displayName: dispName,
+      priceEgp: Math.max(0, Math.round(Number(pkgPriceEgp) || 0)),
+      speedLabel: pkgSpeedLabel.trim(),
+      quotaLabel: pkgQuotaLabel.trim(),
+      validityLabel: pkgValidityLabel.trim(),
+      description: pkgDescription.trim() || undefined,
+      enabled: pkgEnabled,
+      sortOrder: editingPkgId
+        ? catalogDraft.find((x) => x.id === editingPkgId)?.sortOrder ?? catalogDraft.length
+        : catalogDraft.length,
+    };
+
+    const nextList = editingPkgId
+      ? catalogDraft.map((item) => (item.id === editingPkgId ? newItem : item))
+      : [...catalogDraft, newItem];
+
+    setCatalogDraft(nextList);
+    setPkgModalOpen(false);
+    setSavingCatalog(true);
+    try {
+      const res = await savePortalPackages(nextList);
+      showToast(
+        res.cloudSynced
+          ? `تم حفظ ونشر باقة «${dispName}» في كتالوج بوابة العملاء بنجاح.`
+          : res.cloudError || `تم حفظ باقة «${dispName}» محلياً بنجاح.`
+      );
+    } finally {
+      setSavingCatalog(false);
+    }
+  };
+
+  const handleTogglePkgEnabled = async (pkgId: string) => {
+    const nextList = catalogDraft.map((item) =>
+      item.id === pkgId ? { ...item, enabled: !item.enabled } : item
+    );
+    setCatalogDraft(nextList);
+    const res = await savePortalPackages(nextList);
+    showToast(
+      res.cloudSynced
+        ? 'تم تحديث ظهور الباقة في بوابة العملاء سحابياً.'
+        : 'تم تحديث ظهور الباقة في الكتالوج.'
+    );
+  };
+
+  const handleDeletePkg = async (pkgId: string) => {
+    const nextList = catalogDraft.filter((item) => item.id !== pkgId);
+    setCatalogDraft(nextList);
+    const res = await savePortalPackages(nextList);
+    showToast(
+      res.cloudSynced
+        ? 'تم حذف الباقة وتحديث بوابة العملاء سحابياً.'
+        : 'تم حذف الباقة من الكتالوج.'
+    );
+  };
+
+  const handleImportPackagesFromUserMan = async () => {
+    setImportingCatalog(true);
+    try {
+      let umProfiles = mode === 'demo' ? createDemoUserManSnapshot().profiles : [];
+      if (mode !== 'demo') {
+        const pull = await pullUserManagerSnapshot(adminVault, cfg, { timeoutMs: 14_000 });
+        if (!pull.ok || !pull.snapshot) {
+          showToast(pull.error || 'تعذر الاتصال باليوزر مانجر لسحب الباقات — يمكنك إضافتها يدوياً.');
+          return;
+        }
+        umProfiles = pull.snapshot.profiles;
+      }
+      if (umProfiles.length === 0) {
+        showToast('لم يتم العثور على باقات داخل اليوزر مانجر.');
+        return;
+      }
+      const { packages: merged, added } = mergeMikrotikProfilesIntoCatalog(umProfiles, catalogDraft);
+      setCatalogDraft(merged);
+      const res = await savePortalPackages(merged);
+      showToast(
+        res.cloudSynced
+          ? `تم استيراد ومزامنة ${merged.length} باقة (${added} جديدة) من اليوزر مانجر ونشرها للعملاء في Firebase.`
+          : `تم استيراد ${merged.length} باقة (${added} جديدة) من اليوزر مانجر بنجاح.`
+      );
+    } finally {
+      setImportingCatalog(false);
+    }
+  };
+
+  const handleResetCustomerPassword = async (p: PortalProfile) => {
+    setResettingKey(p.accessKey);
+    try {
+      const res = await resetCustomerPortalPassword(p);
+      showToast(res.message);
+    } finally {
+      setResettingKey(null);
+    }
   };
 
   const handleSaveConfig = async (e: React.FormEvent) => {
@@ -156,13 +327,7 @@ export const CustomerPortalAdminPage: React.FC = () => {
     setFPhone(p.phone || p.umUsername);
     setFLocation(p.location || '');
     setFComment(p.comment || '');
-    setFPortalPassword(
-      cfg.defaultPasswordMode === 'fixed'
-        ? cfg.defaultFixedPassword || '0000'
-        : cfg.defaultPasswordMode === 'username'
-          ? p.umUsername
-          : ''
-    );
+    setFPortalPassword(resolveVisiblePortalPassword(p, cfg).password);
     setFUmUsername(p.umUsername);
     setFUmPassword(p.umPassword);
     setFProfileName(p.profile);
@@ -227,6 +392,7 @@ export const CustomerPortalAdminPage: React.FC = () => {
       status: fEnabled ? (editing?.status === 'expired' ? 'expired' : 'active') : 'disabled',
       online: editing?.online ?? false,
       framedIp: editing?.framedIp,
+      portalPassword: resolvedPass,
       portalPasswordHint: hint,
       enabled: fEnabled,
       customerPaused: false,
@@ -306,12 +472,7 @@ export const CustomerPortalAdminPage: React.FC = () => {
   };
 
   const handleCopyInvite = async (p: PortalProfile) => {
-    const passText =
-      cfg.defaultPasswordMode === 'fixed'
-        ? cfg.defaultFixedPassword
-        : cfg.defaultPasswordMode === 'username'
-          ? p.umUsername
-          : 'كلمة المرور المخصّصة لديك';
+    const passText = resolveVisiblePortalPassword(p, cfg).password;
     const message = [
       `مرحباً ${p.fullName} — ${cfg.wispName}`,
       `لمتابعة استهلاكك وباقتك من التطبيق:`,
@@ -741,6 +902,131 @@ export const CustomerPortalAdminPage: React.FC = () => {
         </div>
       </form>
 
+      {/* Package Catalog Manager (Visible in Customer Portal Renewal Tab) */}
+      <div
+        data-testid="admin-package-catalog"
+        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-3">
+          <div>
+            <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <Layers className="w-4 h-4 text-emerald-500" />
+              كتالوج الباقات المتاحة للعملاء ({catalogDraft.length})
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              تظهر هذه الباقات وأسعارها للعميل في تبويب «الباقات والتجديد» ليختار باقته بضغطة واحدة، وعند موافقتك تُفعّل تلقائياً على الميكروتيك
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="import-userman-packages-btn"
+              disabled={importingCatalog || savingCatalog}
+              onClick={handleImportPackagesFromUserMan}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50 disabled:opacity-50 text-xs font-semibold cursor-pointer"
+            >
+              <Download className={`w-3.5 h-3.5 ${importingCatalog ? 'animate-bounce' : ''}`} />
+              {importingCatalog ? 'جاري الاستيراد...' : 'استيراد الباقات من اليوزر مانجر'}
+            </button>
+            <button
+              type="button"
+              data-testid="add-catalog-package-btn"
+              onClick={openAddPkgModal}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              إضافة باقة
+            </button>
+          </div>
+        </div>
+
+        {catalogDraft.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-6 text-center space-y-2">
+            <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+              لم تتم إضافة باقات في كتالوج العملاء بعد
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              اضغط «استيراد الباقات من اليوزر مانجر» لسحب باقاتك تلقائياً ثم اضبط أسعارها، أو أضف باقة يدوياً.
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {catalogDraft.map((pkg) => (
+              <div
+                key={pkg.id}
+                className={`rounded-xl border p-3.5 flex flex-col justify-between gap-3 transition-colors ${
+                  pkg.enabled
+                    ? 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60'
+                    : 'border-slate-200/70 dark:border-slate-800/70 bg-slate-100/50 dark:bg-slate-950/30 opacity-70'
+                }`}
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-bold text-sm text-slate-900 dark:text-white truncate">
+                        {pkg.displayName}
+                      </div>
+                      <div className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 truncate" dir="ltr">
+                        Profile: {pkg.profileName}
+                      </div>
+                    </div>
+                    <div className="text-left shrink-0">
+                      <span className="text-base font-bold font-mono-num text-emerald-600 dark:text-emerald-400">
+                        {pkg.priceEgp}
+                      </span>
+                      <span className="text-[11px] text-slate-500 mr-0.5">ج.م</span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-600 dark:text-slate-300">
+                    {pkg.speedLabel && <span className="font-mono-num" dir="ltr">⚡ {pkg.speedLabel}</span>}
+                    {pkg.quotaLabel && <span>📦 {pkg.quotaLabel}</span>}
+                    {pkg.validityLabel && <span>⏱ {pkg.validityLabel}</span>}
+                  </div>
+                  {pkg.description && (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2">
+                      {pkg.description}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => handleTogglePkgEnabled(pkg.id)}
+                    className={`px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                      pkg.enabled
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    {pkg.enabled ? 'ظاهرة للعملاء' : 'مخفية'}
+                  </button>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => openEditPkgModal(pkg)}
+                      title="تعديل الباقة"
+                      className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-sky-600 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/40 cursor-pointer"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeletePkg(pkg.id)}
+                      title="حذف الباقة"
+                      className="p-1.5 rounded-lg border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
       {/* Customer Portal Directory */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
         <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
@@ -791,6 +1077,8 @@ export const CustomerPortalAdminPage: React.FC = () => {
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {filtered.map((p) => {
                   const totalUsed = p.downloadUsed + p.uploadUsed;
+                  const visiblePass = resolveVisiblePortalPassword(p, cfg);
+                  const isPassShown = Boolean(revealedPassKeys[p.accessKey]);
                   return (
                     <tr key={p.accessKey} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                       <td className="py-3 px-4">
@@ -809,8 +1097,32 @@ export const CustomerPortalAdminPage: React.FC = () => {
                           <Phone className="w-3 h-3 shrink-0" />
                           {p.phone || p.umUsername}
                         </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                          كلمة الدخول: {p.portalPasswordHint || '0000'}
+                        <div className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                          <span className="text-slate-500 dark:text-slate-400">كلمة المرور:</span>
+                          <span
+                            dir="ltr"
+                            className="font-mono-num font-bold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100"
+                          >
+                            {isPassShown ? visiblePass.password : '••••••'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRevealedPassKeys((prev) => ({
+                                ...prev,
+                                [p.accessKey]: !prev[p.accessKey],
+                              }))
+                            }
+                            title={isPassShown ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                            className="p-0.5 text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer"
+                          >
+                            {isPassShown ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                          </button>
+                          {visiblePass.isCustom && (
+                            <span className="text-[10px] font-semibold text-violet-600 dark:text-violet-400">
+                              (مخصصة)
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="py-3 px-4 font-mono-num" dir="ltr">
@@ -862,6 +1174,18 @@ export const CustomerPortalAdminPage: React.FC = () => {
                             ) : (
                               <Copy className="w-3.5 h-3.5" />
                             )}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={resettingKey === p.accessKey}
+                            onClick={() => handleResetCustomerPassword(p)}
+                            data-testid={`reset-pass-${p.umUsername}`}
+                            title="إعادة تعيين كلمة مرور التطبيق للافتراضي"
+                            className="p-1.5 rounded-lg border border-amber-200 dark:border-amber-800 text-amber-600 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/40 disabled:opacity-50 cursor-pointer"
+                          >
+                            <RotateCcw
+                              className={`w-3.5 h-3.5 ${resettingKey === p.accessKey ? 'animate-spin' : ''}`}
+                            />
                           </button>
                           <a
                             href={buildWhatsAppUrl(
@@ -1127,6 +1451,141 @@ export const CustomerPortalAdminPage: React.FC = () => {
                   className="px-5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
                 >
                   {savingProfile ? 'جاري الحفظ...' : editing ? 'حفظ التعديلات' : 'إضافة العميل'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Add / Edit Catalog Package Modal */}
+      {pkgModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" dir="rtl">
+          <div className="w-full max-w-md max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Layers className="w-5 h-5 text-emerald-500" />
+                {editingPkgId ? 'تعديل باقة في الكتالوج' : 'إضافة باقة جديدة للعملاء'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPkgModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSavePkgModal} className="p-5 space-y-3.5 overflow-y-auto">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  الاسم المعروض للعميل *
+                </label>
+                <input
+                  required
+                  value={pkgDisplayName}
+                  onChange={(e) => setPkgDisplayName(e.target.value)}
+                  placeholder="مثال: باقة البيت 20 ميجا"
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    اسم الباقة باليوزر مانجر *
+                  </label>
+                  <input
+                    required
+                    dir="ltr"
+                    value={pkgProfileName}
+                    onChange={(e) => setPkgProfileName(e.target.value)}
+                    placeholder="20M-Monthly"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    السعر (ج.م) *
+                  </label>
+                  <input
+                    required
+                    type="number"
+                    min="0"
+                    dir="ltr"
+                    value={pkgPriceEgp}
+                    onChange={(e) => setPkgPriceEgp(e.target.value)}
+                    placeholder="220"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    السرعة
+                  </label>
+                  <input
+                    dir="ltr"
+                    value={pkgSpeedLabel}
+                    onChange={(e) => setPkgSpeedLabel(e.target.value)}
+                    placeholder="20M / 5M"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 text-xs font-mono-num text-left"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    الحصة (جيجا)
+                  </label>
+                  <input
+                    value={pkgQuotaLabel}
+                    onChange={(e) => setPkgQuotaLabel(e.target.value)}
+                    placeholder="150 جيجا"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    المدة
+                  </label>
+                  <input
+                    value={pkgValidityLabel}
+                    onChange={(e) => setPkgValidityLabel(e.target.value)}
+                    placeholder="30 يوم"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 text-xs"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  وصف مختصر (اختياري)
+                </label>
+                <input
+                  value={pkgDescription}
+                  onChange={(e) => setPkgDescription(e.target.value)}
+                  placeholder="مناسبة للعائلات والبث عالي الدقة"
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
+                />
+              </div>
+              <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={pkgEnabled}
+                  onChange={(e) => setPkgEnabled(e.target.checked)}
+                />
+                إظهار هذه الباقة للعملاء في صفحة التجديد
+              </label>
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setPkgModalOpen(false)}
+                  className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold cursor-pointer"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+                >
+                  حفظ ونشر الباقة
                 </button>
               </div>
             </form>

@@ -28,11 +28,15 @@ import {
   type LocalRouterSecrets,
 } from '../lib/multiRouter';
 import { useNetWatch } from './NetWatchContext';
+import { isAdminVaultConfigured } from '../lib/adminVault';
+import { buildPortalProfileFromUserMan } from '../lib/customerPortal';
+import { renewSubscriberOnMikrotik } from '../lib/usermanSync';
 import type {
   BillingInvoice,
   ExpenseRecord,
   NetworkAnnouncement,
   PaymentMethod,
+  RenewalExecutionStatus,
   RenewalRequest,
   RouterProfile,
   SupportTicket,
@@ -202,6 +206,24 @@ const DEMO_ANNOUNCEMENTS: NetworkAnnouncement[] = [
   },
 ];
 
+const DEMO_RENEWALS: RenewalRequest[] = [
+  {
+    id: 'ren_demo_ahmed',
+    accessKey: '000000000000000000000000000000000000000000000001',
+    customerName: 'أحمد محمود حسن',
+    phone: '01012345678',
+    umUsername: 'ahmed_5678',
+    requestedProfile: '30M-Monthly',
+    amountEgp: 300,
+    paymentMethod: 'vodafone_cash',
+    paymentReference: 'VFC-884120',
+    receiptNote: 'تم التحويل من رقم 01012345678 الساعة 8 مساءً',
+    status: 'pending',
+    executionStatus: 'idle',
+    createdAt: new Date().toISOString(),
+  },
+];
+
 const DEMO_ROUTERS: RouterProfile[] = [
   {
     id: 'router_main_core',
@@ -272,7 +294,7 @@ export interface WispOpsContextValue {
     requestId: string,
     decision: 'approved' | 'rejected',
     adminNote?: string
-  ) => Promise<void>;
+  ) => Promise<{ executionStatus?: RenewalExecutionStatus; message: string }>;
 
   submitCustomerTicket: (input: { category: TicketCategory; description: string }) => Promise<void>;
   updateSupportTicket: (
@@ -303,17 +325,22 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     mode,
     user,
     isAdmin,
+    portalConfig,
     portalProfiles,
     customerProfile,
+    isDemoCustomer,
     adminVault,
+    autoSyncSupported,
     saveAdminVault,
     devices,
     saveDevice,
     savePortalProfile,
+    dispatchCommand,
   } = useNetWatch();
 
   const isCollector = user?.role === 'collector';
-  const isStaff = isAdmin || isCollector;
+  const isTechnician = user?.role === 'technician';
+  const isStaff = isAdmin || isCollector || isTechnician;
 
   const [invoices, setInvoices] = useState<BillingInvoice[]>(() =>
     mode === 'demo' ? DEMO_INVOICES : readLs<BillingInvoice[]>(LS_INVOICES, [])
@@ -322,7 +349,7 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     mode === 'demo' ? DEMO_EXPENSES : readLs<ExpenseRecord[]>(LS_EXPENSES, [])
   );
   const [renewalRequests, setRenewalRequests] = useState<RenewalRequest[]>(() =>
-    mode === 'demo' ? [] : readLs<RenewalRequest[]>(LS_RENEWALS, [])
+    mode === 'demo' ? DEMO_RENEWALS : readLs<RenewalRequest[]>(LS_RENEWALS, [])
   );
   const [supportTickets, setSupportTickets] = useState<SupportTicket[]>(() =>
     mode === 'demo' ? [] : readLs<SupportTicket[]>(LS_TICKETS, [])
@@ -343,6 +370,7 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (mode === 'demo') {
       setInvoices((prev) => (prev.length ? prev : DEMO_INVOICES));
       setExpenses((prev) => (prev.length ? prev : DEMO_EXPENSES));
+      setRenewalRequests((prev) => (prev.length ? prev : DEMO_RENEWALS));
       setAnnouncements((prev) => (prev.length ? prev : DEMO_ANNOUNCEMENTS));
       setRouterProfiles((prev) => (prev.length ? prev : DEMO_ROUTERS));
     }
@@ -388,9 +416,11 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   // Customer-scoped listeners for own renewal request & latest support ticket
   useEffect(() => {
-    if (mode !== 'customer' || !customerProfile?.accessKey) {
-      setCustomerRenewalRequest(null);
-      setCustomerSupportTicket(null);
+    if (mode !== 'customer' || isDemoCustomer || !customerProfile?.accessKey) {
+      if (mode !== 'customer' || !customerProfile?.accessKey) {
+        setCustomerRenewalRequest(null);
+        setCustomerSupportTicket(null);
+      }
       return;
     }
     const key = customerProfile.accessKey;
@@ -403,6 +433,14 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
           return;
         }
         const d = snap.data() as Record<string, unknown>;
+        const rawExec = String(d.executionStatus ?? 'idle');
+        const executionStatus: RenewalExecutionStatus =
+          rawExec === 'queued' ||
+          rawExec === 'executing' ||
+          rawExec === 'completed' ||
+          rawExec === 'failed'
+            ? rawExec
+            : 'idle';
         setCustomerRenewalRequest({
           id: snap.id,
           accessKey: String(d.accessKey ?? key),
@@ -418,6 +456,8 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
             d.status === 'approved' || d.status === 'rejected' ? d.status : 'pending',
           reviewedBy: d.reviewedBy ? String(d.reviewedBy) : undefined,
           adminNote: d.adminNote ? String(d.adminNote) : undefined,
+          executionStatus,
+          executionNote: d.executionNote ? String(d.executionNote) : undefined,
           createdAt: toIso(d.createdAt),
           reviewedAt: d.reviewedAt ? toIso(d.reviewedAt) : undefined,
         });
@@ -549,6 +589,14 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
           (snap) => {
             const list: RenewalRequest[] = snap.docs.map((d) => {
               const x = d.data() as Record<string, unknown>;
+              const rawExec = String(x.executionStatus ?? 'idle');
+              const executionStatus: RenewalExecutionStatus =
+                rawExec === 'queued' ||
+                rawExec === 'executing' ||
+                rawExec === 'completed' ||
+                rawExec === 'failed'
+                  ? rawExec
+                  : 'idle';
               return {
                 id: d.id,
                 accessKey: String(x.accessKey ?? d.id),
@@ -563,6 +611,8 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 status: x.status === 'approved' || x.status === 'rejected' ? x.status : 'pending',
                 reviewedBy: x.reviewedBy ? String(x.reviewedBy) : undefined,
                 adminNote: x.adminNote ? String(x.adminNote) : undefined,
+                executionStatus,
+                executionNote: x.executionNote ? String(x.executionNote) : undefined,
                 createdAt: toIso(x.createdAt),
                 reviewedAt: x.reviewedAt ? toIso(x.reviewedAt) : undefined,
               };
@@ -893,12 +943,14 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         paymentReference: input.paymentReference.trim().slice(0, 80) || undefined,
         receiptNote: input.receiptNote.trim().slice(0, 400) || undefined,
         status: 'pending',
+        executionStatus: 'idle',
+        executionNote: '',
         createdAt: nowIso,
       };
       const isResubmit = Boolean(customerRenewalRequest);
       setCustomerRenewalRequest(reqObj);
       setRenewalRequests((prev) => [reqObj, ...prev.filter((r) => r.id !== reqObj.id)]);
-      if (mode === 'customer') {
+      if (mode === 'customer' && !isDemoCustomer) {
         const updatePatch: Record<string, unknown> = {
           requestedProfile: reqObj.requestedProfile,
           amountEgp: reqObj.amountEgp,
@@ -906,6 +958,8 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
           paymentReference: reqObj.paymentReference || '',
           receiptNote: reqObj.receiptNote || '',
           status: 'pending',
+          executionStatus: 'idle',
+          executionNote: '',
           createdAt: serverTimestamp(),
         };
         if (isResubmit) {
@@ -919,6 +973,8 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
             amountEgp: reqObj.amountEgp,
             paymentMethod: reqObj.paymentMethod,
             status: 'pending',
+            executionStatus: 'idle',
+            executionNote: '',
             createdAt: serverTimestamp(),
           };
           if (reqObj.phone) payload.phone = reqObj.phone.slice(0, 32);
@@ -933,54 +989,216 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       }
     },
-    [customerProfile, customerRenewalRequest, mode]
+    [customerProfile, customerRenewalRequest, mode, isDemoCustomer]
   );
 
   const reviewRenewalRequest = useCallback(
-    async (requestId: string, decision: 'approved' | 'rejected', adminNote?: string) => {
+    async (
+      requestId: string,
+      decision: 'approved' | 'rejected',
+      adminNote?: string
+    ): Promise<{ executionStatus?: RenewalExecutionStatus; message: string }> => {
       const target = renewalRequests.find((r) => r.id === requestId);
-      if (!target) return;
+      if (!target) return { message: 'لم يُعثر على طلب التجديد.' };
       const nowIso = new Date().toISOString();
       const reviewer = user?.displayName || user?.email || 'الإدارة';
-      setRenewalRequests((prev) => {
-        const next = prev.map((r) =>
-          r.id === requestId
-            ? { ...r, status: decision, reviewedBy: reviewer, adminNote, reviewedAt: nowIso }
-            : r
-        );
-        writeLs(LS_RENEWALS, next);
-        return next;
+
+      const patchLocalRequest = (patch: Partial<RenewalRequest>) => {
+        setRenewalRequests((prev) => {
+          const next = prev.map((r) => (r.id === requestId ? { ...r, ...patch } : r));
+          writeLs(LS_RENEWALS, next);
+          return next;
+        });
+      };
+
+      if (decision === 'rejected') {
+        patchLocalRequest({
+          status: 'rejected',
+          reviewedBy: reviewer,
+          adminNote,
+          executionStatus: 'idle',
+          executionNote: '',
+          reviewedAt: nowIso,
+        });
+        if (mode === 'firebase' && isStaff) {
+          await updateDoc(doc(db, 'renewalRequests', requestId), {
+            status: 'rejected',
+            reviewedBy: reviewer.slice(0, 120),
+            adminNote: (adminNote || '').slice(0, 200),
+            executionStatus: 'idle',
+            executionNote: '',
+            reviewedAt: serverTimestamp(),
+          });
+        }
+        return { executionStatus: 'idle', message: 'تم رفض طلب التجديد وإبلاغ المشترك.' };
+      }
+
+      // Approved: mark executing immediately, record paid invoice, then auto-renew on MikroTik or queue to OpenWrt agent
+      const initialExecNote = 'جاري تفعيل الباقة وتصفير عدادات الاستهلاك على الميكروتيك...';
+      patchLocalRequest({
+        status: 'approved',
+        reviewedBy: reviewer,
+        adminNote,
+        executionStatus: 'executing',
+        executionNote: initialExecNote,
+        reviewedAt: nowIso,
       });
+
       if (mode === 'firebase' && isStaff) {
         await updateDoc(doc(db, 'renewalRequests', requestId), {
-          status: decision,
+          status: 'approved',
           reviewedBy: reviewer.slice(0, 120),
           adminNote: (adminNote || '').slice(0, 200),
+          executionStatus: 'executing',
+          executionNote: initialExecNote,
           reviewedAt: serverTimestamp(),
         });
       }
-      if (decision === 'approved') {
-        await saveInvoice({
-          accessKey: target.accessKey,
-          customerName: target.customerName,
-          phone: target.phone,
-          umUsername: target.umUsername,
-          packageName: target.requestedProfile,
-          amountEgp: target.amountEgp,
-          paidAmountEgp: target.amountEgp,
-          status: 'paid',
-          paymentMethod: target.paymentMethod,
-          referenceNumber: target.paymentReference,
-          collectedByUid: user?.uid,
-          collectedByName: reviewer,
-          settledToAdmin: isAdmin,
-          dueDate: TODAY_ISO,
-          paidAt: nowIso,
-          notes: adminNote || target.receiptNote || 'تجديد من بوابة العميل',
-        });
+
+      await saveInvoice({
+        accessKey: target.accessKey,
+        customerName: target.customerName,
+        phone: target.phone,
+        umUsername: target.umUsername,
+        packageName: target.requestedProfile,
+        amountEgp: target.amountEgp,
+        paidAmountEgp: target.amountEgp,
+        status: 'paid',
+        paymentMethod: target.paymentMethod,
+        referenceNumber: target.paymentReference,
+        collectedByUid: user?.uid,
+        collectedByName: reviewer,
+        settledToAdmin: isAdmin,
+        dueDate: TODAY_ISO,
+        paidAt: nowIso,
+        notes: adminNote || target.receiptNote || 'تجديد من بوابة العميل',
+      });
+
+      const matchedProfile = portalProfiles.find(
+        (p) =>
+          p.accessKey === target.accessKey ||
+          (p.umUsername && p.umUsername.toLowerCase() === target.umUsername.toLowerCase())
+      );
+
+      if (mode === 'demo') {
+        if (matchedProfile) {
+          await savePortalProfile({
+            ...matchedProfile,
+            profile: target.requestedProfile,
+            status: 'active',
+            customerPaused: false,
+            downloadUsed: 0,
+            uploadUsed: 0,
+            uptimeUsed: '00:00:00',
+            lastSyncedAt: nowIso,
+          });
+        }
+        const doneNote = `تم تجديد الباقة (${target.requestedProfile}) وتصفير العدادات وتفعيل الاشتراك تلقائياً (وضع المحاكاة).`;
+        patchLocalRequest({ executionStatus: 'completed', executionNote: doneNote });
+        return { executionStatus: 'completed', message: doneNote };
+      }
+
+      // Firebase mode: 1) Try direct LAN renewal if this admin device can reach MikroTik
+      if (autoSyncSupported && isAdminVaultConfigured(adminVault)) {
+        const mkRes = await renewSubscriberOnMikrotik(
+          adminVault,
+          portalConfig,
+          target.umUsername,
+          target.requestedProfile,
+          { timeoutMs: 14_000 }
+        );
+        if (mkRes.ok) {
+          if (matchedProfile) {
+            const matchedUmUser = mkRes.snapshot?.users.find(
+              (u) => u.name.toLowerCase() === target.umUsername.toLowerCase()
+            );
+            const rebuilt =
+              matchedUmUser && mkRes.snapshot
+                ? buildPortalProfileFromUserMan(matchedUmUser, mkRes.snapshot, portalConfig)
+                : null;
+            await savePortalProfile({
+              ...matchedProfile,
+              ...(rebuilt
+                ? {
+                    profile: rebuilt.profile || target.requestedProfile,
+                    rateLimit: rebuilt.rateLimit || matchedProfile.rateLimit,
+                    transferLimit: rebuilt.transferLimit,
+                    validity: rebuilt.validity || matchedProfile.validity,
+                    endTime: rebuilt.endTime || matchedProfile.endTime,
+                  }
+                : { profile: target.requestedProfile }),
+              status: 'active',
+              customerPaused: false,
+              downloadUsed: 0,
+              uploadUsed: 0,
+              uptimeUsed: '00:00:00',
+              lastSyncedAt: new Date().toISOString(),
+            }).catch(() => undefined);
+          }
+          const doneNote = mkRes.message.slice(0, 300);
+          patchLocalRequest({ executionStatus: 'completed', executionNote: doneNote });
+          await updateDoc(doc(db, 'renewalRequests', requestId), {
+            executionStatus: 'completed',
+            executionNote: doneNote,
+          }).catch(() => undefined);
+          return { executionStatus: 'completed', message: doneNote };
+        }
+      }
+
+      // 2) Fallback: enqueue renew_package command to 24/7 OpenWrt Go agent (works from 4G / anywhere!)
+      try {
+        const primaryDevice = devices.find((d) => d.type === 'mikrotik' && d.enabled) || devices[0];
+        const targetDeviceId = primaryDevice?.id || 'primary-mikrotik';
+        const cmdParams: Record<string, string | number | boolean> = {
+          clientName: target.umUsername.slice(0, 128),
+          profile: target.requestedProfile.slice(0, 80),
+          renewalId: target.id.slice(0, 128),
+        };
+        if (/^[a-f0-9]{48}$/.test(target.accessKey)) {
+          cmdParams.accessKey = target.accessKey;
+        }
+        await dispatchCommand(
+          targetDeviceId,
+          'renew_package',
+          cmdParams,
+          `تجديد تلقائي للباقة (${target.requestedProfile}) للمشترك ${target.customerName} (${target.umUsername})`
+        );
+        const queuedNote =
+          'تمت الموافقة وإرسال أمر التجديد لسيرفر الشبكة (OpenWrt) — سيتم التفعيل وتصفير الاستهلاك تلقائياً خلال ثوانٍ.';
+        patchLocalRequest({ executionStatus: 'queued', executionNote: queuedNote });
+        await updateDoc(doc(db, 'renewalRequests', requestId), {
+          executionStatus: 'queued',
+          executionNote: queuedNote,
+        }).catch(() => undefined);
+        return { executionStatus: 'queued', message: queuedNote };
+      } catch (err) {
+        const errMsg =
+          err instanceof Error
+            ? `تعذر إرسال أمر التجديد التلقائي: ${err.message}`
+            : 'تعذر إرسال أمر التجديد التلقائي للميكروتيك.';
+        patchLocalRequest({ executionStatus: 'failed', executionNote: errMsg.slice(0, 300) });
+        await updateDoc(doc(db, 'renewalRequests', requestId), {
+          executionStatus: 'failed',
+          executionNote: errMsg.slice(0, 300),
+        }).catch(() => undefined);
+        return { executionStatus: 'failed', message: errMsg };
       }
     },
-    [renewalRequests, user, mode, isStaff, isAdmin, saveInvoice]
+    [
+      renewalRequests,
+      user,
+      mode,
+      isStaff,
+      isAdmin,
+      saveInvoice,
+      portalProfiles,
+      savePortalProfile,
+      autoSyncSupported,
+      adminVault,
+      portalConfig,
+      devices,
+      dispatchCommand,
+    ]
   );
 
   const submitCustomerTicket = useCallback(
@@ -1004,7 +1222,7 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const isUpdate = Boolean(customerSupportTicket);
       setCustomerSupportTicket(ticket);
       setSupportTickets((prev) => [ticket, ...prev.filter((t) => t.id !== ticket.id)]);
-      if (mode === 'customer') {
+      if (mode === 'customer' && !isDemoCustomer) {
         const updatePatch = {
           category: ticket.category,
           description: ticket.description,
@@ -1034,7 +1252,7 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       }
     },
-    [customerProfile, customerSupportTicket, mode]
+    [customerProfile, customerSupportTicket, mode, isDemoCustomer]
   );
 
   const updateSupportTicket = useCallback(

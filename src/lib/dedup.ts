@@ -36,6 +36,11 @@ function profileFreshnessMs(p: PortalProfile): number {
  * same subscriber (same `umUsername` or `phone` under different `accessKey`s).
  */
 function pickPreferredProfile(a: PortalProfile, b: PortalProfile): PortalProfile {
+  // Always discard superseded password-migrated documents in favor of active ones
+  const aMigrated = Boolean(a.migratedToKey);
+  const bMigrated = Boolean(b.migratedToKey);
+  if (aMigrated !== bMigrated) return bMigrated ? a : b;
+
   const aMs = profileFreshnessMs(a);
   const bMs = profileFreshnessMs(b);
   if (bMs !== aMs) return bMs > aMs ? b : a;
