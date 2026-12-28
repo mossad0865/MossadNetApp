@@ -533,9 +533,11 @@ func (r *Runner) runFastCycle(ctx context.Context) {
 	if !r.isMikrotikInBackoff() {
 		r.fulfillRefreshRequests(cctx, fb, cfg)
 	}
-	if !r.isMikrotikInBackoff() && time.Since(r.lastCommandsRun) >= 30*time.Second {
+	if !r.isMikrotikInBackoff() && time.Since(r.lastCommandsRun) >= 10*time.Second {
 		r.lastCommandsRun = time.Now()
-		r.executePendingCommands(cctx, fb, cfg)
+		cmdCtx, cmdCancel := context.WithTimeout(ctx, 45*time.Second)
+		r.executePendingCommands(cmdCtx, fb, cfg)
+		cmdCancel()
 	}
 }
 
@@ -940,6 +942,37 @@ func (r *Runner) fulfillRefreshRequests(ctx context.Context, fb *firebase.Client
 	}
 }
 
+// resolveActivePortalProfile follows any customer password-migration chain (`migratedToKey`)
+// up to 5 hops so OpenWrt always updates the subscriber's current active profile and never
+// resurrects a disabled tombstone document.
+func (r *Runner) resolveActivePortalProfile(ctx context.Context, fb *firebase.Client, startKey string) (string, *portal.Profile) {
+	curKey := strings.TrimSpace(startKey)
+	if !portal.IsValidAccessKey(curKey) {
+		return curKey, nil
+	}
+	visited := make(map[string]bool, 6)
+	for hop := 0; hop < 5; hop++ {
+		if visited[curKey] {
+			break
+		}
+		visited[curKey] = true
+		exDoc, exists, getErr := fb.GetDocument(ctx, "portalProfiles", curKey)
+		if getErr != nil || !exists {
+			return curKey, nil
+		}
+		exProf := portal.ProfileFromFirestoreMap(exDoc.ID, exDoc.Fields)
+		if exProf.MigratedToKey != "" && portal.IsValidAccessKey(exProf.MigratedToKey) {
+			r.mu.Lock()
+			delete(r.cachedPortalByKey, curKey)
+			r.mu.Unlock()
+			curKey = exProf.MigratedToKey
+			continue
+		}
+		return curKey, &exProf
+	}
+	return curKey, nil
+}
+
 func (r *Runner) executePendingCommands(ctx context.Context, fb *firebase.Client, cfg config.Config) {
 	docs, err := fb.QueryFieldIn(ctx, "commands", "status", []string{"pending"}, 10)
 	if err != nil || len(docs) == 0 {
@@ -949,6 +982,12 @@ func (r *Runner) executePendingCommands(ctx context.Context, fb *firebase.Client
 	for _, cmdDoc := range docs {
 		cmdType := strings.TrimSpace(fmt.Sprintf("%v", cmdDoc.Fields["type"]))
 		params, _ := cmdDoc.Fields["params"].(map[string]any)
+		paramStr := func(k string) string {
+			if v, ok := params[k]; ok && v != nil {
+				return strings.TrimSpace(fmt.Sprintf("%v", v))
+			}
+			return ""
+		}
 
 		_ = fb.CommitWrites(ctx, []firebase.CommitOp{{
 			Collection: "commands",
@@ -959,17 +998,34 @@ func (r *Runner) executePendingCommands(ctx context.Context, fb *firebase.Client
 
 		sess, connErr := ros.Connect(r.rosConfig())
 		if connErr != nil {
-			_ = fb.CommitWrites(ctx, []firebase.CommitOp{{
+			r.recordMikrotikFailure(connErr)
+			failMsg := "فشل الاتصال بالميكروتيك: " + connErr.Error()
+			failOps := []firebase.CommitOp{{
 				Collection: "commands",
 				DocID:      cmdDoc.ID,
 				IsPatch:    true,
 				Fields: map[string]any{
 					"status": "failed",
-					"result": truncateStr("فشل الاتصال بالميكروتيك: "+connErr.Error(), 450),
+					"result": truncateStr(failMsg, 450),
 				},
-			}})
+			}}
+			if cmdType == "renew_package" {
+				if renewalID := paramStr("renewalId"); renewalID != "" {
+					failOps = append(failOps, firebase.CommitOp{
+						Collection: "renewalRequests",
+						DocID:      renewalID,
+						IsPatch:    true,
+						Fields: map[string]any{
+							"executionStatus": "failed",
+							"executionNote":   truncateStr(failMsg, 290),
+						},
+					})
+				}
+			}
+			_ = fb.CommitWrites(ctx, failOps)
 			continue
 		}
+		r.recordMikrotikSuccess()
 
 		resMsg, execErr := sess.ExecuteRemoteCommand(cmdType, params)
 		if execErr == nil && cmdType == "backup_now" && cfg.TelegramBotToken != "" && cfg.TelegramChatID != "" {
@@ -981,24 +1037,15 @@ func (r *Runner) executePendingCommands(ctx context.Context, fb *firebase.Client
 		// When an auto-renewal command succeeds, immediately sync that subscriber's fresh portalProfile
 		var postOps []firebase.CommitOp
 		if cmdType == "renew_package" {
-			paramStr := func(k string) string {
-				if v, ok := params[k]; ok && v != nil {
-					return strings.TrimSpace(fmt.Sprintf("%v", v))
-				}
-				return ""
-			}
 			clientName := paramStr("clientName")
-			targetKey := paramStr("accessKey")
+			rawTargetKey := paramStr("accessKey")
 			renewalID := paramStr("renewalId")
 			reqProf := paramStr("profile")
 
-			if execErr == nil && clientName != "" && portal.IsValidAccessKey(targetKey) {
-				var existingPtr *portal.Profile
-				if exDoc, exists, getErr := fb.GetDocument(ctx, "portalProfiles", targetKey); getErr == nil && exists {
-					exProf := portal.ProfileFromFirestoreMap(exDoc.ID, exDoc.Fields)
-					existingPtr = &exProf
-				}
-				nowISO := time.Now().UTC().Format(time.RFC3339)
+			if execErr == nil && clientName != "" && portal.IsValidAccessKey(rawTargetKey) {
+				targetKey, existingPtr := r.resolveActivePortalProfile(ctx, fb, rawTargetKey)
+				nowTime := time.Now()
+				nowISO := nowTime.UTC().Format(time.RFC3339)
 				var refreshed portal.Profile
 				hasRefreshed := false
 				if snap, snapErr := sess.FetchUserManSnapshot(cfg.UserManVersion); snapErr == nil && snap != nil {
@@ -1030,6 +1077,17 @@ func (r *Runner) executePendingCommands(ctx context.Context, fb *firebase.Client
 					refreshed.CustomerPaused = false
 					refreshed.Status = "active"
 					refreshed.LastSyncedAt = nowISO
+					// Always stamp fresh expiry date when RouterOS v6 omits end-time on newly renewed profiles
+					if strings.TrimSpace(refreshed.EndTime) == "" ||
+						(existingPtr != nil && strings.TrimSpace(refreshed.EndTime) == strings.TrimSpace(existingPtr.EndTime)) {
+						computed := ros.ComputeEndTimeFromValidity(refreshed.Validity, nowTime)
+						if computed == "" && !strings.EqualFold(strings.TrimSpace(refreshed.Validity), "unlimited") {
+							computed = ros.ComputeEndTimeFromValidity("30d", nowTime)
+						}
+						if computed != "" {
+							refreshed.EndTime = computed
+						}
+					}
 					r.updatePortalCache(refreshed)
 					postOps = append(postOps, firebase.CommitOp{
 						Collection:       "portalProfiles",
@@ -1136,23 +1194,13 @@ func (r *Runner) SyncPortalProfilesNow(ctx context.Context, deltaOnly bool) (int
 	existingByUser := make(map[string]portal.Profile)
 	existingByKey := make(map[string]portal.Profile)
 
-	r.mu.RLock()
-	useCache := deltaOnly && len(r.cachedPortalByKey) > 0 && time.Since(r.lastPortalCacheLoad) < 2*time.Hour
-	if useCache {
-		for k, v := range r.cachedPortalByKey {
-			existingByKey[k] = v
-		}
-		for k, v := range r.cachedPortalByUser {
-			existingByUser[k] = v
-		}
-	}
-	r.mu.RUnlock()
-
-	if !useCache {
+	loadFreshExisting := func() error {
 		existingDocs, listErr := fb.ListDocuments(ctx, "portalProfiles", 2000)
 		if listErr != nil {
-			return 0, listErr
+			return listErr
 		}
+		existingByKey = make(map[string]portal.Profile, len(existingDocs))
+		existingByUser = make(map[string]portal.Profile, len(existingDocs))
 		for _, d := range existingDocs {
 			prof := portal.ProfileFromFirestoreMap(d.ID, d.Fields)
 			// Skip superseded old keys created when a customer changed their app password
@@ -1178,35 +1226,93 @@ func (r *Runner) SyncPortalProfilesNow(ctx context.Context, deltaOnly bool) (int
 		}
 		r.lastPortalCacheLoad = time.Now()
 		r.mu.Unlock()
+		return nil
+	}
+
+	r.mu.RLock()
+	useCache := deltaOnly && len(r.cachedPortalByKey) > 0 && time.Since(r.lastPortalCacheLoad) < 2*time.Hour
+	if useCache {
+		for k, v := range r.cachedPortalByKey {
+			existingByKey[k] = v
+		}
+		for k, v := range r.cachedPortalByUser {
+			existingByUser[k] = v
+		}
+	}
+	r.mu.RUnlock()
+
+	if !useCache {
+		if listErr := loadFreshExisting(); listErr != nil {
+			return 0, listErr
+		}
 	}
 
 	nowISO := time.Now().UTC().Format(time.RFC3339)
-	var ops []firebase.CommitOp
-	var writtenProfiles []portal.Profile
-	for _, u := range snap.Users {
-		var exPtr *portal.Profile
-		if ex, ok := existingByUser[strings.ToLower(strings.TrimSpace(u.Name))]; ok {
-			exCopy := ex
-			exPtr = &exCopy
+	buildOps := func() ([]firebase.CommitOp, []portal.Profile) {
+		var outOps []firebase.CommitOp
+		var outProfs []portal.Profile
+		for _, u := range snap.Users {
+			var exPtr *portal.Profile
+			if ex, ok := existingByUser[strings.ToLower(strings.TrimSpace(u.Name))]; ok {
+				exCopy := ex
+				exPtr = &exCopy
+			}
+			built, ok := portal.BuildFromUserMan(u, pCfg, exPtr, nowISO)
+			if !ok {
+				continue
+			}
+			prevKeyProf, hasSameKey := existingByKey[built.AccessKey]
+			var cmpPtr *portal.Profile
+			if hasSameKey {
+				cmpPtr = &prevKeyProf
+			}
+			if !deltaOnly || portal.HasMeaningfulChange(cmpPtr, built) {
+				outOps = append(outOps, firebase.CommitOp{
+					Collection:       "portalProfiles",
+					DocID:            built.AccessKey,
+					IsPatch:          false,
+					Fields:           built.ToFirestoreMap(),
+					ServerTimeFields: []string{"updatedAt"},
+				})
+				outProfs = append(outProfs, built)
+			}
 		}
-		built, ok := portal.BuildFromUserMan(u, pCfg, exPtr, nowISO)
-		if !ok {
-			continue
-		}
-		prevKeyProf, hasSameKey := existingByKey[built.AccessKey]
-		var cmpPtr *portal.Profile
-		if hasSameKey {
-			cmpPtr = &prevKeyProf
-		}
-		if !deltaOnly || portal.HasMeaningfulChange(cmpPtr, built) {
-			ops = append(ops, firebase.CommitOp{
-				Collection:       "portalProfiles",
-				DocID:            built.AccessKey,
-				IsPatch:          false,
-				Fields:           built.ToFirestoreMap(),
-				ServerTimeFields: []string{"updatedAt"},
-			})
-			writtenProfiles = append(writtenProfiles, built)
+		return outOps, outProfs
+	}
+
+	ops, writtenProfiles := buildOps()
+
+	// Guard against stale cache overwriting a customer password-migration tombstone (`migratedToKey`).
+	// If few profiles changed, verify each target key directly; if many changed, refresh the cache first.
+	if useCache && len(ops) > 0 {
+		if len(ops) > 15 {
+			if listErr := loadFreshExisting(); listErr == nil {
+				ops, writtenProfiles = buildOps()
+			}
+		} else {
+			for idx := range ops {
+				origKey := ops[idx].DocID
+				activeKey, liveProf := r.resolveActivePortalProfile(ctx, fb, origKey)
+				if activeKey != origKey && portal.IsValidAccessKey(activeKey) {
+					wp := writtenProfiles[idx]
+					wp.AccessKey = activeKey
+					if liveProf != nil {
+						if strings.TrimSpace(liveProf.PortalPassword) != "" {
+							wp.PortalPassword = liveProf.PortalPassword
+						}
+						if strings.TrimSpace(liveProf.PortalPasswordHint) != "" {
+							wp.PortalPasswordHint = liveProf.PortalPasswordHint
+						}
+						wp.Enabled = liveProf.Enabled
+						if wp.EndTime == "" && liveProf.EndTime != "" {
+							wp.EndTime = liveProf.EndTime
+						}
+					}
+					writtenProfiles[idx] = wp
+					ops[idx].DocID = activeKey
+					ops[idx].Fields = wp.ToFirestoreMap()
+				}
+			}
 		}
 	}
 

@@ -49,7 +49,8 @@ interface MapTarget {
 }
 
 export const GeoMapPage: React.FC = () => {
-  const { devices, deviceStates, portalProfiles, isAdmin } = useNetWatch();
+  const { devices, deviceStates, portalProfiles, isAdmin, userPermissions } = useNetWatch();
+  const canEditMapGps = isAdmin && userPermissions.canEditDevices;
   const { updateDeviceGps, updateSubscriberGps } = useWispOps();
 
   const initialCenter = useMemo(() => {
@@ -531,7 +532,7 @@ export const GeoMapPage: React.FC = () => {
                         {hasGps ? 'تم تثبيت GPS ✓' : 'بدون موقع بعد'}
                       </div>
                     </button>
-                    {isAdmin && (
+                    {canEditMapGps && (
                       <button
                         type="button"
                         onClick={() =>
@@ -591,7 +592,7 @@ export const GeoMapPage: React.FC = () => {
                         {hasGps ? 'مُثبّت ✓' : sub.location || 'بدون إحداثيات'}
                       </div>
                     </button>
-                    {isAdmin && (
+                    {canEditMapGps && (
                       <button
                         type="button"
                         onClick={() =>

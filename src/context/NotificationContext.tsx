@@ -125,6 +125,7 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
   const seenKeysRef = useRef<string[]>([]);
   const hydratedScopeRef = useRef<string>('');
+  const hydrationGraceUntilRef = useRef<number>(0);
   const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const prefsRef = useRef<NotificationPrefs>(prefs);
   prefsRef.current = prefs;
@@ -235,6 +236,7 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
   useEffect(() => {
     if (!scopeKey) {
       hydratedScopeRef.current = '';
+      hydrationGraceUntilRef.current = 0;
       seenKeysRef.current = [];
       setItems([]);
       return;
@@ -243,6 +245,7 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
     const storedSeen = loadSeenKeys(scopeKey);
     seenKeysRef.current = storedSeen;
     hydratedScopeRef.current = '';
+    hydrationGraceUntilRef.current = Date.now() + 2500;
     setItems(storedInbox);
   }, [scopeKey]);
 
@@ -278,7 +281,8 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
           })
         : rawIncoming;
 
-    const isInitialHydration = hydratedScopeRef.current !== scopeKey;
+    const isInitialHydration =
+      hydratedScopeRef.current !== scopeKey || Date.now() < hydrationGraceUntilRef.current;
     hydratedScopeRef.current = scopeKey;
 
     setItems((prev) => {

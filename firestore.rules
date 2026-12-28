@@ -836,6 +836,15 @@ service cloud.firestore {
           && incoming().uid == existing().uid
           && incoming().email == existing().email
           && incoming().diff(existing()).affectedKeys().hasOnly(['displayName'])
+        ) || (
+          request.auth.uid == uid
+          && existing().role == 'pending'
+          && (!('disabled' in existing()) || existing().disabled != true)
+          && incoming().uid == existing().uid
+          && incoming().email == existing().email
+          && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+          && matchesStaffInviteOnCreate(incoming())
+          && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'collectorZone', 'allowedTabs', 'permissions', 'displayName'])
         )
       );
       allow delete: if isAdmin() && isValidId(uid);

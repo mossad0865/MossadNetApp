@@ -17,7 +17,8 @@ const PROFILES = ['Home-10M', 'Home-20M', 'Home-35M', 'Fiber-50M', 'Business-100
 type ClientSubView = 'all' | 'top' | 'weak';
 
 export const ClientsPage: React.FC = () => {
-  const { clients, devices, settings, isAdmin, dispatchCommand } = useNetWatch();
+  const { clients, devices, settings, userPermissions, dispatchCommand } = useNetWatch();
+  const canControlClients = userPermissions.canControlMikrotik;
 
   const [subView, setSubView] = useState<ClientSubView>('all');
   const [search, setSearch] = useState('');
@@ -298,7 +299,7 @@ export const ClientsPage: React.FC = () => {
                       </td>
 
                       <td className="py-3 px-3">
-                        {isAdmin ? (
+                        {canControlClients ? (
                           <div className="flex items-center justify-end gap-1.5">
                             {client.online && (
                               <button

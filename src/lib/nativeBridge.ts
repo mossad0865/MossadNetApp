@@ -878,8 +878,12 @@ export async function nativeFetchUserManagerSnapshot(
   });
 
   const profileByName = new Map<string, UserManProfile>();
+  const profileByNameLower = new Map<string, UserManProfile>();
   for (const p of profiles) {
-    if (p.name) profileByName.set(p.name, p);
+    if (p.name) {
+      profileByName.set(p.name, p);
+      profileByNameLower.set(p.name.trim().toLowerCase(), p);
+    }
   }
 
   const userProfiles: UserManUserProfile[] = userProfileRows.map((up, idx) => ({
@@ -887,15 +891,27 @@ export async function nativeFetchUserManagerSnapshot(
     user: up.user || '',
     profile: up.profile || '',
     state: up.state || '',
-    endTime: up['end-time'] || '',
+    endTime: up['end-time'] || up['till-time'] || '',
   }));
+
+  const stateRank = (rawState: string): number => {
+    const st = rawState.trim().toLowerCase();
+    if (st === 'running-active') return 4;
+    if (st === 'running') return 3;
+    if (st === 'waiting') return 2;
+    if (st.includes('used') || st.includes('expired')) return 0;
+    return 1;
+  };
 
   const userProfileMap = new Map<string, UserManUserProfile>();
   for (const up of userProfiles) {
-    if (up.user && up.profile) {
-      const prev = userProfileMap.get(up.user);
-      if (!prev || up.state === 'running-active') {
-        userProfileMap.set(up.user, up);
+    const uKey = up.user.trim().toLowerCase();
+    if (uKey && up.profile) {
+      const prev = userProfileMap.get(uKey);
+      const nextRank = stateRank(up.state);
+      const prevRank = prev ? stateRank(prev.state) : -1;
+      if (!prev || nextRank > prevRank || (nextRank === prevRank && up.endTime && !prev.endTime)) {
+        userProfileMap.set(uKey, up);
       }
     }
   }
@@ -903,9 +919,11 @@ export async function nativeFetchUserManagerSnapshot(
   const users: UserManUser[] = userRows.map((u, idx) => {
     const name = u.name || u.username || '';
     const disabled = parseBool(u.disabled);
-    const up = userProfileMap.get(name);
+    const up = userProfileMap.get(name.trim().toLowerCase());
     const assignedProfile = up?.profile || u['actual-profile'] || u.profile || '';
-    const profObj = profileByName.get(assignedProfile);
+    const profObj =
+      profileByName.get(assignedProfile) ||
+      profileByNameLower.get(assignedProfile.trim().toLowerCase());
     const firstName = (u['first-name'] || '').trim();
     const lastName = (u['last-name'] || '').trim();
     const rawComment = (u.comment || '').trim();
@@ -924,7 +942,14 @@ export async function nativeFetchUserManagerSnapshot(
       rawComment.includes('TEL:') || rawComment.includes('LOC:') || rawComment.includes('NOTE:')
         ? parsedMeta.comment
         : rawComment;
-    const endTime = up?.endTime || u['till-time'] || u['end-time'] || u['valid-until'] || '';
+    const endTime =
+      up?.endTime ||
+      u['actual-profile-end-time'] ||
+      u['till-time'] ||
+      u['end-time'] ||
+      u['valid-until'] ||
+      u['expire-time'] ||
+      '';
     const stateRaw = (up?.state || '').toLowerCase();
     const state: 'active' | 'disabled' | 'expired' = disabled
       ? 'disabled'
@@ -1175,12 +1200,47 @@ export async function nativeExecuteUserManagerAction(
     message = 'تم تصفير عدادات التحميل والرفع والوقت بنجاح.';
   } else if (action === 'renew_package') {
     const username = sanitizeParam(params.name || params.username, 64);
-    const profile = sanitizeParam(params.profile, 64);
+    const requestedProfile = sanitizeParam(params.profile, 64);
     const group = sanitizeParam(params.group || (version === 'v6' ? cfg.username : 'default'), 64);
     if (!id && !username) throw new Error('معرّف أو اسم المشترك مطلوب للتجديد.');
-    if (!profile) throw new Error('يرجى اختيار الباقة المطلوب تفعيلها.');
+    if (!requestedProfile) throw new Error('يرجى اختيار الباقة المطلوب تفعيلها.');
+
+    // Pre-flight: verify the target profile exists in User Manager BEFORE removing active profiles or resetting counters
+    const profRes = await runNativeBatch(mkCfg, [
+      { path: version === 'v7' ? '/user-manager/profile/print' : '/tool/user-manager/profile/print' },
+    ]).catch(() => []);
+    const profRows = profRes[0]?.rows ?? [];
+    let profile = requestedProfile;
+    if (profRows.length > 0) {
+      const wantedLower = requestedProfile.toLowerCase();
+      const matchedProf =
+        profRows.find((r) => String(r.name || '').trim().toLowerCase() === wantedLower) ||
+        profRows.find((r) => String(r['name-for-users'] || '').trim().toLowerCase() === wantedLower);
+      if (!matchedProf) {
+        throw new Error(
+          `الباقة «${requestedProfile}» غير موجودة في اليوزر مانجر بالميكروتيك — تم إيقاف التجديد للحفاظ على باقة المشترك الحالية.`
+        );
+      }
+      profile = String(matchedProf.name || requestedProfile).trim() || requestedProfile;
+    }
+
+    let effectiveId = id;
+    if (!effectiveId && username) {
+      const uRes = await runNativeBatch(mkCfg, [
+        { path: version === 'v7' ? '/user-manager/user/print' : '/tool/user-manager/user/print' },
+      ]).catch(() => []);
+      const foundU = (uRes[0]?.rows ?? []).find(
+        (u) => String(u.name || u.username || '').trim().toLowerCase() === username.toLowerCase()
+      );
+      if (foundU && foundU['.id']) {
+        effectiveId = foundU['.id'];
+      }
+    }
 
     if (version === 'v7') {
+      if (!effectiveId) {
+        throw new Error(`لم يُعثر على المشترك (${username}) في User Manager v7.`);
+      }
       // Remove existing user-profile rows before re-adding
       if (username) {
         const upRes = await runNativeBatch(mkCfg, [{ path: '/user-manager/user-profile/print' }]).catch(() => []);
@@ -1192,31 +1252,29 @@ export async function nativeExecuteUserManagerAction(
           }
         }
       }
-      if (id) {
-        cmds.push({ path: '/user-manager/user/reset-counters', args: [`=.id=${id}`] });
-        cmds.push({ path: '/user-manager/user/set', args: [`=.id=${id}`, '=disabled=no'] });
-      }
+      cmds.push({ path: '/user-manager/user/reset-counters', args: [`=.id=${effectiveId}`] });
+      cmds.push({ path: '/user-manager/user/set', args: [`=.id=${effectiveId}`, '=disabled=no'] });
       cmds.push({
         path: '/user-manager/user-profile/add',
-        args: [`=user=${username || id}`, `=profile=${profile}`],
+        args: [`=user=${username || effectiveId}`, `=profile=${profile}`],
       });
     } else {
       // RouterOS v6 User Manager atomic renewal:
       // 1. Clear old/expired profiles
       cmds.push({
         path: '/tool/user-manager/user/clear-profiles',
-        args: [`=numbers=${id || username}`],
+        args: [`=numbers=${effectiveId || username}`],
       });
       // 2. Reset real consumption counters (download-used, upload-used, uptime-used -> 0)
       cmds.push({
         path: '/tool/user-manager/user/reset-counters',
-        args: [`=numbers=${id || username}`],
+        args: [`=numbers=${effectiveId || username}`],
       });
       // 3. Ensure account is enabled
-      if (id) {
+      if (effectiveId) {
         cmds.push({
           path: '/tool/user-manager/user/set',
-          args: [`=.id=${id}`, '=disabled=no'],
+          args: [`=.id=${effectiveId}`, '=disabled=no'],
         });
       }
       // 4. Create & activate new/renewed profile immediately
@@ -1224,7 +1282,7 @@ export async function nativeExecuteUserManagerAction(
         path: '/tool/user-manager/user/create-and-activate-profile',
         args: [
           `=customer=${group || cfg.username}`,
-          `=numbers=${username || id}`,
+          `=numbers=${username || effectiveId}`,
           `=profile=${profile}`,
         ],
       });
@@ -1324,10 +1382,11 @@ export async function nativeExecuteUserManagerAction(
   const shouldSyncLocalDisabled =
     Boolean(targetUsername) &&
     (action === 'toggle_user' ||
+      action === 'renew_package' ||
       ((action === 'edit_user' || action === 'update_user') && params.disabled !== undefined));
   if (shouldSyncLocalDisabled) {
     try {
-      const disabledVal = Boolean(params.disabled) ? 'yes' : 'no';
+      const disabledVal = action === 'renew_package' ? 'no' : Boolean(params.disabled) ? 'yes' : 'no';
       const lowerUser = targetUsername.toLowerCase();
       const localScan = await runNativeBatch(mkCfg, [
         { path: '/ppp/secret/print' },

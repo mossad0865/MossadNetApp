@@ -6,6 +6,8 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -85,7 +87,15 @@ import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509TrustManager;
 
-@CapacitorPlugin(name = "MousaadNetwork")
+@CapacitorPlugin(
+        name = "MousaadNetwork",
+        permissions = {
+                @Permission(
+                        strings = { Manifest.permission.POST_NOTIFICATIONS },
+                        alias = "notifications"
+                )
+        }
+)
 public class MousaadNetworkPlugin extends Plugin {
 
     private static final ExecutorService IO_POOL = Executors.newCachedThreadPool();
@@ -1513,21 +1523,27 @@ public class MousaadNetworkPlugin extends Plugin {
         Context ctx = getContext();
         ensureAlertsNotificationChannel(ctx);
         boolean granted = isNotificationPermissionGranted(ctx);
-        boolean requested = false;
-        if (!granted && Build.VERSION.SDK_INT >= 33 && getActivity() != null) {
+        if (!granted && Build.VERSION.SDK_INT >= 33) {
             try {
-                ActivityCompat.requestPermissions(
-                        getActivity(),
-                        new String[]{Manifest.permission.POST_NOTIFICATIONS},
-                        4403
-                );
-                requested = true;
+                requestPermissionForAlias("notifications", call, "notificationsPermissionCallback");
+                return;
             } catch (Exception ignored) {
             }
         }
         JSObject ret = new JSObject();
         ret.put("granted", isNotificationPermissionGranted(ctx));
-        ret.put("requested", requested);
+        ret.put("requested", false);
+        ret.put("sdkInt", Build.VERSION.SDK_INT);
+        call.resolve(ret);
+    }
+
+    @PermissionCallback
+    private void notificationsPermissionCallback(PluginCall call) {
+        Context ctx = getContext();
+        ensureAlertsNotificationChannel(ctx);
+        JSObject ret = new JSObject();
+        ret.put("granted", isNotificationPermissionGranted(ctx));
+        ret.put("requested", true);
         ret.put("sdkInt", Build.VERSION.SDK_INT);
         call.resolve(ret);
     }

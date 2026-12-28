@@ -146,3 +146,57 @@ test('preservePortalMetadataOnPull keeps existing phone/comment if MikroTik fiel
   assert.equal(resumedPull.customerPaused, false);
   assert.equal(portalProfileToUserManInput(resumedPull).enabled, true);
 });
+
+test('preservePortalMetadataOnPull keeps existing endTime, validity, price, and GPS when MikroTik omits them', () => {
+  const existing: PortalProfile = {
+    accessKey: 'b'.repeat(48),
+    customerId: 'cust_sara',
+    phone: '01022223333',
+    fullName: 'سارة علي',
+    umUsername: 'sara.ali',
+    umPassword: '123',
+    portalUrl: 'http://10.10.10.1/user',
+    profile: '20M-Monthly',
+    rateLimit: '5M/20M',
+    price: '250 ج.م',
+    validity: '4w2d',
+    endTime: '2027-01-27 16:00:00',
+    lat: 30.0444,
+    lng: 31.2357,
+    downloadUsed: 100,
+    uploadUsed: 50,
+    transferLimit: 0,
+    uptimeUsed: '2h',
+    status: 'active',
+    online: true,
+    enabled: true,
+    lastSyncedAt: '2026-12-28T00:00:00Z',
+  };
+  const map = new Map([[existing.umUsername, existing]]);
+
+  // Simulate RouterOS v6 pull where end-time, validity, price, and GPS are absent
+  const v6Pull: PortalProfile = {
+    ...existing,
+    endTime: undefined,
+    validity: undefined,
+    price: undefined,
+    rateLimit: '',
+    lat: undefined,
+    lng: undefined,
+  };
+  const preserved = preservePortalMetadataOnPull(v6Pull, map);
+  assert.equal(preserved.endTime, '2027-01-27 16:00:00');
+  assert.equal(preserved.validity, '4w2d');
+  assert.equal(preserved.price, '250 ج.م');
+  assert.equal(preserved.rateLimit, '5M/20M');
+  assert.equal(preserved.lat, 30.0444);
+  assert.equal(preserved.lng, 31.2357);
+
+  // When MikroTik returns a real new endTime (e.g. RouterOS v7 renewal), prefer the new one
+  const v7Renewed = preservePortalMetadataOnPull(
+    { ...v6Pull, endTime: '2027-02-26 16:00:00', validity: '30d' },
+    map
+  );
+  assert.equal(v7Renewed.endTime, '2027-02-26 16:00:00');
+  assert.equal(v7Renewed.validity, '30d');
+});

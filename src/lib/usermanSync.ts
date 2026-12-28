@@ -341,12 +341,20 @@ export async function renewSubscriberOnMikrotik(
       const matchedUser = conn.snapshot.users.find(
         (u) => u.name.trim().toLowerCase() === cleanUser.toLowerCase()
       );
+      if (!matchedUser) {
+        const notFoundMsg = `لم يُعثر على المشترك (${cleanUser}) داخل اليوزر مانجر بالميكروتيك.`;
+        return {
+          ok: false,
+          message: notFoundMsg,
+          error: notFoundMsg,
+        };
+      }
       const res = await nativeExecuteUserManagerAction(nativeCfg, conn.version, 'renew_package', {
-        id: matchedUser?.id || '',
-        name: matchedUser?.name || cleanUser,
-        username: matchedUser?.name || cleanUser,
+        id: matchedUser.id || '',
+        name: matchedUser.name || cleanUser,
+        username: matchedUser.name || cleanUser,
         profile: cleanProfile,
-        group: matchedUser?.group || '',
+        group: matchedUser.group || '',
         disconnectSession: true,
       });
       return {
@@ -395,6 +403,14 @@ export async function renewSubscriberOnMikrotik(
       const matchedUser = snap.users.find(
         (u) => u.name.trim().toLowerCase() === cleanUser.toLowerCase()
       );
+      if (!matchedUser) {
+        const notFoundMsg = `لم يُعثر على المشترك (${cleanUser}) داخل اليوزر مانجر بالميكروتيك.`;
+        return {
+          ok: false,
+          message: notFoundMsg,
+          error: notFoundMsg,
+        };
+      }
 
       const actRes = await fetch(`${apiBase}/api/userman/action`, {
         method: 'POST',
@@ -406,11 +422,11 @@ export async function renewSubscriberOnMikrotik(
         body: JSON.stringify({
           action: 'renew_package',
           params: {
-            id: matchedUser?.id || '',
-            name: matchedUser?.name || cleanUser,
-            username: matchedUser?.name || cleanUser,
+            id: matchedUser.id || '',
+            name: matchedUser.name || cleanUser,
+            username: matchedUser.name || cleanUser,
             profile: cleanProfile,
-            group: matchedUser?.group || '',
+            group: matchedUser.group || '',
             disconnectSession: true,
           },
         }),

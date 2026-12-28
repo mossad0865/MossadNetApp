@@ -54,6 +54,7 @@ import type {
   PortalProfile,
 } from '../types/netwatch';
 import { formatBytes } from '../utils/metrics';
+import { formatPackageExpiryArabic, formatPackageValidityArabic } from '../lib/packageExpiry';
 import { AutoSyncControlCard } from './AutoSyncControlCard';
 
 function safeCustomerId(seed: string): string {
@@ -1139,6 +1140,38 @@ export const CustomerPortalAdminPage: React.FC = () => {
                             {p.rateLimit}
                           </div>
                         )}
+                        {(() => {
+                          const catalogPkg = portalPackages.find(
+                            (pkg) =>
+                              pkg.profileName.trim().toLowerCase() ===
+                              (p.profile || '').trim().toLowerCase()
+                          );
+                          const effectiveValidity = p.validity || catalogPkg?.validityLabel;
+                          const expiryInfo = formatPackageExpiryArabic(p.endTime, effectiveValidity);
+                          const validityLabel = formatPackageValidityArabic(effectiveValidity);
+                          if (expiryInfo.hasDate) {
+                            const toneClass =
+                              expiryInfo.tone === 'expired'
+                                ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                                : expiryInfo.tone === 'warning'
+                                  ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                                  : 'text-emerald-600 dark:text-emerald-400';
+                            return (
+                              <div className={`text-[11px] mt-0.5 ${toneClass}`}>
+                                ينتهي: {expiryInfo.dateLabel}
+                                {expiryInfo.remainingLabel ? ` (${expiryInfo.remainingLabel})` : ''}
+                              </div>
+                            );
+                          }
+                          if (validityLabel) {
+                            return (
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                مدة الباقة: {validityLabel}
+                              </div>
+                            );
+                          }
+                          return null;
+                        })()}
                       </td>
                       <td className="py-3 px-4 font-mono-num" dir="ltr">
                         <div className="font-semibold text-slate-800 dark:text-slate-200">

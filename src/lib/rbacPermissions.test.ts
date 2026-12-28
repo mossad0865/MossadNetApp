@@ -58,6 +58,7 @@ test('role default presets separate admin, technician, collector, viewer, and pe
   assert.equal(getDefaultPermissionsForRole('technician').canControlMikrotik, true);
   assert.equal(getDefaultPermissionsForRole('technician').canManageBilling, false);
   assert.equal(getDefaultPermissionsForRole('collector').canManageBilling, true);
+  assert.equal(getDefaultPermissionsForRole('collector').canApproveRenewals, false);
   assert.equal(getDefaultPermissionsForRole('collector').canSettleCustody, false);
   assert.equal(getDefaultPermissionsForRole('viewer').canEditDevices, false);
 });
@@ -70,7 +71,7 @@ test('custom allowedTabs and custom permissions work per user while blocking non
     allowedTabs: ['billing', 'reports', 'users'], // 'users' must be stripped for non-admin
     permissions: {
       canManageBilling: true,
-      canApproveRenewals: false,
+      canApproveRenewals: true, // must be forced false for non-admin
       canManageUsers: true, // must be forced false for non-admin
       canSettleCustody: true, // must be forced false for non-admin
     },
@@ -137,6 +138,7 @@ test('sanitizeAllowedTabs removes unknown/duplicate entries and normalizeStaffAc
     allowedTabs: ['overview', 'mikrotik', 'users'],
     permissions: {
       canControlMikrotik: true,
+      canApproveRenewals: true,
       canManageUsers: true,
       canSettleCustody: true,
     },
@@ -147,6 +149,7 @@ test('sanitizeAllowedTabs removes unknown/duplicate entries and normalizeStaffAc
   assert.equal(normalized.collectorZone, 'برج الشمال');
   assert.deepEqual(normalized.allowedTabs, ['overview', 'mikrotik']);
   assert.equal(normalized.permissions.canControlMikrotik, true);
+  assert.equal(normalized.permissions.canApproveRenewals, false);
   assert.equal(normalized.permissions.canManageUsers, false);
   assert.equal(normalized.permissions.canSettleCustody, false);
 });

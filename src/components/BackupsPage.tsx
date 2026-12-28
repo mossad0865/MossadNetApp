@@ -32,7 +32,8 @@ function loadCloudBackupUiConfig(): CloudBackupUiConfig {
 }
 
 export const BackupsPage: React.FC = () => {
-  const { devices, backups, commands, auditLogs, isAdmin, dispatchCommand } = useNetWatch();
+  const { devices, backups, commands, auditLogs, isAdmin, userPermissions, dispatchCommand } = useNetWatch();
+  const canExportBackups = isAdmin && userPermissions.canExportBackups;
   const [selectedRouterId, setSelectedRouterId] = useState<string>('');
   const [includeBinary, setIncludeBinary] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -122,7 +123,7 @@ export const BackupsPage: React.FC = () => {
           </p>
         </div>
 
-        {isAdmin && mikrotikDevices.length > 0 && (
+        {canExportBackups && mikrotikDevices.length > 0 && (
           <div className="flex flex-wrap items-center gap-2">
             <select
               aria-label="اختر موجه MikroTik للنسخ الاحتياطي"
@@ -167,7 +168,7 @@ export const BackupsPage: React.FC = () => {
       )}
 
       {/* Automated Encrypted Cloud Backup Card */}
-      {isAdmin && (
+      {canExportBackups && (
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
