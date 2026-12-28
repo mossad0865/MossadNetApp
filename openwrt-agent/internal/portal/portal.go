@@ -252,11 +252,21 @@ func BuildFromUserMan(u ros.UMUser, cfg Config, existing *Profile, nowISO string
 		status = "expired"
 	}
 
+	sameProfile := existing != nil &&
+		(strings.TrimSpace(u.Profile) == "" ||
+			strings.TrimSpace(existing.Profile) == "" ||
+			strings.EqualFold(strings.TrimSpace(u.Profile), strings.TrimSpace(existing.Profile)))
+
 	priceStr := ""
 	if u.Price > 0 {
 		priceStr = strconv.FormatFloat(u.Price, 'f', -1, 64)
-	} else if existing != nil {
+	} else if sameProfile {
 		priceStr = existing.Price
+	}
+
+	rateLimit := strings.TrimSpace(u.RateLimit)
+	if rateLimit == "" && sameProfile {
+		rateLimit = existing.RateLimit
 	}
 
 	enabled := true
@@ -294,10 +304,14 @@ func BuildFromUserMan(u ros.UMUser, cfg Config, existing *Profile, nowISO string
 
 	validity := u.Validity
 	if (strings.TrimSpace(validity) == "" || strings.EqualFold(strings.TrimSpace(validity), "unlimited")) &&
-		existing != nil && strings.TrimSpace(existing.Validity) != "" &&
-		!strings.EqualFold(strings.TrimSpace(existing.Validity), "unlimited") &&
-		(strings.TrimSpace(u.Profile) == "" || strings.EqualFold(strings.TrimSpace(u.Profile), strings.TrimSpace(existing.Profile))) {
+		sameProfile && strings.TrimSpace(existing.Validity) != "" &&
+		!strings.EqualFold(strings.TrimSpace(existing.Validity), "unlimited") {
 		validity = existing.Validity
+	}
+
+	endTime := strings.TrimSpace(u.EndTime)
+	if endTime == "" && sameProfile {
+		endTime = existingEndTime(existing)
 	}
 
 	p := Profile{
@@ -312,10 +326,10 @@ func BuildFromUserMan(u ros.UMUser, cfg Config, existing *Profile, nowISO string
 		WispName:           truncateRunes(firstNonEmpty(cfg.WispName, "Mossad Net"), 80),
 		SupportPhone:       truncateRunes(cfg.SupportPhone, 32),
 		Profile:            truncateRunes(u.Profile, 80),
-		RateLimit:          truncateRunes(u.RateLimit, 64),
+		RateLimit:          truncateRunes(rateLimit, 64),
 		Price:              truncateRunes(priceStr, 32),
 		Validity:           truncateRunes(validity, 48),
-		EndTime:            truncateRunes(firstNonEmpty(u.EndTime, existingEndTime(existing)), 64),
+		EndTime:            truncateRunes(endTime, 64),
 		DownloadUsed:       dl,
 		UploadUsed:         ul,
 		TransferLimit:      tl,

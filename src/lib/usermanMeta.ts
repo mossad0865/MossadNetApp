@@ -158,7 +158,7 @@ export function preservePortalMetadataOnPull(
     phone: incoming.phone.trim() || prev.phone.trim(),
     location: (incoming.location || '').trim() || (prev.location || '').trim() || undefined,
     comment: (incoming.comment || '').trim() || (prev.comment || '').trim() || undefined,
-    rateLimit: (incoming.rateLimit || '').trim() || (prev.rateLimit || '').trim(),
+    rateLimit: (incoming.rateLimit || '').trim() || (sameProfile ? (prev.rateLimit || '').trim() : ''),
     price: (incoming.price || '').trim() || (sameProfile ? (prev.price || '').trim() : '') || undefined,
     validity: incomingValidityMeaningful
       ? incomingValidityClean

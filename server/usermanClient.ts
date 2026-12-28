@@ -13,7 +13,12 @@ import {
   splitFullNameForUserMan,
   type UserManUpsertSubscriberInput,
 } from '../src/lib/usermanMeta.ts';
-import { resolveMikrotikUserEndTime, selectBestV7UserProfiles } from '../src/lib/packageExpiry.ts';
+import {
+  extractLatestV6PaymentByUser,
+  pickEffectiveValidity,
+  resolveMikrotikUserEndTime,
+  selectBestV7UserProfiles,
+} from '../src/lib/packageExpiry.ts';
 
 export type UserManVersion = 'auto' | 'v7' | 'v6';
 
@@ -250,6 +255,7 @@ export async function fetchUserManagerSnapshot(
   let routerRows: Record<string, unknown>[] = [];
   let limitRows: Record<string, unknown>[] = [];
   let profLimRows: Record<string, unknown>[] = [];
+  let paymentRows: Record<string, unknown>[] = [];
 
   if (isRest) {
     const safeRest = async (restPath: string, timeoutMs = 12000) => {
@@ -302,6 +308,8 @@ export async function fetchUserManagerSnapshot(
           routerRows = await safeCmd(['/tool/user-manager/router/print'], 10000);
           limitRows = await safeCmd(['/tool/user-manager/profile/limitation/print'], 10000);
           profLimRows = await safeCmd(['/tool/user-manager/profile/profile-limitation/print'], 10000);
+          // Best-effort v6 payment history for computing expiry when API omits end-time & left-time
+          paymentRows = await safeCmd(['/tool/user-manager/payment/print'], 8000);
         }
       },
       18000
@@ -382,6 +390,8 @@ export async function fetchUserManagerSnapshot(
   );
 
   const v7ProfileByUser = selectBestV7UserProfiles(userProfiles);
+  const latestV6PaymentByUser =
+    detectedVersion === 'v6' ? extractLatestV6PaymentByUser(paymentRows) : new Map<string, Date>();
 
   const users: UserManUser[] = userRows.map((u, idx) => {
     const name = String(u.name ?? u.username ?? '');
@@ -414,7 +424,8 @@ export async function fetchUserManagerSnapshot(
     const endTime = resolveMikrotikUserEndTime({
       userRow: u,
       v7UserProfile: v7Up,
-      profileValidity: profObj?.validity || profObj?.uptimeLimit,
+      profileValidity: pickEffectiveValidity(profObj?.validity, profObj?.uptimeLimit),
+      latestV6Payment: latestV6PaymentByUser.get(name.trim().toLowerCase()),
     });
     const stateRaw = (v7Up?.state || '').toLowerCase();
     const state: 'active' | 'disabled' | 'expired' = disabled
@@ -973,35 +984,43 @@ export async function executeUserManagerAction(
       if (!id && !username) throw new Error('معرّف أو اسم المشترك مطلوب للتجديد.');
       if (!requestedProfile) throw new Error('يرجى اختيار الباقة المطلوب تفعيلها.');
 
-      // 0. Pre-flight: verify target profile exists BEFORE clearing old profiles or resetting counters
+      // 0. Pre-flight: verify target profile exists BEFORE touching subscriber profiles or counters
       const profPath =
         version === 'v7'
           ? isRest
             ? '/user-manager/profile'
             : '/user-manager/profile/print'
           : '/tool/user-manager/profile/print';
-      const profRows = await runMikrotikCommand(
-        mkCfg,
-        profPath,
-        undefined,
-        version === 'v7' && isRest ? 'GET' : 'POST'
-      ).catch(() => []);
-
-      let profile = requestedProfile;
-      if (profRows.length > 0) {
-        const wantedLower = requestedProfile.toLowerCase();
-        const matchedProf =
-          profRows.find((r) => String(r.name ?? '').trim().toLowerCase() === wantedLower) ||
-          profRows.find(
-            (r) => String(r['name-for-users'] ?? '').trim().toLowerCase() === wantedLower
-          );
-        if (!matchedProf) {
-          throw new Error(
-            `الباقة «${requestedProfile}» غير موجودة في اليوزر مانجر بالميكروتيك — تم إيقاف التجديد للحفاظ على باقة المشترك الحالية.`
-          );
-        }
-        profile = String(matchedProf.name ?? requestedProfile).trim() || requestedProfile;
+      let profRows: Record<string, unknown>[];
+      try {
+        profRows = await runMikrotikCommand(
+          mkCfg,
+          profPath,
+          undefined,
+          version === 'v7' && isRest ? 'GET' : 'POST'
+        );
+      } catch {
+        throw new Error(
+          'تعذر قراءة قائمة الباقات من الميكروتيك للتحقق قبل التجديد — تم إيقاف العملية للحفاظ على باقة المشترك الحالية.'
+        );
       }
+      if (!Array.isArray(profRows) || profRows.length === 0) {
+        throw new Error(
+          `لا توجد باقات معرّفة في اليوزر مانجر بالميكروتيك (تعذر التحقق من «${requestedProfile}») — تم إيقاف التجديد للحفاظ على باقة المشترك.`
+        );
+      }
+      const wantedLower = requestedProfile.toLowerCase();
+      const matchedProf =
+        profRows.find((r) => String(r.name ?? '').trim().toLowerCase() === wantedLower) ||
+        profRows.find(
+          (r) => String(r['name-for-users'] ?? '').trim().toLowerCase() === wantedLower
+        );
+      if (!matchedProf) {
+        throw new Error(
+          `الباقة «${requestedProfile}» غير موجودة في اليوزر مانجر بالميكروتيك — تم إيقاف التجديد للحفاظ على باقة المشترك الحالية.`
+        );
+      }
+      const profile = String(matchedProf.name ?? requestedProfile).trim() || requestedProfile;
 
       // Resolve missing user ID on v7/v6 if caller only provided username
       let effectiveId = id;
@@ -1031,12 +1050,15 @@ export async function executeUserManagerAction(
           throw new Error(`لم يُعثر على المشترك (${username}) في User Manager v7.`);
         }
         if (isRest) {
+          // Capture old user-profile IDs first, add the new profile BEFORE removing old ones
+          // so a mid-flight disconnect never leaves the subscriber without any profile.
+          const oldUpIds: string[] = [];
           if (username) {
             const existingUps = await runMikrotikCommand(mkCfg, '/user-manager/user-profile', undefined, 'GET').catch(() => []);
             for (const up of existingUps) {
               const upId = String(up['.id'] ?? '');
               if (upId && String(up.user ?? '').toLowerCase() === username.toLowerCase()) {
-                await runMikrotikCommand(mkCfg, `/user-manager/user-profile/${encodeURIComponent(upId)}`, undefined, 'DELETE').catch(() => undefined);
+                oldUpIds.push(upId);
               }
             }
           }
@@ -1048,13 +1070,17 @@ export async function executeUserManagerAction(
             { user: username || effectiveId, profile },
             'PUT'
           );
+          for (const upId of oldUpIds) {
+            await runMikrotikCommand(mkCfg, `/user-manager/user-profile/${encodeURIComponent(upId)}`, undefined, 'DELETE').catch(() => undefined);
+          }
         } else {
+          const oldUpIds: string[] = [];
           if (username) {
             const existingUps = await runMikrotikCommand(mkCfg, '/user-manager/user-profile/print').catch(() => []);
             for (const up of existingUps) {
               const upId = String(up['.id'] ?? '');
               if (upId && String(up.user ?? '').toLowerCase() === username.toLowerCase()) {
-                await runMikrotikCommand(mkCfg, '/user-manager/user-profile/remove', { '.id': upId }).catch(() => undefined);
+                oldUpIds.push(upId);
               }
             }
           }
@@ -1064,6 +1090,9 @@ export async function executeUserManagerAction(
             user: username || effectiveId,
             profile,
           });
+          for (const upId of oldUpIds) {
+            await runMikrotikCommand(mkCfg, '/user-manager/user-profile/remove', { '.id': upId }).catch(() => undefined);
+          }
         }
       } else {
         // RouterOS v6 User Manager atomic renewal:

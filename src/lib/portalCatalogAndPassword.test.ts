@@ -145,6 +145,7 @@ test('mergeMikrotikProfilesIntoCatalog preserves existing admin pricing & adds n
   assert.equal(fiber.priceEgp, 650);
   assert.equal(fiber.speedLabel, '50M/50M');
   assert.equal(fiber.quotaLabel, '1024 GB');
+  assert.equal(fiber.validityLabel, '30 يوم');
 });
 
 test('buildPublicPortalCatalogPayload includes safe payment details and strips all admin secrets', () => {

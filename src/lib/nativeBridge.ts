@@ -18,7 +18,12 @@ import {
   type UserManUpsertSubscriberInput,
 } from './usermanMeta';
 import { parseMikrotikUserPortalResponse, sanitizePortalUrl } from './customerPortal';
-import { resolveMikrotikUserEndTime, selectBestV7UserProfiles } from './packageExpiry';
+import {
+  extractLatestV6PaymentByUser,
+  pickEffectiveValidity,
+  resolveMikrotikUserEndTime,
+  selectBestV7UserProfiles,
+} from './packageExpiry';
 
 export interface NativeCommandSpec {
   path: string;
@@ -812,6 +817,7 @@ export async function nativeFetchUserManagerSnapshot(
           { path: '/tool/user-manager/router/print' },
           { path: '/tool/user-manager/profile/limitation/print' },
           { path: '/tool/user-manager/profile/profile-limitation/print' },
+          { path: '/tool/user-manager/payment/print' },
         ];
 
   const results = await runNativeBatch(mkCfg, cmds, 18000);
@@ -822,10 +828,22 @@ export async function nativeFetchUserManagerSnapshot(
   const userRows = rowsAt(0);
   const profileRows = rowsAt(1);
   const userProfileRows = version === 'v7' ? rowsAt(2) : [];
-  const sessionRows = version === 'v7' ? rowsAt(3) : rowsAt(2);
+  let sessionRows = version === 'v7' ? rowsAt(3) : rowsAt(2);
+  if (version === 'v6' && sessionRows.length === 0) {
+    // Some RouterOS v6 builds expect ?active=yes instead of ?active=true
+    const yesFallback = await runNativeBatch(
+      mkCfg,
+      [{ path: '/tool/user-manager/session/print', args: ['?active=yes'] }],
+      6000
+    ).catch(() => []);
+    if (yesFallback[0]?.ok && Array.isArray(yesFallback[0].rows)) {
+      sessionRows = yesFallback[0].rows;
+    }
+  }
   const routerRows = version === 'v7' ? rowsAt(4) : rowsAt(3);
   const limitRows = version === 'v7' ? rowsAt(5) : rowsAt(4);
   const profLimRows = version === 'v7' ? rowsAt(6) : rowsAt(5);
+  const paymentRows = version === 'v6' ? rowsAt(6) : [];
 
   const limitations: UserManLimitation[] = limitRows.map((lim, idx) => ({
     id: lim['.id'] || `uml-${idx}`,
@@ -899,6 +917,8 @@ export async function nativeFetchUserManagerSnapshot(
   );
 
   const userProfileMap = selectBestV7UserProfiles(userProfiles);
+  const latestV6PaymentByUser =
+    version === 'v6' ? extractLatestV6PaymentByUser(paymentRows) : new Map<string, Date>();
 
   const users: UserManUser[] = userRows.map((u, idx) => {
     const name = u.name || u.username || '';
@@ -929,7 +949,8 @@ export async function nativeFetchUserManagerSnapshot(
     const endTime = resolveMikrotikUserEndTime({
       userRow: u,
       v7UserProfile: up,
-      profileValidity: profObj?.validity || profObj?.uptimeLimit,
+      profileValidity: pickEffectiveValidity(profObj?.validity, profObj?.uptimeLimit),
+      latestV6Payment: latestV6PaymentByUser.get(name.trim().toLowerCase()),
     });
     const stateRaw = (up?.state || '').toLowerCase();
     const state: 'active' | 'disabled' | 'expired' = disabled
@@ -1034,6 +1055,7 @@ export async function nativeExecuteUserManagerAction(
   const mkCfg = toUserManMkConfig(cfg, version);
   const id = sanitizeParam(params.id, 64);
   const cmds: NativeCommandSpec[] = [];
+  const v7OldProfileRemoveCmds: NativeCommandSpec[] = [];
   let message = 'تم تنفيذ التعديل في اليوزر مانجر.';
   let generated: Array<{ username: string; password: string }> | undefined;
 
@@ -1186,24 +1208,39 @@ export async function nativeExecuteUserManagerAction(
     if (!id && !username) throw new Error('معرّف أو اسم المشترك مطلوب للتجديد.');
     if (!requestedProfile) throw new Error('يرجى اختيار الباقة المطلوب تفعيلها.');
 
-    // Pre-flight: verify the target profile exists in User Manager BEFORE removing active profiles or resetting counters
-    const profRes = await runNativeBatch(mkCfg, [
-      { path: version === 'v7' ? '/user-manager/profile/print' : '/tool/user-manager/profile/print' },
-    ]).catch(() => []);
-    const profRows = profRes[0]?.rows ?? [];
-    let profile = requestedProfile;
-    if (profRows.length > 0) {
-      const wantedLower = requestedProfile.toLowerCase();
-      const matchedProf =
-        profRows.find((r) => String(r.name || '').trim().toLowerCase() === wantedLower) ||
-        profRows.find((r) => String(r['name-for-users'] || '').trim().toLowerCase() === wantedLower);
-      if (!matchedProf) {
-        throw new Error(
-          `الباقة «${requestedProfile}» غير موجودة في اليوزر مانجر بالميكروتيك — تم إيقاف التجديد للحفاظ على باقة المشترك الحالية.`
-        );
-      }
-      profile = String(matchedProf.name || requestedProfile).trim() || requestedProfile;
+    // Pre-flight: verify the target profile exists in User Manager BEFORE touching subscriber profiles or counters
+    let profRes: NativeBatchItem[];
+    try {
+      profRes = await runNativeBatch(mkCfg, [
+        { path: version === 'v7' ? '/user-manager/profile/print' : '/tool/user-manager/profile/print' },
+      ]);
+    } catch {
+      throw new Error(
+        'تعذر قراءة قائمة الباقات من الميكروتيك للتحقق قبل التجديد — تم إيقاف العملية للحفاظ على باقة المشترك الحالية.'
+      );
     }
+    if (!profRes[0]?.ok) {
+      throw new Error(
+        profRes[0]?.error ||
+          'تعذر قراءة قائمة الباقات من الميكروتيك للتحقق قبل التجديد — تم إيقاف العملية للحفاظ على باقة المشترك الحالية.'
+      );
+    }
+    const profRows = profRes[0].rows ?? [];
+    if (profRows.length === 0) {
+      throw new Error(
+        `لا توجد باقات معرّفة في اليوزر مانجر بالميكروتيك (تعذر التحقق من «${requestedProfile}») — تم إيقاف التجديد للحفاظ على باقة المشترك.`
+      );
+    }
+    const wantedLower = requestedProfile.toLowerCase();
+    const matchedProf =
+      profRows.find((r) => String(r.name || '').trim().toLowerCase() === wantedLower) ||
+      profRows.find((r) => String(r['name-for-users'] || '').trim().toLowerCase() === wantedLower);
+    if (!matchedProf) {
+      throw new Error(
+        `الباقة «${requestedProfile}» غير موجودة في اليوزر مانجر بالميكروتيك — تم إيقاف التجديد للحفاظ على باقة المشترك الحالية.`
+      );
+    }
+    const profile = String(matchedProf.name || requestedProfile).trim() || requestedProfile;
 
     let effectiveId = id;
     if (!effectiveId && username) {
@@ -1222,14 +1259,15 @@ export async function nativeExecuteUserManagerAction(
       if (!effectiveId) {
         throw new Error(`لم يُعثر على المشترك (${username}) في User Manager v7.`);
       }
-      // Remove existing user-profile rows before re-adding
+      // Capture old user-profile IDs first; add new profile BEFORE removing old ones
+      // (cleanup runs below only after add succeeds) so a connection drop never strands the user.
       if (username) {
         const upRes = await runNativeBatch(mkCfg, [{ path: '/user-manager/user-profile/print' }]).catch(() => []);
         const upRows = upRes[0]?.rows ?? [];
         for (const row of upRows) {
           const upId = row['.id'];
           if (upId && String(row.user || '').toLowerCase() === username.toLowerCase()) {
-            cmds.push({ path: '/user-manager/user-profile/remove', args: [`=.id=${upId}`] });
+            v7OldProfileRemoveCmds.push({ path: '/user-manager/user-profile/remove', args: [`=.id=${upId}`] });
           }
         }
       }
@@ -1356,6 +1394,11 @@ export async function nativeExecuteUserManagerAction(
     } else {
       throw new Error(criticalResult?.error || 'رفض اليوزر مانجر تنفيذ التعديل.');
     }
+  }
+
+  // Clean up previous v7 user-profile assignments only AFTER the new profile was added successfully
+  if (v7OldProfileRemoveCmds.length > 0) {
+    await runNativeBatch(mkCfg, v7OldProfileRemoveCmds).catch(() => undefined);
   }
 
   // Mirror disabled state to matching local PPPoE secret & Hotspot user (best-effort, non-fatal)

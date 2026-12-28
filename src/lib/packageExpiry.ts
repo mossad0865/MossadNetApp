@@ -64,12 +64,14 @@ export function parseMikrotikDurationMs(raw: string | undefined | null): number 
   }
 
   // Arabic natural durations: "30 يوم", "7 أيام", "أسبوع", "أسبوعين", "شهر", "شهرين", "3 شهور"
-  if (/^شهرين$/.test(lower)) return 60 * MS_PER_DAY;
+  if (/^شهرين|شهران$/.test(lower)) return 60 * MS_PER_DAY;
   if (/^شهر(?:\s+واحد)?$/.test(lower)) return 30 * MS_PER_DAY;
-  if (/^أسبوعين|اسبوعين$/.test(lower)) return 14 * MS_PER_DAY;
+  if (/^أسبوعين|اسبوعين|أسبوعان|اسبوعان$/.test(lower)) return 14 * MS_PER_DAY;
   if (/^أسبوع|اسبوع$/.test(lower)) return 7 * MS_PER_DAY;
-  if (/^يومين$/.test(lower)) return 2 * MS_PER_DAY;
+  if (/^يومين|يومان$/.test(lower)) return 2 * MS_PER_DAY;
   if (/^يوم(?:\s+واحد)?$/.test(lower)) return MS_PER_DAY;
+  if (/^ساعتين|ساعتان$/.test(lower)) return 2 * MS_PER_HOUR;
+  if (/^ساعة(?:\s+واحدة)?|ساعه(?:\s+واحده)?$/.test(lower)) return MS_PER_HOUR;
 
   const arDays = lower.match(/^(\d+)\s*(?:يوم|أيام|ايام|يوماً|يوما)$/);
   if (arDays) {
@@ -305,14 +307,64 @@ export function selectBestV7UserProfiles<
 }
 
 /**
- * Unified MikroTik RouterOS v6 & v7 `endTime` extractor.
- * Checks direct date fields, v6 remaining-time fields (`actual-profile-left`, `left-time`),
- * and `start-time` + `validity` fallback.
+ * Picks the first concrete validity string from ordered candidates (skipping empty,
+ * "none", "غير محدد", "0s", and "unlimited" when a real duration fallback exists).
+ * Falls back to an "unlimited" literal only if no candidate specifies a concrete duration.
+ */
+export function pickEffectiveValidity(
+  ...candidates: Array<string | null | undefined>
+): string {
+  let unlimitedFallback = '';
+  for (const raw of candidates) {
+    const clean = String(raw ?? '').trim();
+    if (!clean) continue;
+    const lower = clean.toLowerCase();
+    if (lower === 'none' || clean === 'غير محدد' || lower === '0s' || lower === '0' || lower === '00:00:00') {
+      continue;
+    }
+    if (isUnlimitedExpiryLiteral(clean)) {
+      if (!unlimitedFallback) unlimitedFallback = clean;
+      continue;
+    }
+    return clean;
+  }
+  return unlimitedFallback;
+}
+
+/**
+ * Extracts the latest payment timestamp per username (lowercased) from RouterOS v6
+ * `/tool/user-manager/payment/print` rows. Used as a best-effort fallback when v6
+ * omits both `end-time` and `left-time` on user rows.
+ */
+export function extractLatestV6PaymentByUser(
+  paymentRows: Array<Record<string, unknown>>
+): Map<string, Date> {
+  const map = new Map<string, Date>();
+  for (const pr of paymentRows || []) {
+    const uKey = String(pr.user ?? pr.username ?? '').trim().toLowerCase();
+    if (!uKey) continue;
+    const rawTs = String(pr['trans-end'] ?? pr['trans-start'] ?? pr.time ?? '').trim();
+    if (!rawTs) continue;
+    const parsed = parseMikrotikDate(rawTs);
+    if (!parsed) continue;
+    const prev = map.get(uKey);
+    if (!prev || parsed.getTime() > prev.getTime()) {
+      map.set(uKey, parsed);
+    }
+  }
+  return map;
+}
+
+/**
+ * Extracts a normalized expiry timestamp from RouterOS v6/v7 User Manager rows.
+ * Supports direct end-time fields, v6 remaining `left-time` durations, `start-time` + `validity`,
+ * and RouterOS v6 latest payment timestamp + `validity` fallback.
  */
 export function resolveMikrotikUserEndTime(input: {
   userRow: Record<string, unknown>;
   v7UserProfile?: { endTime?: string; startTime?: string; state?: string } | null;
   profileValidity?: string;
+  latestV6Payment?: Date | null;
   nowMs?: number;
 }): string {
   const nowMs = input.nowMs ?? Date.now();
@@ -372,6 +424,10 @@ export function resolveMikrotikUserEndTime(input: {
       if (startDate) {
         return formatExpiryTimestamp(new Date(startDate.getTime() + validityMs));
       }
+    }
+    // 4. RouterOS v6 payment timestamp + profile validity fallback
+    if (input.latestV6Payment && !Number.isNaN(input.latestV6Payment.getTime())) {
+      return formatExpiryTimestamp(new Date(input.latestV6Payment.getTime() + validityMs));
     }
   }
 
@@ -484,21 +540,7 @@ export function evaluatePackageExpiry(input: {
   const diffMs = resolvedDate.getTime() - nowMs;
   const formattedDate = formatExpiryDateDisplay(resolvedDate);
 
-  if (diffMs < 0) {
-    const daysAgo = Math.floor(Math.abs(diffMs) / MS_PER_DAY);
-    return {
-      status: 'expired',
-      date: resolvedDate,
-      formattedDate,
-      daysRemaining: -Math.max(0, daysAgo),
-      headline: formatArabicExpiredDays(daysAgo),
-      isEstimated,
-      source,
-      tone: 'rose',
-    };
-  }
-
-  // Compare local calendar dates so "tomorrow at 10:00" isn't confused with "today"
+  // Compare local calendar dates consistently for both expired and active packages
   const nowDate = new Date(nowMs);
   const startOfToday = new Date(
     nowDate.getFullYear(),
@@ -511,6 +553,20 @@ export function evaluatePackageExpiry(input: {
     resolvedDate.getDate()
   ).getTime();
   const calendarDaysDiff = Math.round((startOfExpiryDay - startOfToday) / MS_PER_DAY);
+
+  if (diffMs < 0) {
+    const daysAgo = Math.max(0, -calendarDaysDiff);
+    return {
+      status: 'expired',
+      date: resolvedDate,
+      formattedDate,
+      daysRemaining: daysAgo > 0 ? -daysAgo : 0,
+      headline: formatArabicExpiredDays(daysAgo),
+      isEstimated,
+      source,
+      tone: 'rose',
+    };
+  }
 
   if (calendarDaysDiff <= 0) {
     return {

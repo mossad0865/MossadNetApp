@@ -207,11 +207,12 @@ test('preservePortalMetadataOnPull keeps existing endTime, validity, price, and 
   );
   assert.equal(unlimitedPull.validity, '4w2d');
 
-  // When the subscriber changed to a different profile with blank endTime/price, do NOT carry over stale old-profile values
+  // When the subscriber changed to a different profile with blank endTime/price/rateLimit, do NOT carry over stale old-profile values
   const switchedProfile = preservePortalMetadataOnPull(
-    { ...v6Pull, profile: '50M-VIP', endTime: undefined, price: undefined },
+    { ...v6Pull, profile: '50M-VIP', endTime: undefined, price: undefined, rateLimit: '' },
     map
   );
   assert.equal(switchedProfile.endTime, undefined);
   assert.equal(switchedProfile.price, undefined);
+  assert.equal(switchedProfile.rateLimit, '');
 });

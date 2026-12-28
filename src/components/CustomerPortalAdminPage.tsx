@@ -31,6 +31,7 @@ import {
   X,
 } from 'lucide-react';
 import { useNetWatch } from '../context/NetWatchContext';
+import { useWispOps } from '../context/WispOpsContext';
 import {
   computePortalAccessKey,
   normalizePortalIdentifier,
@@ -47,7 +48,11 @@ import {
   pullUserManagerSnapshot,
   pushSubscribersToMikrotikUserManager,
 } from '../lib/usermanSync';
-import { evaluatePackageExpiry, formatMikrotikValidityArabic } from '../lib/packageExpiry';
+import {
+  evaluatePackageExpiry,
+  formatMikrotikValidityArabic,
+  pickEffectiveValidity,
+} from '../lib/packageExpiry';
 import { buildExpiryReminderMessage, buildWhatsAppUrl } from '../lib/whatsappTemplates';
 import { parsePriceEgp } from '../lib/wispBilling';
 import type {
@@ -83,6 +88,24 @@ export const CustomerPortalAdminPage: React.FC = () => {
     deletePortalProfile,
     pushAllLocalToFirebase,
   } = useNetWatch();
+  const { renewalRequests } = useWispOps();
+
+  const latestApprovedRenewalByKey = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const r of renewalRequests) {
+      if (r.status !== 'approved') continue;
+      const ts = r.reviewedAt || r.createdAt;
+      if (!ts) continue;
+      const keys = [r.accessKey, (r.umUsername || '').trim().toLowerCase()].filter(Boolean);
+      for (const k of keys) {
+        const prev = map.get(k);
+        if (!prev || ts > prev) {
+          map.set(k, ts);
+        }
+      }
+    }
+    return map;
+  }, [renewalRequests]);
 
   // Config form state
   const [cfg, setCfg] = useState<PortalConfig>(portalConfig);
@@ -449,13 +472,21 @@ export const CustomerPortalAdminPage: React.FC = () => {
       transferLimit: editing?.transferLimit ?? 0,
       uptimeUsed: editing?.uptimeUsed ?? '00:00:00',
       uptimeLimit: editing?.uptimeLimit,
-      status: fEnabled ? (editing?.status === 'expired' ? 'expired' : 'active') : 'disabled',
+      status: fEnabled
+        ? editing?.status === 'expired'
+          ? 'expired'
+          : editing?.status === 'disabled' && editing?.customerPaused
+            ? 'disabled'
+            : 'active'
+        : 'disabled',
       online: editing?.online ?? false,
       framedIp: editing?.framedIp,
+      lat: editing?.lat,
+      lng: editing?.lng,
       portalPassword: resolvedPass,
       portalPasswordHint: hint,
       enabled: fEnabled,
-      customerPaused: false,
+      customerPaused: Boolean(editing?.customerPaused && (fEnabled ? editing?.status === 'disabled' : true)),
       lastSyncedAt: new Date().toISOString(),
     };
 
@@ -1181,11 +1212,19 @@ export const CustomerPortalAdminPage: React.FC = () => {
                       pkg.profileName.trim().toLowerCase() ===
                       (p.profile || '').trim().toLowerCase()
                   );
-                  const effectiveValidity = p.validity || catalogPkg?.validityLabel;
+                  const effectiveValidity = pickEffectiveValidity(
+                    p.validity,
+                    catalogPkg?.validityLabel,
+                    p.uptimeLimit
+                  );
                   const validityArabic = formatMikrotikValidityArabic(effectiveValidity);
+                  const latestRenewedAt =
+                    latestApprovedRenewalByKey.get(p.accessKey) ||
+                    latestApprovedRenewalByKey.get((p.umUsername || '').trim().toLowerCase());
                   const exp = evaluatePackageExpiry({
                     endTime: p.endTime,
                     validity: effectiveValidity,
+                    renewedAt: latestRenewedAt,
                     nowMs,
                   });
                   return (
@@ -1324,29 +1363,42 @@ export const CustomerPortalAdminPage: React.FC = () => {
                               className={`w-3.5 h-3.5 ${resettingKey === p.accessKey ? 'animate-spin' : ''}`}
                             />
                           </button>
-                          <a
-                            href={buildWhatsAppUrl(
-                              p.phone || '',
-                              buildExpiryReminderMessage({
-                                wispName: cfg.wispName,
-                                customerName: p.fullName,
-                                packageName: p.profile,
-                                endTime:
-                                  exp.status !== 'unknown' && exp.status !== 'unlimited'
-                                    ? exp.formattedDate
-                                    : p.endTime,
-                                amountEgp: parsePriceEgp(p.price),
-                                vodafoneCash: cfg.vodafoneCashNumber,
-                                instapay: cfg.instapayHandle,
-                              })
-                            )}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title="إرسال تذكير واتساب بالتجديد"
-                            className="p-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 cursor-pointer"
-                          >
-                            <MessageCircle className="w-3.5 h-3.5" />
-                          </a>
+                          {p.phone && p.phone.trim() ? (
+                            <a
+                              href={buildWhatsAppUrl(
+                                p.phone.trim(),
+                                buildExpiryReminderMessage({
+                                  wispName: cfg.wispName,
+                                  customerName: p.fullName,
+                                  packageName: catalogPkg?.displayName || p.profile,
+                                  endTime:
+                                    exp.status !== 'unknown' && exp.status !== 'unlimited'
+                                      ? exp.formattedDate
+                                      : p.endTime,
+                                  amountEgp: parsePriceEgp(p.price) || catalogPkg?.priceEgp || 0,
+                                  vodafoneCash: cfg.vodafoneCashNumber,
+                                  instapay: cfg.instapayHandle,
+                                })
+                              )}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title="إرسال تذكير واتساب بالتجديد"
+                              aria-label={`إرسال تذكير واتساب لـ ${p.fullName}`}
+                              className="p-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 cursor-pointer"
+                            >
+                              <MessageCircle className="w-3.5 h-3.5" />
+                            </a>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled
+                              title="لا يوجد رقم هاتف مسجل للعميل"
+                              aria-label="لا يوجد رقم هاتف مسجل للعميل"
+                              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-400 dark:text-slate-600 opacity-50 cursor-not-allowed"
+                            >
+                              <MessageCircle className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => handleToggleEnabled(p)}

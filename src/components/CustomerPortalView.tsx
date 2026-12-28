@@ -53,7 +53,11 @@ import {
   type CustomerAutoRefreshPref,
   type CustomerRefreshIntervalSec,
 } from '../lib/customerSync';
-import { evaluatePackageExpiry, formatMikrotikValidityArabic } from '../lib/packageExpiry';
+import {
+  evaluatePackageExpiry,
+  formatMikrotikValidityArabic,
+  pickEffectiveValidity,
+} from '../lib/packageExpiry';
 import { parsePriceEgp } from '../lib/wispBilling';
 import {
   PAYMENT_METHOD_LABELS,
@@ -192,11 +196,11 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
     return enabledPackages.find((p) => p.profileName.trim().toLowerCase() === profLower);
   }, [enabledPackages, customerProfile?.profile]);
 
-  const effectiveCurrentValidity =
-    customerProfile?.validity ||
-    currentCatalogPkg?.validityLabel ||
-    customerProfile?.uptimeLimit ||
-    '';
+  const effectiveCurrentValidity = pickEffectiveValidity(
+    customerProfile?.validity,
+    currentCatalogPkg?.validityLabel,
+    customerProfile?.uptimeLimit
+  );
 
   const expiryInfo = useMemo(
     () =>
@@ -239,10 +243,17 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
 
   useEffect(() => {
     if (!customerProfile) return;
-    setRenewProfile((prev) => prev || customerProfile.profile || 'الباقة الشهرية');
+    const rawProf = (customerProfile.profile || '').trim();
+    const matched = rawProf
+      ? enabledPackages.find(
+          (p) => p.profileName.trim().toLowerCase() === rawProf.toLowerCase()
+        )
+      : undefined;
+    setRenewProfile((prev) => prev || matched?.profileName || rawProf || 'الباقة الشهرية');
     const parsed = parsePriceEgp(customerProfile.price);
-    setRenewAmount((prev) => prev || (parsed > 0 ? String(parsed) : '200'));
-  }, [customerProfile]);
+    const fallbackPrice = parsed > 0 ? parsed : matched && matched.priceEgp > 0 ? matched.priceEgp : 200;
+    setRenewAmount((prev) => prev || String(fallbackPrice));
+  }, [customerProfile, enabledPackages]);
 
   const handleSelectPackage = (pkg: PortalPackageOption) => {
     setSelectedPkgId(pkg.id);
@@ -261,9 +272,14 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
     setRenewProfile(nextValue);
     const trimmed = nextValue.trim().toLowerCase();
     const matched = enabledPackages.find(
-      (p) => p.profileName.trim().toLowerCase() === trimmed
+      (p) =>
+        p.profileName.trim().toLowerCase() === trimmed ||
+        p.displayName.trim().toLowerCase() === trimmed
     );
     setSelectedPkgId(matched ? matched.id : null);
+    if (matched && matched.priceEgp > 0) {
+      setRenewAmount(String(matched.priceEgp));
+    }
   };
 
   const handleRefreshPackagesCatalog = async () => {
@@ -1269,7 +1285,7 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                   <div className="text-xs text-slate-500 dark:text-slate-400">
                     باقتك الحالية:{' '}
                     <strong className="text-slate-800 dark:text-slate-200">
-                      {customerProfile.profile || 'الباقة الأساسية'}
+                      {currentCatalogPkg?.displayName || customerProfile.profile || 'الباقة الأساسية'}
                     </strong>
                   </div>
                   <div
@@ -1295,9 +1311,9 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                   </div>
                 </div>
               </div>
-              {customerProfile.validity && (
-                <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num" dir="ltr">
-                  {customerProfile.validity}
+              {formatMikrotikValidityArabic(effectiveCurrentValidity) && (
+                <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  مدة الباقة: {formatMikrotikValidityArabic(effectiveCurrentValidity)}
                 </div>
               )}
             </section>
@@ -1456,7 +1472,9 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                       selectedPkgId !== null
                         ? selectedPkgId === pkg.id
                         : renewProfile.trim().toLowerCase() === pkg.profileName.trim().toLowerCase();
-                    const metaParts = [pkg.speedLabel, pkg.quotaLabel, pkg.validityLabel].filter(Boolean);
+                    const formattedPkgValidity =
+                      formatMikrotikValidityArabic(pkg.validityLabel) || pkg.validityLabel;
+                    const metaParts = [pkg.speedLabel, pkg.quotaLabel, formattedPkgValidity].filter(Boolean);
 
                     return (
                       <button
@@ -1647,47 +1665,25 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                     <label htmlFor="cr-profile" className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
                       الباقة المطلوبة
                     </label>
-                    {enabledPackages.length > 0 ? (
-                      <select
-                        id="cr-profile"
-                        required
-                        value={renewProfile}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          const matched = enabledPackages.find(
-                            (p) => p.profileName.trim().toLowerCase() === val.trim().toLowerCase()
-                          );
-                          if (matched) {
-                            handleSelectPackage(matched);
-                          } else {
-                            handleManualProfileChange(val);
-                          }
-                        }}
-                        className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm"
-                      >
-                        {!enabledPackages.some(
-                          (p) =>
-                            p.profileName.trim().toLowerCase() === renewProfile.trim().toLowerCase()
-                        ) &&
-                          renewProfile.trim() && (
-                            <option value={renewProfile}>{renewProfile} (باقتك الحالية)</option>
-                          )}
+                    <input
+                      id="cr-profile"
+                      required
+                      list={enabledPackages.length > 0 ? 'cr-profile-options' : undefined}
+                      value={renewProfile}
+                      onChange={(e) => handleManualProfileChange(e.target.value)}
+                      placeholder="اختر من الباقات بالأعلى أو اكتب اسم الباقة"
+                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm"
+                    />
+                    {enabledPackages.length > 0 && (
+                      <datalist id="cr-profile-options">
                         {enabledPackages.map((pkg) => (
-                          <option key={pkg.id} value={pkg.profileName}>
-                            {pkg.displayName}
-                            {pkg.priceEgp > 0 ? ` — ${pkg.priceEgp} ج.م` : ''}
-                          </option>
+                          <option
+                            key={pkg.id}
+                            value={pkg.profileName}
+                            label={`${pkg.displayName}${pkg.priceEgp > 0 ? ` — ${pkg.priceEgp} ج.م` : ''}`}
+                          />
                         ))}
-                      </select>
-                    ) : (
-                      <input
-                        id="cr-profile"
-                        required
-                        value={renewProfile}
-                        onChange={(e) => handleManualProfileChange(e.target.value)}
-                        placeholder="اختر من الباقات بالأعلى أو اكتب اسم الباقة"
-                        className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm"
-                      />
+                      </datalist>
                     )}
                   </div>
                   <div>
@@ -1700,18 +1696,10 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                       type="number"
                       min={0}
                       dir="ltr"
-                      readOnly={
-                        enabledPackages.length > 0 &&
-                        enabledPackages.some(
-                          (p) =>
-                            p.profileName.trim().toLowerCase() ===
-                              renewProfile.trim().toLowerCase() && p.priceEgp > 0
-                        )
-                      }
                       value={renewAmount}
                       onChange={(e) => setRenewAmount(e.target.value)}
                       placeholder="200"
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm font-mono-num text-left read-only:opacity-80"
+                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm font-mono-num text-left"
                     />
                   </div>
                 </div>

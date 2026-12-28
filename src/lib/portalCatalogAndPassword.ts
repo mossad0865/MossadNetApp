@@ -11,6 +11,7 @@ import {
   normalizePortalIdentifier,
   resolveCustomerPortalPassword,
 } from './customerPortal';
+import { formatMikrotikValidityArabic, pickEffectiveValidity } from './packageExpiry';
 
 export const DEFAULT_DEMO_PACKAGES: PortalPackageOption[] = [
   {
@@ -155,7 +156,8 @@ export function mergeMikrotikProfilesIntoCatalog(
     const umPrice = Number.isFinite(parsedPrice) && parsedPrice > 0 ? Math.round(parsedPrice) : 0;
     const umSpeed = String(um.rateLimit || '').trim().slice(0, 48);
     const umQuota = formatQuotaLabel(um.transferLimit);
-    const umValidity = String(um.validity || um.uptimeLimit || '30 يوم').trim().slice(0, 48);
+    const rawValidity = pickEffectiveValidity(um.validity, um.uptimeLimit);
+    const umValidity = (formatMikrotikValidityArabic(rawValidity) || rawValidity || '30 يوم').trim().slice(0, 48);
 
     if (existing) {
       let changed = false;
@@ -233,7 +235,8 @@ export function extractPackagesFromPortalProfiles(
 
     const speedLabel = String(prof.rateLimit || '').trim().slice(0, 48) || 'حسب الباقة';
     const quotaLabel = formatQuotaLabel(prof.transferLimit);
-    const validityLabel = String(prof.validity || '30 يوم').trim().slice(0, 48) || '30 يوم';
+    const rawValidity = pickEffectiveValidity(prof.validity, prof.uptimeLimit);
+    const validityLabel = (formatMikrotikValidityArabic(rawValidity) || rawValidity || '30 يوم').trim().slice(0, 48);
 
     byProfileLower.set(key, {
       id: makePkgId(pName, nextSort),

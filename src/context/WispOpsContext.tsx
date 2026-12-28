@@ -30,7 +30,11 @@ import {
 import { useNetWatch } from './NetWatchContext';
 import { isAdminVaultConfigured } from '../lib/adminVault';
 import { buildPortalProfileFromUserMan } from '../lib/customerPortal';
-import { computeEndTimeFromDuration } from '../lib/packageExpiry';
+import {
+  computeEndTimeFromDuration,
+  isUnlimitedExpiryLiteral,
+  pickEffectiveValidity,
+} from '../lib/packageExpiry';
 import { renewSubscriberOnMikrotik } from '../lib/usermanSync';
 import type {
   BillingInvoice,
@@ -512,7 +516,7 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       unsubRen();
       unsubTic();
     };
-  }, [mode, customerProfile?.accessKey, customerProfile?.fullName, customerProfile?.umUsername]);
+  }, [mode, isDemoCustomer, customerProfile?.accessKey, customerProfile?.fullName, customerProfile?.umUsername]);
 
   // Staff (Admin & Collector) real-time Firestore listeners (deferred slightly after initial paint for snappier boot)
   useEffect(() => {
@@ -1024,17 +1028,20 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         (pkg) => pkg.profileName.trim().toLowerCase() === effectiveProfile.trim().toLowerCase()
       );
       const catalogOrPrevValidity =
-        matchedCatalogPkg?.validityLabel || matchedProfile?.validity || '30d';
+        pickEffectiveValidity(matchedCatalogPkg?.validityLabel, matchedProfile?.validity, '30d') || '30d';
 
       if (mode === 'demo') {
         if (matchedProfile) {
-          const demoEnd =
-            computeEndTimeFromDuration(catalogOrPrevValidity, Date.now()) || matchedProfile.endTime;
+          const demoEnd = isUnlimitedExpiryLiteral(catalogOrPrevValidity)
+            ? undefined
+            : computeEndTimeFromDuration(catalogOrPrevValidity, Date.now()) ||
+              computeEndTimeFromDuration('30d', Date.now()) ||
+              undefined;
           await savePortalProfile({
             ...matchedProfile,
             profile: effectiveProfile,
             validity: catalogOrPrevValidity,
-            ...(demoEnd ? { endTime: demoEnd } : {}),
+            endTime: demoEnd,
             status: 'active',
             customerPaused: false,
             downloadUsed: 0,
@@ -1066,22 +1073,19 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
               matchedUmUser && mkRes.snapshot
                 ? buildPortalProfileFromUserMan(matchedUmUser, mkRes.snapshot, portalConfig)
                 : null;
-            const rebuiltValidityClean =
-              rebuilt?.validity &&
-              rebuilt.validity.trim().toLowerCase() !== 'unlimited' &&
-              rebuilt.validity.trim() !== 'غير محدد'
-                ? rebuilt.validity
-                : '';
-            const effectiveValidity = rebuiltValidityClean || catalogOrPrevValidity;
-            const fallbackEndTime =
-              computeEndTimeFromDuration(effectiveValidity, Date.now()) ||
-              matchedProfile.endTime;
+            const effectiveValidity =
+              pickEffectiveValidity(rebuilt?.validity, catalogOrPrevValidity) || catalogOrPrevValidity;
+            const freshComputedEnd = isUnlimitedExpiryLiteral(effectiveValidity)
+              ? undefined
+              : computeEndTimeFromDuration(effectiveValidity, Date.now()) ||
+                computeEndTimeFromDuration('30d', Date.now()) ||
+                undefined;
             const resolvedEndTime =
               rebuilt?.endTime &&
               rebuilt.endTime !== 'غير محدد' &&
               (!matchedProfile.endTime || rebuilt.endTime !== matchedProfile.endTime)
                 ? rebuilt.endTime
-                : fallbackEndTime;
+                : freshComputedEnd;
             await savePortalProfile({
               ...matchedProfile,
               ...(rebuilt
@@ -1090,12 +1094,12 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
                     rateLimit: rebuilt.rateLimit || matchedProfile.rateLimit,
                     transferLimit: rebuilt.transferLimit,
                     validity: effectiveValidity,
-                    ...(resolvedEndTime ? { endTime: resolvedEndTime } : {}),
+                    endTime: resolvedEndTime,
                   }
                 : {
                     profile: effectiveProfile,
                     validity: effectiveValidity,
-                    ...(fallbackEndTime ? { endTime: fallbackEndTime } : {}),
+                    endTime: freshComputedEnd,
                   }),
               status: 'active',
               customerPaused: false,
@@ -1269,6 +1273,7 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
         if (mode === 'firebase' && isAdmin) {
           await updateDoc(doc(db, 'renewalRequests', requestId), {
+            requestedProfile: effectiveProfile.slice(0, 80),
             status: 'approved',
             reviewedBy: reviewer.slice(0, 120),
             adminNote: (adminNote || '').slice(0, 200),
@@ -1359,6 +1364,7 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
         if (mode === 'firebase' && isAdmin) {
           await updateDoc(doc(db, 'renewalRequests', requestId), {
+            requestedProfile: effectiveProfile.slice(0, 80),
             executionStatus: 'executing',
             executionNote: retryNote.slice(0, 300),
           }).catch(() => undefined);

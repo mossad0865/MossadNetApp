@@ -1077,14 +1077,17 @@ func (r *Runner) executePendingCommands(ctx context.Context, fb *firebase.Client
 					refreshed.CustomerPaused = false
 					refreshed.Status = "active"
 					refreshed.LastSyncedAt = nowISO
-					// Always stamp fresh expiry date when RouterOS v6 omits end-time on newly renewed profiles
+					// Always stamp fresh expiry date (or clear stale expired date for unlimited packages)
+					// when RouterOS omits end-time or returns the unchanged pre-renewal end-time
 					if strings.TrimSpace(refreshed.EndTime) == "" ||
 						(existingPtr != nil && strings.TrimSpace(refreshed.EndTime) == strings.TrimSpace(existingPtr.EndTime)) {
-						computed := ros.ComputeEndTimeFromValidity(refreshed.Validity, nowTime)
-						if computed == "" && !strings.EqualFold(strings.TrimSpace(refreshed.Validity), "unlimited") {
-							computed = ros.ComputeEndTimeFromValidity("30d", nowTime)
-						}
-						if computed != "" {
+						if strings.EqualFold(strings.TrimSpace(refreshed.Validity), "unlimited") {
+							refreshed.EndTime = ""
+						} else {
+							computed := ros.ComputeEndTimeFromValidity(refreshed.Validity, nowTime)
+							if computed == "" {
+								computed = ros.ComputeEndTimeFromValidity("30d", nowTime)
+							}
 							refreshed.EndTime = computed
 						}
 					}

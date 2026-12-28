@@ -1210,7 +1210,7 @@ service cloud.firestore {
           (
             isStaff()
             && incoming().createdAt == existing().createdAt
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'adminNote', 'reviewedAt', 'executionStatus', 'executionNote'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['requestedProfile', 'status', 'reviewedBy', 'adminNote', 'reviewedAt', 'executionStatus', 'executionNote'])
           ) || (
             isPortalKeyScopedId(requestId, existing().accessKey)
             && incoming().status == 'pending'

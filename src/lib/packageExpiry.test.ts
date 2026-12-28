@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import {
   computeEndTimeFromDuration,
   evaluatePackageExpiry,
+  extractLatestV6PaymentByUser,
   formatExpiryDateDisplay,
   formatMikrotikValidityArabic,
   parseMikrotikDate,
   parseMikrotikDurationMs,
+  pickEffectiveValidity,
   resolveMikrotikUserEndTime,
   selectBestV7UserProfiles,
 } from './packageExpiry';
@@ -190,13 +192,69 @@ test('preservePortalMetadataOnPull preserves existing endTime and validity when 
   assert.equal(freshPull.endTime, '2027-02-20 23:59:00');
 });
 
-test('formatMikrotikValidityArabic formats RouterOS and Arabic durations cleanly', () => {
+test('formatMikrotikValidityArabic formats RouterOS and Arabic durations cleanly and round-trips with parseMikrotikDurationMs', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const HOUR = 60 * 60 * 1000;
   assert.equal(formatMikrotikValidityArabic('4w2d'), '30 يوم');
   assert.equal(formatMikrotikValidityArabic('30d'), '30 يوم');
   assert.equal(formatMikrotikValidityArabic('1w'), '7 أيام');
   assert.equal(formatMikrotikValidityArabic('2d'), 'يومان');
   assert.equal(formatMikrotikValidityArabic('1d'), 'يوم واحد');
   assert.equal(formatMikrotikValidityArabic('12h'), '12 ساعة');
+  assert.equal(formatMikrotikValidityArabic('2h'), 'ساعتان');
+  assert.equal(formatMikrotikValidityArabic('1h'), 'ساعة واحدة');
   assert.equal(formatMikrotikValidityArabic('unlimited'), 'مفتوحة');
   assert.equal(formatMikrotikValidityArabic('غير محدد'), '');
+
+  // Lossless round-trip into parseMikrotikDurationMs
+  assert.equal(parseMikrotikDurationMs(formatMikrotikValidityArabic('4w2d')), 30 * DAY);
+  assert.equal(parseMikrotikDurationMs(formatMikrotikValidityArabic('2d')), 2 * DAY);
+  assert.equal(parseMikrotikDurationMs(formatMikrotikValidityArabic('1d')), DAY);
+  assert.equal(parseMikrotikDurationMs(formatMikrotikValidityArabic('2h')), 2 * HOUR);
+  assert.equal(parseMikrotikDurationMs(formatMikrotikValidityArabic('1h')), HOUR);
+});
+
+test('pickEffectiveValidity skips unlimited/blank literals when a concrete fallback exists', () => {
+  assert.equal(pickEffectiveValidity('unlimited', '30 يوم'), '30 يوم');
+  assert.equal(pickEffectiveValidity('غير محدد', '0s', '4w2d'), '4w2d');
+  assert.equal(pickEffectiveValidity('unlimited', 'غير محدد'), 'unlimited');
+  assert.equal(pickEffectiveValidity('', 'none', undefined), '');
+});
+
+test('extractLatestV6PaymentByUser and resolveMikrotikUserEndTime compute RouterOS v6 expiry from latest payment', () => {
+  const payments = [
+    { user: 'Ahmed', 'trans-end': 'nov/15/2026 10:00:00' },
+    { user: 'ahmed', 'trans-end': 'dec/20/2026 14:30:00' },
+    { username: 'sara', time: 'dec/25/2026 09:00:00' },
+  ];
+  const latestMap = extractLatestV6PaymentByUser(payments);
+  assert.equal(latestMap.size, 2);
+
+  const v6FromPayment = resolveMikrotikUserEndTime({
+    userRow: { username: 'ahmed' },
+    profileValidity: '4w2d',
+    latestV6Payment: latestMap.get('ahmed'),
+  });
+  assert.equal(v6FromPayment, '2027-01-19 14:30:00');
+});
+
+test('evaluatePackageExpiry uses consistent calendar days for recently expired packages', () => {
+  // Expired yesterday at 23:59, checked today at 08:00 (~8 hours later) => "منتهية منذ يوم"
+  const morningNow = new Date(2026, 11, 28, 8, 0, 0).getTime();
+  const expiredYesterday = evaluatePackageExpiry({
+    endTime: '2026-12-27 23:59:00',
+    nowMs: morningNow,
+  });
+  assert.equal(expiredYesterday.status, 'expired');
+  assert.equal(expiredYesterday.daysRemaining, -1);
+  assert.equal(expiredYesterday.headline, 'منتهية منذ يوم');
+
+  // Expired earlier today at 06:00, checked today at 08:00 => "منتهية اليوم"
+  const expiredEarlierToday = evaluatePackageExpiry({
+    endTime: '2026-12-28 06:00:00',
+    nowMs: morningNow,
+  });
+  assert.equal(expiredEarlierToday.status, 'expired');
+  assert.equal(expiredEarlierToday.daysRemaining, 0);
+  assert.equal(expiredEarlierToday.headline, 'منتهية اليوم');
 });

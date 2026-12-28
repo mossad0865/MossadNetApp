@@ -561,10 +561,11 @@ func (s *Session) FetchUserManSnapshot(preferredVersion string) (*UMSnapshot, er
 			comment = parsedMeta.Comment
 		}
 
-		endTime := resolveRosEndTime(u, v7p.endTime, v7p.startTime, firstNonEmpty(profObj.Validity, profObj.UptimeLimit), time.Now())
+		effValidity := pickEffectiveValidity(profObj.Validity, profObj.UptimeLimit)
+		endTime := resolveRosEndTime(u, v7p.endTime, v7p.startTime, effValidity, time.Now())
 		if endTime == "" && ver != "v7" {
 			if payTs, hasPay := latestV6PaymentByUser[lowerName]; hasPay {
-				if computed := ComputeEndTimeFromValidity(firstNonEmpty(profObj.Validity, profObj.UptimeLimit), payTs); computed != "" {
+				if computed := ComputeEndTimeFromValidity(effValidity, payTs); computed != "" {
 					endTime = computed
 				}
 			}
@@ -613,7 +614,63 @@ func (s *Session) FetchUserManSnapshot(preferredVersion string) (*UMSnapshot, er
 }
 
 var rosDurUnitRe = regexp.MustCompile(`(?i)(\d+)\s*(w|d|h|m|s)`)
-var cairoLocation = time.FixedZone("Africa/Cairo", 2*3600)
+
+var (
+	cairoLoadedLoc, _ = time.LoadLocation("Africa/Cairo")
+	cairoEET          = time.FixedZone("EET", 2*3600)
+	cairoEEST         = time.FixedZone("EEST", 3*3600)
+)
+
+func lastWeekdayOfMonth(year int, month time.Month, wd time.Weekday) int {
+	last := time.Date(year, month+1, 0, 0, 0, 0, 0, time.UTC)
+	diff := (int(last.Weekday()) - int(wd) + 7) % 7
+	return last.Day() - diff
+}
+
+// cairoLocationAt returns Africa/Cairo with DST awareness even on minimal OpenWrt builds lacking tzdata.
+// Egypt Law No. 24 of 2023 observes DST (UTC+3) from the last Friday of April 00:00 EET
+// through the last Thursday of October 24:00 EEST.
+func cairoLocationAt(t time.Time) *time.Location {
+	if cairoLoadedLoc != nil {
+		return cairoLoadedLoc
+	}
+	utc := t.UTC()
+	year := utc.Year()
+	if year >= 2023 {
+		dstStart := time.Date(year, time.April, lastWeekdayOfMonth(year, time.April, time.Friday), 0, 0, 0, 0, cairoEET)
+		dstEnd := time.Date(year, time.October, lastWeekdayOfMonth(year, time.October, time.Thursday)+1, 0, 0, 0, 0, cairoEEST)
+		if !utc.Before(dstStart.UTC()) && utc.Before(dstEnd.UTC()) {
+			return cairoEEST
+		}
+	}
+	return cairoEET
+}
+
+func inCairo(t time.Time) time.Time {
+	return t.In(cairoLocationAt(t))
+}
+
+func pickEffectiveValidity(candidates ...string) string {
+	unlimitedFallback := ""
+	for _, raw := range candidates {
+		clean := strings.TrimSpace(raw)
+		if clean == "" {
+			continue
+		}
+		lower := strings.ToLower(clean)
+		if lower == "none" || clean == "غير محدد" || lower == "0s" || lower == "0" || lower == "00:00:00" {
+			continue
+		}
+		if lower == "unlimited" || lower == "never" || lower == "infinity" {
+			if unlimitedFallback == "" {
+				unlimitedFallback = clean
+			}
+			continue
+		}
+		return clean
+	}
+	return unlimitedFallback
+}
 
 // ParseValidityDuration parses RouterOS duration strings (e.g. "4w2d", "30d", "1d12h") into a time.Duration.
 func ParseValidityDuration(raw string) time.Duration {
@@ -665,11 +722,19 @@ func ParseRouterOSTime(raw string) (time.Time, bool) {
 		title = strings.ToUpper(clean[:1]) + strings.ToLower(clean[1:3]) + clean[3:]
 	}
 	for _, layout := range layouts {
-		if t, err := time.ParseInLocation(layout, title, cairoLocation); err == nil {
-			return t, true
+		if layout == time.RFC3339 {
+			if t, err := time.Parse(layout, clean); err == nil {
+				return inCairo(t), true
+			}
+			continue
 		}
-		if t, err := time.ParseInLocation(layout, clean, cairoLocation); err == nil {
-			return t, true
+		for _, cand := range []string{title, clean} {
+			if probe, err := time.Parse(layout, cand); err == nil {
+				loc := cairoLocationAt(probe)
+				if t, err2 := time.ParseInLocation(layout, cand, loc); err2 == nil {
+					return t, true
+				}
+			}
 		}
 	}
 	return time.Time{}, false
@@ -681,7 +746,7 @@ func ComputeEndTimeFromValidity(validity string, from time.Time) string {
 	if d <= 0 {
 		return ""
 	}
-	return from.In(cairoLocation).Add(d).Format("2006-01-02 15:04")
+	return inCairo(from.Add(d)).Format("2006-01-02 15:04")
 }
 
 func resolveRosEndTime(u map[string]string, v7End, v7Start, validity string, now time.Time) string {
@@ -707,20 +772,20 @@ func resolveRosEndTime(u map[string]string, v7End, v7Start, validity string, now
 			continue
 		}
 		if t, ok := ParseRouterOSTime(c); ok {
-			return t.In(cairoLocation).Format("2006-01-02 15:04:05")
+			return inCairo(t).Format("2006-01-02 15:04:05")
 		}
 	}
 	leftFields := []string{u["actual-profile-left"], u["profile-left"], u["left-time"], u["time-left"]}
 	for _, lf := range leftFields {
 		if d := ParseValidityDuration(lf); d > 0 {
-			return now.In(cairoLocation).Add(d).Format("2006-01-02 15:04:05")
+			return inCairo(now.Add(d)).Format("2006-01-02 15:04:05")
 		}
 	}
 	if vd := ParseValidityDuration(validity); vd > 0 {
 		starts := []string{v7Start, u["actual-profile-start-time"], u["start-time"], u["first-login"]}
 		for _, sc := range starts {
 			if st, ok := ParseRouterOSTime(sc); ok {
-				return st.In(cairoLocation).Add(vd).Format("2006-01-02 15:04:05")
+				return inCairo(st.Add(vd)).Format("2006-01-02 15:04:05")
 			}
 		}
 	}
@@ -1074,35 +1139,40 @@ func (s *Session) RenewSubscriberPackage(preferredVersion, username, newProfile 
 	}
 
 	// Pre-flight: verify the target profile actually exists in MikroTik User Manager
-	// BEFORE clearing old profiles or resetting counters!
+	// BEFORE touching subscriber profiles or resetting counters!
 	profPrintPath := "/tool/user-manager/profile/print"
 	if ver == "v7" {
 		profPrintPath = "/user-manager/profile/print"
 	}
-	if profRows, profErr := s.Command([]string{profPrintPath}, 10*time.Second); profErr == nil && len(profRows) > 0 {
-		resolvedProf := ""
+	profRows, profErr := s.Command([]string{profPrintPath}, 10*time.Second)
+	if profErr != nil {
+		return 0, fmt.Errorf("تعذر قراءة قائمة الباقات من الميكروتيك للتحقق قبل التجديد — تم إيقاف العملية للحفاظ على باقة المشترك الحالية: %w", profErr)
+	}
+	if len(profRows) == 0 {
+		return 0, fmt.Errorf("لا توجد باقات معرّفة في اليوزر مانجر بالميكروتيك (تعذر التحقق من «%s») — تم إيقاف التجديد للحفاظ على باقة المشترك", cleanProf)
+	}
+	resolvedProf := ""
+	for _, pr := range profRows {
+		pName := strings.TrimSpace(pr["name"])
+		if pName != "" && strings.EqualFold(pName, cleanProf) {
+			resolvedProf = pName
+			break
+		}
+	}
+	if resolvedProf == "" {
 		for _, pr := range profRows {
 			pName := strings.TrimSpace(pr["name"])
-			if pName != "" && strings.EqualFold(pName, cleanProf) {
+			pDisp := strings.TrimSpace(pr["name-for-users"])
+			if pName != "" && pDisp != "" && strings.EqualFold(pDisp, cleanProf) {
 				resolvedProf = pName
 				break
 			}
 		}
-		if resolvedProf == "" {
-			for _, pr := range profRows {
-				pName := strings.TrimSpace(pr["name"])
-				pDisp := strings.TrimSpace(pr["name-for-users"])
-				if pName != "" && pDisp != "" && strings.EqualFold(pDisp, cleanProf) {
-					resolvedProf = pName
-					break
-				}
-			}
-		}
-		if resolvedProf == "" {
-			return 0, fmt.Errorf("الباقة «%s» غير موجودة في اليوزر مانجر بالميكروتيك — تم إيقاف التجديد للحفاظ على باقة المشترك الحالية", cleanProf)
-		}
-		cleanProf = resolvedProf
 	}
+	if resolvedProf == "" {
+		return 0, fmt.Errorf("الباقة «%s» غير موجودة في اليوزر مانجر بالميكروتيك — تم إيقاف التجديد للحفاظ على باقة المشترك الحالية", cleanProf)
+	}
+	cleanProf = resolvedProf
 
 	if ver == "v7" {
 		userID := ""
@@ -1121,11 +1191,13 @@ func (s *Session) RenewSubscriberPackage(preferredVersion, username, newProfile 
 			return 0, fmt.Errorf("لم يُعثر على المشترك (%s) في User Manager v7", cleanUser)
 		}
 
-		// Remove previous user-profile assignments for this subscriber
+		// Capture existing user-profile IDs first; add the new profile BEFORE removing old ones
+		// so a mid-flight connection drop never leaves the subscriber without any profile.
+		var oldUpIDs []string
 		if upRows, upErr := s.Command([]string{"/user-manager/user-profile/print"}, 10*time.Second); upErr == nil {
 			for _, r := range upRows {
 				if strings.EqualFold(strings.TrimSpace(r["user"]), actualName) && r[".id"] != "" {
-					_, _ = s.Command([]string{"/user-manager/user-profile/remove", "=.id=" + r[".id"]}, 6*time.Second)
+					oldUpIDs = append(oldUpIDs, r[".id"])
 				}
 			}
 		}
@@ -1134,6 +1206,9 @@ func (s *Session) RenewSubscriberPackage(preferredVersion, username, newProfile 
 		_, _ = s.Command([]string{"/user-manager/user/set", "=.id=" + userID, "=disabled=no"}, 8*time.Second)
 		if _, addErr := s.Command([]string{"/user-manager/user-profile/add", "=user=" + actualName, "=profile=" + cleanProf}, 10*time.Second); addErr != nil {
 			return 0, fmt.Errorf("فشل تفعيل الباقة (%s) للمشترك (%s): %w", cleanProf, actualName, addErr)
+		}
+		for _, oldID := range oldUpIDs {
+			_, _ = s.Command([]string{"/user-manager/user-profile/remove", "=.id=" + oldID}, 6*time.Second)
 		}
 	} else {
 		userID := ""
