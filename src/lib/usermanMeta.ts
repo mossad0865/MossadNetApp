@@ -148,8 +148,12 @@ export function preservePortalMetadataOnPull(
     phone: incoming.phone.trim() || prev.phone.trim(),
     location: (incoming.location || '').trim() || (prev.location || '').trim() || undefined,
     comment: (incoming.comment || '').trim() || (prev.comment || '').trim() || undefined,
+    rateLimit: (incoming.rateLimit || '').trim() || (prev.rateLimit || '').trim(),
+    price: (incoming.price || '').trim() || (prev.price || '').trim() || undefined,
     validity: (incoming.validity || '').trim() || (prev.validity || '').trim() || undefined,
     endTime: (incoming.endTime || '').trim() || (prev.endTime || '').trim() || undefined,
+    lat: typeof incoming.lat === 'number' ? incoming.lat : prev.lat,
+    lng: typeof incoming.lng === 'number' ? incoming.lng : prev.lng,
     portalPassword: hasCustomPassword
       ? prev.portalPassword || incoming.portalPassword
       : incoming.portalPassword || prev.portalPassword,

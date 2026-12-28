@@ -569,7 +569,8 @@ func (s *Session) FetchUserManSnapshot(preferredVersion string) (*UMSnapshot, er
 
 var rosDurUnitRe = regexp.MustCompile(`(?i)(\d+)\s*(w|d|h|m|s)`)
 
-func parseRosDuration(raw string) time.Duration {
+// ParseValidityDuration parses RouterOS duration strings (e.g. "4w2d", "30d", "1d12h") into a time.Duration.
+func ParseValidityDuration(raw string) time.Duration {
 	clean := strings.ToLower(strings.TrimSpace(raw))
 	if clean == "" || clean == "unlimited" || clean == "none" || clean == "0s" || clean == "0" {
 		return 0
@@ -593,7 +594,8 @@ func parseRosDuration(raw string) time.Duration {
 	return total
 }
 
-func parseRosTimestamp(raw string) (time.Time, bool) {
+// ParseRouterOSTime parses RouterOS v6 ("dec/28/2026 14:30:00") and v7 ("2026-12-01 10:00:00") timestamps.
+func ParseRouterOSTime(raw string) (time.Time, bool) {
 	clean := strings.TrimSpace(raw)
 	if clean == "" {
 		return time.Time{}, false
@@ -604,6 +606,7 @@ func parseRosTimestamp(raw string) (time.Time, bool) {
 	}
 	layouts := []string{
 		"2006-01-02 15:04:05",
+		"2006-01-02 15:04",
 		"2006-01-02",
 		"Jan/02/2006 15:04:05",
 		"Jan/2/2006 15:04:05",
@@ -624,6 +627,15 @@ func parseRosTimestamp(raw string) (time.Time, bool) {
 		}
 	}
 	return time.Time{}, false
+}
+
+// ComputeEndTimeFromValidity computes a formatted expiry timestamp ("YYYY-MM-DD HH:mm") from a RouterOS validity string.
+func ComputeEndTimeFromValidity(validity string, from time.Time) string {
+	d := ParseValidityDuration(validity)
+	if d <= 0 {
+		return ""
+	}
+	return from.Add(d).Format("2006-01-02 15:04")
 }
 
 func resolveRosEndTime(u map[string]string, v7End, v7Start, validity string, now time.Time) string {
@@ -647,20 +659,20 @@ func resolveRosEndTime(u map[string]string, v7End, v7Start, validity string, now
 			sawUnlimited = true
 			continue
 		}
-		if t, ok := parseRosTimestamp(c); ok {
+		if t, ok := ParseRouterOSTime(c); ok {
 			return t.Format("2006-01-02 15:04:05")
 		}
 	}
 	leftFields := []string{u["actual-profile-left"], u["profile-left"], u["left-time"], u["time-left"]}
 	for _, lf := range leftFields {
-		if d := parseRosDuration(lf); d > 0 {
+		if d := ParseValidityDuration(lf); d > 0 {
 			return now.Add(d).Format("2006-01-02 15:04:05")
 		}
 	}
-	if vd := parseRosDuration(validity); vd > 0 {
+	if vd := ParseValidityDuration(validity); vd > 0 {
 		starts := []string{v7Start, u["actual-profile-start-time"], u["start-time"], u["first-login"]}
 		for _, sc := range starts {
-			if st, ok := parseRosTimestamp(sc); ok {
+			if st, ok := ParseRouterOSTime(sc); ok {
 				return st.Add(vd).Format("2006-01-02 15:04:05")
 			}
 		}

@@ -294,8 +294,13 @@ export interface WispOpsContextValue {
   reviewRenewalRequest: (
     requestId: string,
     decision: 'approved' | 'rejected',
-    adminNote?: string
+    adminNote?: string,
+    overrideProfile?: string
   ) => Promise<{ executionStatus?: RenewalExecutionStatus; message: string }>;
+  retryRenewalExecution: (
+    requestId: string,
+    overrideProfile?: string
+  ) => Promise<{ executionStatus: RenewalExecutionStatus; message: string }>;
 
   submitCustomerTicket: (input: { category: TicketCategory; description: string }) => Promise<void>;
   updateSupportTicket: (
@@ -993,16 +998,164 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [customerProfile, customerRenewalRequest, mode, isDemoCustomer]
   );
 
+  const executeApprovedRenewal = useCallback(
+    async (
+      target: RenewalRequest,
+      effectiveProfile: string,
+      patchLocalRequest: (patch: Partial<RenewalRequest>) => void
+    ): Promise<{ executionStatus: RenewalExecutionStatus; message: string }> => {
+      const nowIso = new Date().toISOString();
+      const matchedProfile = portalProfiles.find(
+        (p) =>
+          p.accessKey === target.accessKey ||
+          (p.umUsername && p.umUsername.toLowerCase() === target.umUsername.toLowerCase())
+      );
+
+      if (mode === 'demo') {
+        if (matchedProfile) {
+          const demoValidity = matchedProfile.validity || '30d';
+          const demoEnd =
+            computeEndTimeFromDuration(demoValidity, Date.now()) || matchedProfile.endTime;
+          await savePortalProfile({
+            ...matchedProfile,
+            profile: effectiveProfile,
+            validity: demoValidity,
+            endTime: demoEnd,
+            status: 'active',
+            customerPaused: false,
+            downloadUsed: 0,
+            uploadUsed: 0,
+            uptimeUsed: '00:00:00',
+            lastSyncedAt: nowIso,
+          });
+        }
+        const doneNote = `تم تجديد الباقة (${effectiveProfile}) وتصفير العدادات وتفعيل الاشتراك تلقائياً.`;
+        patchLocalRequest({ executionStatus: 'completed', executionNote: doneNote });
+        return { executionStatus: 'completed', message: doneNote };
+      }
+
+      // Firebase mode: 1) Try direct LAN renewal if this admin device can reach MikroTik
+      if (autoSyncSupported && isAdminVaultConfigured(adminVault)) {
+        const mkRes = await renewSubscriberOnMikrotik(
+          adminVault,
+          portalConfig,
+          target.umUsername,
+          effectiveProfile,
+          { timeoutMs: 14_000 }
+        );
+        if (mkRes.ok) {
+          if (matchedProfile) {
+            const matchedUmUser = mkRes.snapshot?.users.find(
+              (u) => u.name.toLowerCase() === target.umUsername.toLowerCase()
+            );
+            const rebuilt =
+              matchedUmUser && mkRes.snapshot
+                ? buildPortalProfileFromUserMan(matchedUmUser, mkRes.snapshot, portalConfig)
+                : null;
+            const effectiveValidity = rebuilt?.validity || matchedProfile.validity || '30d';
+            const fallbackEndTime =
+              computeEndTimeFromDuration(effectiveValidity, Date.now()) ||
+              matchedProfile.endTime;
+            const resolvedEndTime =
+              rebuilt?.endTime && rebuilt.endTime !== matchedProfile.endTime
+                ? rebuilt.endTime
+                : fallbackEndTime;
+            await savePortalProfile({
+              ...matchedProfile,
+              ...(rebuilt
+                ? {
+                    profile: rebuilt.profile || effectiveProfile,
+                    rateLimit: rebuilt.rateLimit || matchedProfile.rateLimit,
+                    transferLimit: rebuilt.transferLimit,
+                    validity: effectiveValidity,
+                    endTime: resolvedEndTime,
+                  }
+                : {
+                    profile: effectiveProfile,
+                    validity: effectiveValidity,
+                    endTime: fallbackEndTime,
+                  }),
+              status: 'active',
+              customerPaused: false,
+              downloadUsed: 0,
+              uploadUsed: 0,
+              uptimeUsed: '00:00:00',
+              lastSyncedAt: new Date().toISOString(),
+            }).catch(() => undefined);
+          }
+          const doneNote = mkRes.message.slice(0, 300);
+          patchLocalRequest({ executionStatus: 'completed', executionNote: doneNote });
+          await updateDoc(doc(db, 'renewalRequests', target.id), {
+            executionStatus: 'completed',
+            executionNote: doneNote,
+          }).catch(() => undefined);
+          return { executionStatus: 'completed', message: doneNote };
+        }
+      }
+
+      // 2) Fallback: enqueue renew_package command to 24/7 OpenWrt Go agent (works from 4G / anywhere!)
+      try {
+        const primaryDevice = devices.find((d) => d.type === 'mikrotik' && d.enabled) || devices[0];
+        const targetDeviceId = primaryDevice?.id || 'primary-mikrotik';
+        const cmdParams: Record<string, string | number | boolean> = {
+          clientName: target.umUsername.slice(0, 128),
+          profile: effectiveProfile.slice(0, 80),
+          renewalId: target.id.slice(0, 128),
+        };
+        if (/^[a-f0-9]{48}$/.test(target.accessKey)) {
+          cmdParams.accessKey = target.accessKey;
+        }
+        await dispatchCommand(
+          targetDeviceId,
+          'renew_package',
+          cmdParams,
+          `تجديد تلقائي للباقة (${effectiveProfile}) للمشترك ${target.customerName} (${target.umUsername})`
+        );
+        const queuedNote = `تم إرسال أمر تفعيل الباقة (${effectiveProfile}) لسيرفر الشبكة (OpenWrt) — سيتم التفعيل وتصفير الاستهلاك تلقائياً خلال ثوانٍ.`;
+        patchLocalRequest({ executionStatus: 'queued', executionNote: queuedNote });
+        await updateDoc(doc(db, 'renewalRequests', target.id), {
+          executionStatus: 'queued',
+          executionNote: queuedNote.slice(0, 300),
+        }).catch(() => undefined);
+        return { executionStatus: 'queued', message: queuedNote };
+      } catch (err) {
+        const errMsg =
+          err instanceof Error
+            ? `تعذر إرسال أمر التجديد التلقائي: ${err.message}`
+            : 'تعذر إرسال أمر التجديد التلقائي للميكروتيك.';
+        patchLocalRequest({ executionStatus: 'failed', executionNote: errMsg.slice(0, 300) });
+        await updateDoc(doc(db, 'renewalRequests', target.id), {
+          executionStatus: 'failed',
+          executionNote: errMsg.slice(0, 300),
+        }).catch(() => undefined);
+        return { executionStatus: 'failed', message: errMsg };
+      }
+    },
+    [
+      portalProfiles,
+      mode,
+      savePortalProfile,
+      autoSyncSupported,
+      adminVault,
+      portalConfig,
+      devices,
+      dispatchCommand,
+    ]
+  );
+
   const reviewRenewalRequest = useCallback(
     async (
       requestId: string,
       decision: 'approved' | 'rejected',
-      adminNote?: string
+      adminNote?: string,
+      overrideProfile?: string
     ): Promise<{ executionStatus?: RenewalExecutionStatus; message: string }> => {
       const target = renewalRequests.find((r) => r.id === requestId);
       if (!target) return { message: 'لم يُعثر على طلب التجديد.' };
       const nowIso = new Date().toISOString();
       const reviewer = user?.displayName || user?.email || 'الإدارة';
+      const effectiveProfile =
+        (overrideProfile || '').trim().slice(0, 80) || target.requestedProfile;
 
       const patchLocalRequest = (patch: Partial<RenewalRequest>) => {
         setRenewalRequests((prev) => {
@@ -1035,8 +1188,9 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
 
       // Approved: mark executing immediately, record paid invoice, then auto-renew on MikroTik or queue to OpenWrt agent
-      const initialExecNote = 'جاري تفعيل الباقة وتصفير عدادات الاستهلاك على الميكروتيك...';
+      const initialExecNote = `جاري تفعيل الباقة (${effectiveProfile}) وتصفير عدادات الاستهلاك على الميكروتيك...`;
       patchLocalRequest({
+        requestedProfile: effectiveProfile,
         status: 'approved',
         reviewedBy: reviewer,
         adminNote,
@@ -1051,7 +1205,7 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
           reviewedBy: reviewer.slice(0, 120),
           adminNote: (adminNote || '').slice(0, 200),
           executionStatus: 'executing',
-          executionNote: initialExecNote,
+          executionNote: initialExecNote.slice(0, 300),
           reviewedAt: serverTimestamp(),
         });
       }
@@ -1061,7 +1215,7 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         customerName: target.customerName,
         phone: target.phone,
         umUsername: target.umUsername,
-        packageName: target.requestedProfile,
+        packageName: effectiveProfile,
         amountEgp: target.amountEgp,
         paidAmountEgp: target.amountEgp,
         status: 'paid',
@@ -1075,140 +1229,48 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
         notes: adminNote || target.receiptNote || 'تجديد من بوابة العميل',
       });
 
-      const matchedProfile = portalProfiles.find(
-        (p) =>
-          p.accessKey === target.accessKey ||
-          (p.umUsername && p.umUsername.toLowerCase() === target.umUsername.toLowerCase())
-      );
-
-      if (mode === 'demo') {
-        if (matchedProfile) {
-          await savePortalProfile({
-            ...matchedProfile,
-            profile: target.requestedProfile,
-            status: 'active',
-            customerPaused: false,
-            downloadUsed: 0,
-            uploadUsed: 0,
-            uptimeUsed: '00:00:00',
-            lastSyncedAt: nowIso,
-          });
-        }
-        const doneNote = `تم تجديد الباقة (${target.requestedProfile}) وتصفير العدادات وتفعيل الاشتراك تلقائياً (وضع المحاكاة).`;
-        patchLocalRequest({ executionStatus: 'completed', executionNote: doneNote });
-        return { executionStatus: 'completed', message: doneNote };
-      }
-
-      // Firebase mode: 1) Try direct LAN renewal if this admin device can reach MikroTik
-      if (autoSyncSupported && isAdminVaultConfigured(adminVault)) {
-        const mkRes = await renewSubscriberOnMikrotik(
-          adminVault,
-          portalConfig,
-          target.umUsername,
-          target.requestedProfile,
-          { timeoutMs: 14_000 }
-        );
-        if (mkRes.ok) {
-          if (matchedProfile) {
-            const matchedUmUser = mkRes.snapshot?.users.find(
-              (u) => u.name.toLowerCase() === target.umUsername.toLowerCase()
-            );
-            const rebuilt =
-              matchedUmUser && mkRes.snapshot
-                ? buildPortalProfileFromUserMan(matchedUmUser, mkRes.snapshot, portalConfig)
-                : null;
-            const effectiveValidity =
-              rebuilt?.validity || matchedProfile.validity || '30d';
-            const fallbackEndTime =
-              computeEndTimeFromDuration(effectiveValidity, Date.now()) ||
-              matchedProfile.endTime;
-            await savePortalProfile({
-              ...matchedProfile,
-              ...(rebuilt
-                ? {
-                    profile: rebuilt.profile || target.requestedProfile,
-                    rateLimit: rebuilt.rateLimit || matchedProfile.rateLimit,
-                    transferLimit: rebuilt.transferLimit,
-                    validity: effectiveValidity,
-                    endTime: rebuilt.endTime || fallbackEndTime,
-                  }
-                : {
-                    profile: target.requestedProfile,
-                    validity: effectiveValidity,
-                    endTime: fallbackEndTime,
-                  }),
-              status: 'active',
-              customerPaused: false,
-              downloadUsed: 0,
-              uploadUsed: 0,
-              uptimeUsed: '00:00:00',
-              lastSyncedAt: new Date().toISOString(),
-            }).catch(() => undefined);
-          }
-          const doneNote = mkRes.message.slice(0, 300);
-          patchLocalRequest({ executionStatus: 'completed', executionNote: doneNote });
-          await updateDoc(doc(db, 'renewalRequests', requestId), {
-            executionStatus: 'completed',
-            executionNote: doneNote,
-          }).catch(() => undefined);
-          return { executionStatus: 'completed', message: doneNote };
-        }
-      }
-
-      // 2) Fallback: enqueue renew_package command to 24/7 OpenWrt Go agent (works from 4G / anywhere!)
-      try {
-        const primaryDevice = devices.find((d) => d.type === 'mikrotik' && d.enabled) || devices[0];
-        const targetDeviceId = primaryDevice?.id || 'primary-mikrotik';
-        const cmdParams: Record<string, string | number | boolean> = {
-          clientName: target.umUsername.slice(0, 128),
-          profile: target.requestedProfile.slice(0, 80),
-          renewalId: target.id.slice(0, 128),
-        };
-        if (/^[a-f0-9]{48}$/.test(target.accessKey)) {
-          cmdParams.accessKey = target.accessKey;
-        }
-        await dispatchCommand(
-          targetDeviceId,
-          'renew_package',
-          cmdParams,
-          `تجديد تلقائي للباقة (${target.requestedProfile}) للمشترك ${target.customerName} (${target.umUsername})`
-        );
-        const queuedNote =
-          'تمت الموافقة وإرسال أمر التجديد لسيرفر الشبكة (OpenWrt) — سيتم التفعيل وتصفير الاستهلاك تلقائياً خلال ثوانٍ.';
-        patchLocalRequest({ executionStatus: 'queued', executionNote: queuedNote });
-        await updateDoc(doc(db, 'renewalRequests', requestId), {
-          executionStatus: 'queued',
-          executionNote: queuedNote,
-        }).catch(() => undefined);
-        return { executionStatus: 'queued', message: queuedNote };
-      } catch (err) {
-        const errMsg =
-          err instanceof Error
-            ? `تعذر إرسال أمر التجديد التلقائي: ${err.message}`
-            : 'تعذر إرسال أمر التجديد التلقائي للميكروتيك.';
-        patchLocalRequest({ executionStatus: 'failed', executionNote: errMsg.slice(0, 300) });
-        await updateDoc(doc(db, 'renewalRequests', requestId), {
-          executionStatus: 'failed',
-          executionNote: errMsg.slice(0, 300),
-        }).catch(() => undefined);
-        return { executionStatus: 'failed', message: errMsg };
-      }
+      return executeApprovedRenewal(target, effectiveProfile, patchLocalRequest);
     },
-    [
-      renewalRequests,
-      user,
-      mode,
-      isStaff,
-      isAdmin,
-      saveInvoice,
-      portalProfiles,
-      savePortalProfile,
-      autoSyncSupported,
-      adminVault,
-      portalConfig,
-      devices,
-      dispatchCommand,
-    ]
+    [renewalRequests, user, mode, isStaff, isAdmin, saveInvoice, executeApprovedRenewal]
+  );
+
+  const retryRenewalExecution = useCallback(
+    async (
+      requestId: string,
+      overrideProfile?: string
+    ): Promise<{ executionStatus: RenewalExecutionStatus; message: string }> => {
+      const target = renewalRequests.find((r) => r.id === requestId);
+      if (!target) {
+        return { executionStatus: 'failed', message: 'لم يُعثر على طلب التجديد لإعادة التنفيذ.' };
+      }
+      const effectiveProfile =
+        (overrideProfile || '').trim().slice(0, 80) || target.requestedProfile;
+
+      const patchLocalRequest = (patch: Partial<RenewalRequest>) => {
+        setRenewalRequests((prev) => {
+          const next = prev.map((r) => (r.id === requestId ? { ...r, ...patch } : r));
+          writeLs(LS_RENEWALS, next);
+          return next;
+        });
+      };
+
+      const retryNote = `جاري إعادة محاولة تفعيل الباقة (${effectiveProfile}) على الميكروتيك (بدون إصدار فاتورة جديدة)...`;
+      patchLocalRequest({
+        requestedProfile: effectiveProfile,
+        executionStatus: 'executing',
+        executionNote: retryNote,
+      });
+
+      if (mode === 'firebase' && isStaff) {
+        await updateDoc(doc(db, 'renewalRequests', requestId), {
+          executionStatus: 'executing',
+          executionNote: retryNote.slice(0, 300),
+        }).catch(() => undefined);
+      }
+
+      return executeApprovedRenewal(target, effectiveProfile, patchLocalRequest);
+    },
+    [renewalRequests, mode, isStaff, executeApprovedRenewal]
   );
 
   const submitCustomerTicket = useCallback(
@@ -1474,6 +1536,7 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       deleteExpense,
       submitCustomerRenewal,
       reviewRenewalRequest,
+      retryRenewalExecution,
       submitCustomerTicket,
       updateSupportTicket,
       saveAnnouncement,
@@ -1505,6 +1568,7 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
       deleteExpense,
       submitCustomerRenewal,
       reviewRenewalRequest,
+      retryRenewalExecution,
       submitCustomerTicket,
       updateSupportTicket,
       saveAnnouncement,
