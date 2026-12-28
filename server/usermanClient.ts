@@ -348,7 +348,7 @@ export async function fetchUserManagerSnapshot(
       id: String(p['.id'] ?? `ump-${idx}`),
       name: pname,
       nameForUsers: String(p['name-for-users'] ?? pname),
-      validity: String(p.validity ?? 'unlimited'),
+      validity: String(p.validity ?? p['validity-time'] ?? 'unlimited'),
       price: parseRosNumber(p.price, 0),
       startsWhen: String(p['starts-when'] ?? 'assigned'),
       rateLimit: String(p['rate-limit'] ?? '') || limRate,
@@ -362,8 +362,12 @@ export async function fetchUserManagerSnapshot(
   });
 
   const profileByName = new Map<string, UserManProfile>();
+  const profileByNameLower = new Map<string, UserManProfile>();
   for (const p of profiles) {
-    if (p.name) profileByName.set(p.name, p);
+    if (p.name) {
+      profileByName.set(p.name, p);
+      profileByNameLower.set(p.name.trim().toLowerCase(), p);
+    }
   }
 
   const userProfiles: Array<UserManUserProfile & { startTime?: string }> = userProfileRows.map(
@@ -372,7 +376,7 @@ export async function fetchUserManagerSnapshot(
       user: String(up.user ?? ''),
       profile: String(up.profile ?? ''),
       state: String(up.state ?? ''),
-      endTime: String(up['end-time'] ?? ''),
+      endTime: String(up['end-time'] ?? up['till-time'] ?? ''),
       startTime: String(up['start-time'] ?? ''),
     })
   );
@@ -386,7 +390,9 @@ export async function fetchUserManagerSnapshot(
     const assignedProfile =
       v7Up?.profile ||
       String(u['actual-profile'] ?? u.profile ?? u.group ?? 'default');
-    const profObj = profileByName.get(assignedProfile);
+    const profObj =
+      profileByName.get(assignedProfile) ||
+      profileByNameLower.get(assignedProfile.trim().toLowerCase());
     const firstName = String(u['first-name'] ?? '').trim();
     const lastName = String(u['last-name'] ?? '').trim();
     const rawComment = String(u.comment ?? '').trim();
@@ -961,13 +967,69 @@ export async function executeUserManagerAction(
 
     case 'renew_package': {
       const username = sanitizeText(params.name || params.username || '', 64);
-      const profile = sanitizeText(params.profile || '', 64);
+      const requestedProfile = sanitizeText(params.profile || '', 64);
       const customer = sanitizeText(params.group || cfg.username || 'admin', 64);
       const shouldDisconnect = params.disconnectSession !== false;
       if (!id && !username) throw new Error('معرّف أو اسم المشترك مطلوب للتجديد.');
-      if (!profile) throw new Error('يرجى اختيار الباقة المطلوب تفعيلها.');
+      if (!requestedProfile) throw new Error('يرجى اختيار الباقة المطلوب تفعيلها.');
+
+      // 0. Pre-flight: verify target profile exists BEFORE clearing old profiles or resetting counters
+      const profPath =
+        version === 'v7'
+          ? isRest
+            ? '/user-manager/profile'
+            : '/user-manager/profile/print'
+          : '/tool/user-manager/profile/print';
+      const profRows = await runMikrotikCommand(
+        mkCfg,
+        profPath,
+        undefined,
+        version === 'v7' && isRest ? 'GET' : 'POST'
+      ).catch(() => []);
+
+      let profile = requestedProfile;
+      if (profRows.length > 0) {
+        const wantedLower = requestedProfile.toLowerCase();
+        const matchedProf =
+          profRows.find((r) => String(r.name ?? '').trim().toLowerCase() === wantedLower) ||
+          profRows.find(
+            (r) => String(r['name-for-users'] ?? '').trim().toLowerCase() === wantedLower
+          );
+        if (!matchedProf) {
+          throw new Error(
+            `الباقة «${requestedProfile}» غير موجودة في اليوزر مانجر بالميكروتيك — تم إيقاف التجديد للحفاظ على باقة المشترك الحالية.`
+          );
+        }
+        profile = String(matchedProf.name ?? requestedProfile).trim() || requestedProfile;
+      }
+
+      // Resolve missing user ID on v7/v6 if caller only provided username
+      let effectiveId = id;
+      if (!effectiveId && username) {
+        const userPath =
+          version === 'v7'
+            ? isRest
+              ? '/user-manager/user'
+              : '/user-manager/user/print'
+            : '/tool/user-manager/user/print';
+        const uRows = await runMikrotikCommand(
+          mkCfg,
+          userPath,
+          undefined,
+          version === 'v7' && isRest ? 'GET' : 'POST'
+        ).catch(() => []);
+        const foundU = uRows.find(
+          (u) => String(u.name ?? u.username ?? '').trim().toLowerCase() === username.toLowerCase()
+        );
+        if (foundU && foundU['.id']) {
+          effectiveId = String(foundU['.id']);
+        }
+      }
 
       if (version === 'v7') {
+        if (!effectiveId) {
+          throw new Error(`لم يُعثر على المشترك (${username}) في User Manager v7.`);
+        }
         if (isRest) {
           if (username) {
             const existingUps = await runMikrotikCommand(mkCfg, '/user-manager/user-profile', undefined, 'GET').catch(() => []);
@@ -978,14 +1040,12 @@ export async function executeUserManagerAction(
               }
             }
           }
-          if (id) {
-            await runMikrotikCommand(mkCfg, '/user-manager/user/reset-counters', { '.id': id }, 'POST');
-            await runMikrotikCommand(mkCfg, `/user-manager/user/${encodeURIComponent(id)}`, { disabled: 'false' }, 'PATCH').catch(() => undefined);
-          }
+          await runMikrotikCommand(mkCfg, '/user-manager/user/reset-counters', { '.id': effectiveId }, 'POST');
+          await runMikrotikCommand(mkCfg, `/user-manager/user/${encodeURIComponent(effectiveId)}`, { disabled: 'false' }, 'PATCH').catch(() => undefined);
           await runMikrotikCommand(
             mkCfg,
             '/user-manager/user-profile',
-            { user: username || id, profile },
+            { user: username || effectiveId, profile },
             'PUT'
           );
         } else {
@@ -998,37 +1058,40 @@ export async function executeUserManagerAction(
               }
             }
           }
-          if (id) {
-            await runMikrotikCommand(mkCfg, '/user-manager/user/reset-counters', { '.id': id });
-            await runMikrotikCommand(mkCfg, '/user-manager/user/set', { '.id': id, disabled: 'no' }).catch(() => undefined);
-          }
+          await runMikrotikCommand(mkCfg, '/user-manager/user/reset-counters', { '.id': effectiveId });
+          await runMikrotikCommand(mkCfg, '/user-manager/user/set', { '.id': effectiveId, disabled: 'no' }).catch(() => undefined);
           await runMikrotikCommand(mkCfg, '/user-manager/user-profile/add', {
-            user: username || id,
+            user: username || effectiveId,
             profile,
           });
         }
       } else {
         // RouterOS v6 User Manager atomic renewal:
         // 1. Clear old/expired profiles so they don't block activation
-        await runV6UserNumbersCommand(mkCfg, '/tool/user-manager/user/clear-profiles', id, username).catch(() => undefined);
+        await runV6UserNumbersCommand(mkCfg, '/tool/user-manager/user/clear-profiles', effectiveId, username).catch(() => undefined);
         // 2. Reset real consumption counters (download-used, upload-used, uptime-used -> 0)
-        await runV6UserNumbersCommand(mkCfg, '/tool/user-manager/user/reset-counters', id, username);
+        await runV6UserNumbersCommand(mkCfg, '/tool/user-manager/user/reset-counters', effectiveId, username);
         // 3. Ensure user account is enabled
-        if (id) {
+        if (effectiveId) {
           await runMikrotikCommand(mkCfg, '/tool/user-manager/user/set', {
-            '.id': id,
+            '.id': effectiveId,
             disabled: 'no',
           }).catch(() => undefined);
         }
         // 4. Create & activate the selected package immediately
         await runMikrotikCommand(mkCfg, '/tool/user-manager/user/create-and-activate-profile', {
           customer,
-          numbers: username || id,
+          numbers: username || effectiveId,
           profile,
         });
       }
 
-      // 5. Disconnect active PPPoE / Hotspot / UM sessions so metering starts at 0 right away
+      // 5. Also ensure any local PPPoE secret or Hotspot user is enabled
+      if (username) {
+        await syncLocalPppAndHotspotDisabled(mkCfg, username, false).catch(() => undefined);
+      }
+
+      // 6. Disconnect active PPPoE / Hotspot / UM sessions so metering starts at 0 right away
       let kicked = 0;
       if (shouldDisconnect && username) {
         const res = await disconnectActiveSubscriberSessions(mkCfg, version, username);

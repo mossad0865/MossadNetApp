@@ -537,3 +537,30 @@ export function evaluatePackageExpiry(input: {
     tone: isSoon ? 'amber' : 'emerald',
   };
 }
+
+/**
+ * Formats MikroTik validity strings (e.g., "4w2d", "30d", "1w", "24h", "unlimited")
+ * into clean Arabic labels for Customer & Admin UI cards.
+ */
+export function formatMikrotikValidityArabic(raw: string | undefined | null): string {
+  const clean = String(raw ?? '').trim();
+  if (!clean) return '';
+  if (isUnlimitedExpiryLiteral(clean)) return 'مفتوحة';
+  if (clean.toLowerCase() === 'none' || clean === 'غير محدد' || clean === '0s' || clean === '0') {
+    return '';
+  }
+  const ms = parseMikrotikDurationMs(clean);
+  if (!ms || ms <= 0) return clean;
+  const totalHours = Math.round(ms / MS_PER_HOUR);
+  if (totalHours < 24) {
+    if (totalHours <= 1) return 'ساعة واحدة';
+    if (totalHours === 2) return 'ساعتان';
+    if (totalHours <= 10) return `${totalHours} ساعات`;
+    return `${totalHours} ساعة`;
+  }
+  const days = Math.round(ms / MS_PER_DAY);
+  if (days === 1) return 'يوم واحد';
+  if (days === 2) return 'يومان';
+  if (days <= 10) return `${days} أيام`;
+  return `${days} يوم`;
+}

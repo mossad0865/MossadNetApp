@@ -53,7 +53,7 @@ import {
   type CustomerAutoRefreshPref,
   type CustomerRefreshIntervalSec,
 } from '../lib/customerSync';
-import { evaluatePackageExpiry } from '../lib/packageExpiry';
+import { evaluatePackageExpiry, formatMikrotikValidityArabic } from '../lib/packageExpiry';
 import { parsePriceEgp } from '../lib/wispBilling';
 import {
   PAYMENT_METHOD_LABELS,
@@ -186,11 +186,23 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
     };
   }, []);
 
+  const currentCatalogPkg = useMemo(() => {
+    const profLower = (customerProfile?.profile || '').trim().toLowerCase();
+    if (!profLower) return undefined;
+    return enabledPackages.find((p) => p.profileName.trim().toLowerCase() === profLower);
+  }, [enabledPackages, customerProfile?.profile]);
+
+  const effectiveCurrentValidity =
+    customerProfile?.validity ||
+    currentCatalogPkg?.validityLabel ||
+    customerProfile?.uptimeLimit ||
+    '';
+
   const expiryInfo = useMemo(
     () =>
       evaluatePackageExpiry({
         endTime: customerProfile?.endTime,
-        validity: customerProfile?.validity,
+        validity: effectiveCurrentValidity || undefined,
         renewedAt:
           customerRenewalRequest?.status === 'approved'
             ? customerRenewalRequest.reviewedAt || customerRenewalRequest.createdAt
@@ -199,7 +211,7 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
       }),
     [
       customerProfile?.endTime,
-      customerProfile?.validity,
+      effectiveCurrentValidity,
       customerRenewalRequest?.status,
       customerRenewalRequest?.reviewedAt,
       customerRenewalRequest?.createdAt,
@@ -1037,20 +1049,29 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                 <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3">
                   <div className="text-slate-500 dark:text-slate-400">الباقة</div>
                   <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5 truncate">
-                    {customerProfile.profile || 'الباقة الأساسية'}
+                    {currentCatalogPkg?.displayName || customerProfile.profile || 'الباقة الأساسية'}
                   </div>
                 </div>
                 <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3">
                   <div className="text-slate-500 dark:text-slate-400">السرعة</div>
                   <div className="text-sm font-bold font-mono-num text-sky-600 dark:text-sky-400 mt-0.5" dir="ltr">
-                    {customerProfile.rateLimit || 'حسب الباقة'}
+                    {customerProfile.rateLimit || currentCatalogPkg?.speedLabel || 'حسب الباقة'}
                   </div>
                 </div>
                 <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3">
                   <div className="text-slate-500 dark:text-slate-400">السعر / المدة</div>
                   <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5">
-                    {customerProfile.price ? `${customerProfile.price} ج.م` : '—'}
-                    {customerProfile.validity ? ` · ${customerProfile.validity}` : ''}
+                    {(() => {
+                      const parsedPrice = parsePriceEgp(customerProfile.price);
+                      const priceLabel =
+                        parsedPrice > 0
+                          ? `${parsedPrice} ج.م`
+                          : currentCatalogPkg && currentCatalogPkg.priceEgp > 0
+                            ? `${currentCatalogPkg.priceEgp} ج.م`
+                            : '—';
+                      const validityAr = formatMikrotikValidityArabic(effectiveCurrentValidity);
+                      return `${priceLabel}${validityAr ? ` · ${validityAr}` : ''}`;
+                    })()}
                   </div>
                 </div>
                 <div className={`rounded-xl border p-3 ${expiryCardClasses}`}>
@@ -1626,14 +1647,48 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                     <label htmlFor="cr-profile" className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
                       الباقة المطلوبة
                     </label>
-                    <input
-                      id="cr-profile"
-                      required
-                      value={renewProfile}
-                      onChange={(e) => handleManualProfileChange(e.target.value)}
-                      placeholder="اختر من الباقات بالأعلى أو اكتب اسم الباقة"
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm"
-                    />
+                    {enabledPackages.length > 0 ? (
+                      <select
+                        id="cr-profile"
+                        required
+                        value={renewProfile}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          const matched = enabledPackages.find(
+                            (p) => p.profileName.trim().toLowerCase() === val.trim().toLowerCase()
+                          );
+                          if (matched) {
+                            handleSelectPackage(matched);
+                          } else {
+                            handleManualProfileChange(val);
+                          }
+                        }}
+                        className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm"
+                      >
+                        {!enabledPackages.some(
+                          (p) =>
+                            p.profileName.trim().toLowerCase() === renewProfile.trim().toLowerCase()
+                        ) &&
+                          renewProfile.trim() && (
+                            <option value={renewProfile}>{renewProfile} (باقتك الحالية)</option>
+                          )}
+                        {enabledPackages.map((pkg) => (
+                          <option key={pkg.id} value={pkg.profileName}>
+                            {pkg.displayName}
+                            {pkg.priceEgp > 0 ? ` — ${pkg.priceEgp} ج.م` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        id="cr-profile"
+                        required
+                        value={renewProfile}
+                        onChange={(e) => handleManualProfileChange(e.target.value)}
+                        placeholder="اختر من الباقات بالأعلى أو اكتب اسم الباقة"
+                        className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm"
+                      />
+                    )}
                   </div>
                   <div>
                     <label htmlFor="cr-amount" className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
@@ -1645,10 +1700,18 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                       type="number"
                       min={0}
                       dir="ltr"
+                      readOnly={
+                        enabledPackages.length > 0 &&
+                        enabledPackages.some(
+                          (p) =>
+                            p.profileName.trim().toLowerCase() ===
+                              renewProfile.trim().toLowerCase() && p.priceEgp > 0
+                        )
+                      }
                       value={renewAmount}
                       onChange={(e) => setRenewAmount(e.target.value)}
                       placeholder="200"
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm font-mono-num text-left"
+                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm font-mono-num text-left read-only:opacity-80"
                     />
                   </div>
                 </div>

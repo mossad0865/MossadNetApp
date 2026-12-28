@@ -199,4 +199,19 @@ test('preservePortalMetadataOnPull keeps existing endTime, validity, price, and 
   );
   assert.equal(v7Renewed.endTime, '2027-02-26 16:00:00');
   assert.equal(v7Renewed.validity, '30d');
+
+  // When MikroTik returns "unlimited" for validity on the same profile, keep previously known concrete validity
+  const unlimitedPull = preservePortalMetadataOnPull(
+    { ...v6Pull, validity: 'unlimited' },
+    map
+  );
+  assert.equal(unlimitedPull.validity, '4w2d');
+
+  // When the subscriber changed to a different profile with blank endTime/price, do NOT carry over stale old-profile values
+  const switchedProfile = preservePortalMetadataOnPull(
+    { ...v6Pull, profile: '50M-VIP', endTime: undefined, price: undefined },
+    map
+  );
+  assert.equal(switchedProfile.endTime, undefined);
+  assert.equal(switchedProfile.price, undefined);
 });
