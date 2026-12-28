@@ -292,6 +292,14 @@ func BuildFromUserMan(u ros.UMUser, cfg Config, existing *Profile, nowISO string
 		uptimeUsed = "0s"
 	}
 
+	validity := u.Validity
+	if (strings.TrimSpace(validity) == "" || strings.EqualFold(strings.TrimSpace(validity), "unlimited")) &&
+		existing != nil && strings.TrimSpace(existing.Validity) != "" &&
+		!strings.EqualFold(strings.TrimSpace(existing.Validity), "unlimited") &&
+		(strings.TrimSpace(u.Profile) == "" || strings.EqualFold(strings.TrimSpace(u.Profile), strings.TrimSpace(existing.Profile))) {
+		validity = existing.Validity
+	}
+
 	p := Profile{
 		AccessKey:          accessKey,
 		CustomerID:         custID,
@@ -306,7 +314,7 @@ func BuildFromUserMan(u ros.UMUser, cfg Config, existing *Profile, nowISO string
 		Profile:            truncateRunes(u.Profile, 80),
 		RateLimit:          truncateRunes(u.RateLimit, 64),
 		Price:              truncateRunes(priceStr, 32),
-		Validity:           truncateRunes(u.Validity, 48),
+		Validity:           truncateRunes(validity, 48),
 		EndTime:            truncateRunes(firstNonEmpty(u.EndTime, existingEndTime(existing)), 64),
 		DownloadUsed:       dl,
 		UploadUsed:         ul,

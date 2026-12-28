@@ -102,7 +102,12 @@ const PermissionsMatrixEditor: React.FC<PermissionsMatrixProps> = ({
   };
 
   const togglePerm = (key: keyof StaffPermissions) => {
-    if (!isRoleAdmin && (key === 'canManageUsers' || key === 'canSettleCustody')) return;
+    if (
+      !isRoleAdmin &&
+      (key === 'canManageUsers' || key === 'canSettleCustody' || key === 'canApproveRenewals')
+    ) {
+      return;
+    }
     onChangePermissions({
       ...permissions,
       [key]: !permissions[key],
@@ -235,7 +240,10 @@ const PermissionsMatrixEditor: React.FC<PermissionsMatrixProps> = ({
           {STAFF_PERMISSION_META.map((perm) => {
             const enabled = permissions[perm.key] === true;
             const lockedForRole =
-              !isRoleAdmin && (perm.key === 'canManageUsers' || perm.key === 'canSettleCustody');
+              !isRoleAdmin &&
+              (perm.key === 'canManageUsers' ||
+                perm.key === 'canSettleCustody' ||
+                perm.key === 'canApproveRenewals');
             return (
               <label
                 key={perm.key}

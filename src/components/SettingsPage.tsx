@@ -34,11 +34,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onNavigateTab }) => 
     settings,
     devices,
     isAdmin,
+    userPermissions,
     teamUsers,
     adminInvites,
     saveSettings,
     toggleMaintenance,
   } = useNetWatch();
+  const canEditSettings = isAdmin && userPermissions.canEditSettings;
+  const canToggleMaintenance = isAdmin && userPermissions.canEditDevices;
 
   const {
     prefs: notifPrefs,
@@ -116,7 +119,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onNavigateTab }) => 
                   type="number"
                   min={10}
                   max={100}
-                  disabled={!isAdmin}
+                  disabled={!canEditSettings}
                   value={form.cpuThresholdPct}
                   onChange={(e) => setForm({ ...form, cpuThresholdPct: Number(e.target.value) })}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num"
@@ -132,7 +135,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onNavigateTab }) => 
                   type="number"
                   min={-100}
                   max={-30}
-                  disabled={!isAdmin}
+                  disabled={!canEditSettings}
                   value={form.signalThresholdDbm}
                   onChange={(e) => setForm({ ...form, signalThresholdDbm: Number(e.target.value) })}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num"
@@ -148,7 +151,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onNavigateTab }) => 
                   type="number"
                   min={5}
                   max={5000}
-                  disabled={!isAdmin}
+                  disabled={!canEditSettings}
                   value={form.latencyThresholdMs}
                   onChange={(e) => setForm({ ...form, latencyThresholdMs: Number(e.target.value) })}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num"
@@ -164,7 +167,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onNavigateTab }) => 
                   type="number"
                   min={1}
                   max={100}
-                  disabled={!isAdmin}
+                  disabled={!canEditSettings}
                   value={form.packetLossThresholdPct}
                   onChange={(e) =>
                     setForm({ ...form, packetLossThresholdPct: Number(e.target.value) })
@@ -182,7 +185,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onNavigateTab }) => 
                   type="number"
                   min={10}
                   max={100}
-                  disabled={!isAdmin}
+                  disabled={!canEditSettings}
                   value={form.trafficSaturationPct}
                   onChange={(e) =>
                     setForm({ ...form, trafficSaturationPct: Number(e.target.value) })
@@ -200,7 +203,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onNavigateTab }) => 
                   type="number"
                   min={2}
                   max={500}
-                  disabled={!isAdmin}
+                  disabled={!canEditSettings}
                   value={form.bulkDropCount}
                   onChange={(e) => setForm({ ...form, bulkDropCount: Number(e.target.value) })}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num"
@@ -225,7 +228,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onNavigateTab }) => 
                   type="number"
                   min={10}
                   max={300}
-                  disabled={!isAdmin}
+                  disabled={!canEditSettings}
                   value={form.pingIntervalSec}
                   onChange={(e) => setForm({ ...form, pingIntervalSec: Number(e.target.value) })}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num"
@@ -240,7 +243,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onNavigateTab }) => 
                   type="number"
                   min={15}
                   max={600}
-                  disabled={!isAdmin}
+                  disabled={!canEditSettings}
                   value={form.snmpIntervalSec}
                   onChange={(e) => setForm({ ...form, snmpIntervalSec: Number(e.target.value) })}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num"
@@ -255,7 +258,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onNavigateTab }) => 
                   type="number"
                   min={15}
                   max={600}
-                  disabled={!isAdmin}
+                  disabled={!canEditSettings}
                   value={form.apiIntervalSec}
                   onChange={(e) => setForm({ ...form, apiIntervalSec: Number(e.target.value) })}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num"
@@ -268,7 +271,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onNavigateTab }) => 
                 <span>تفعيل تنبيهات Telegram الفورية والملخص اليومي</span>
                 <input
                   type="checkbox"
-                  disabled={!isAdmin}
+                  disabled={!canEditSettings}
                   checked={form.telegramEnabled}
                   onChange={(e) => setForm({ ...form, telegramEnabled: e.target.checked })}
                   className="rounded border-slate-300 text-sky-600 focus:ring-sky-500"
@@ -279,7 +282,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onNavigateTab }) => 
                 <span>تفعيل إشعارات الدفع (FCM) للتنبيهات الحرجة</span>
                 <input
                   type="checkbox"
-                  disabled={!isAdmin}
+                  disabled={!canEditSettings}
                   checked={form.fcmEnabled}
                   onChange={(e) => setForm({ ...form, fcmEnabled: e.target.checked })}
                   className="rounded border-slate-300 text-sky-600 focus:ring-sky-500"
@@ -295,7 +298,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onNavigateTab }) => 
                   type="number"
                   min={0}
                   max={23}
-                  disabled={!isAdmin}
+                  disabled={!canEditSettings}
                   value={form.dailySummaryHour}
                   onChange={(e) => setForm({ ...form, dailySummaryHour: Number(e.target.value) })}
                   className="w-24 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-sm font-mono-num"
@@ -312,7 +315,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onNavigateTab }) => 
           </div>
         </div>
 
-        {isAdmin && (
+        {canEditSettings && (
           <div className="flex flex-wrap items-center justify-end gap-3">
             <button
               type="submit"
@@ -546,7 +549,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onNavigateTab }) => 
               </div>
               <button
                 type="button"
-                disabled={!isAdmin}
+                disabled={!canToggleMaintenance}
                 onClick={() => toggleMaintenance(d.id, !d.maintenanceMode)}
                 className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   d.maintenanceMode

@@ -10,6 +10,7 @@ import {
   Megaphone,
   MessageCircle,
   Plus,
+  RefreshCw,
   Send,
   Trash2,
   XCircle,
@@ -32,22 +33,27 @@ import {
 } from '../lib/whatsappTemplates';
 
 export const TicketsRenewalsPage: React.FC = () => {
-  const { isAdmin, portalConfig } = useNetWatch();
+  const { isAdmin, userPermissions, portalConfig, portalPackages } = useNetWatch();
   const {
     renewalRequests,
     supportTickets,
     announcements,
     reviewRenewalRequest,
+    retryRenewalExecution,
     updateSupportTicket,
     saveAnnouncement,
     deleteAnnouncement,
   } = useWispOps();
   const { notify } = useNotifications();
 
+  const canApproveRenewals = isAdmin && userPermissions.canApproveRenewals;
+  const canReplyTickets = userPermissions.canReplyTickets;
+
   const [subTab, setSubTab] = useState<'renewals' | 'tickets' | 'announcements'>('renewals');
   const [ticketFilter, setTicketFilter] = useState<'all' | TicketStatus>('all');
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [adminNotes, setAdminNotes] = useState<Record<string, string>>({});
+  const [profileOverrides, setProfileOverrides] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -73,9 +79,16 @@ export const TicketsRenewalsPage: React.FC = () => {
   }, [supportTickets, ticketFilter]);
 
   const handleReviewRenewal = async (requestId: string, decision: 'approved' | 'rejected') => {
+    if (!canApproveRenewals) return;
     setBusy(true);
     try {
-      const res = await reviewRenewalRequest(requestId, decision, adminNotes[requestId] || undefined);
+      const overrideProf = profileOverrides[requestId]?.trim() || undefined;
+      const res = await reviewRenewalRequest(
+        requestId,
+        decision,
+        adminNotes[requestId] || undefined,
+        overrideProf
+      );
       const msg =
         res?.message ||
         (decision === 'approved'
@@ -83,12 +96,44 @@ export const TicketsRenewalsPage: React.FC = () => {
           : 'تم رفض طلب التجديد وإبلاغ المشترك في بوابته.');
       setNotice(msg);
       notify({
-        title: decision === 'approved' ? 'تمت الموافقة على طلب التجديد' : 'تم رفض طلب التجديد',
+        title:
+          decision === 'approved'
+            ? res?.executionStatus === 'failed'
+              ? 'تعذر تنفيذ التجديد التلقائي'
+              : 'تمت الموافقة على طلب التجديد'
+            : 'تم رفض طلب التجديد',
         body: msg,
-        severity: decision === 'approved' ? 'success' : 'warning',
+        severity:
+          res?.executionStatus === 'failed'
+            ? 'critical'
+            : decision === 'approved'
+              ? 'success'
+              : 'warning',
         category: 'renewal',
         targetTab: 'tickets',
         persistInInbox: true,
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRetryRenewal = async (requestId: string) => {
+    if (!canApproveRenewals) return;
+    setBusy(true);
+    try {
+      const overrideProf = profileOverrides[requestId]?.trim() || undefined;
+      const res = await retryRenewalExecution(requestId, overrideProf);
+      setNotice(res.message);
+      notify({
+        title:
+          res.executionStatus === 'failed'
+            ? 'تعذر إعادة تنفيذ التجديد'
+            : 'تم إرسال إعادة التفعيل على الميكروتيك',
+        body: res.message,
+        severity: res.executionStatus === 'failed' ? 'critical' : 'success',
+        category: 'renewal',
+        targetTab: 'tickets',
       });
     } finally {
       setBusy(false);
@@ -305,37 +350,69 @@ export const TicketsRenewalsPage: React.FC = () => {
                     )}
 
                     {req.status === 'pending' ? (
-                      <div className="space-y-2 pt-1">
-                        <input
-                          placeholder="ملاحظة الإدارة للمشترك (اختياري)..."
-                          value={adminNotes[req.id] || ''}
-                          onChange={(e) =>
-                            setAdminNotes((prev) => ({ ...prev, [req.id]: e.target.value }))
-                          }
-                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs text-slate-900 dark:text-white"
-                        />
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            data-testid={`approve-renew-${req.id}`}
-                            disabled={busy}
-                            onClick={() => handleReviewRenewal(req.id, 'approved')}
-                            className="flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
-                          >
-                            <Zap className="w-3.5 h-3.5" />
-                            موافقة وتجديد تلقائي
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => handleReviewRenewal(req.id, 'rejected')}
-                            className="inline-flex items-center justify-center gap-1 px-3 py-2.5 rounded-lg bg-rose-600/15 hover:bg-rose-600/25 disabled:opacity-50 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
-                          >
-                            <XCircle className="w-3.5 h-3.5" />
-                            رفض
-                          </button>
+                      canApproveRenewals ? (
+                        <div className="space-y-2 pt-1">
+                          <div>
+                            <label className="block text-[10px] text-slate-500 mb-1">
+                              بروفايل الميكروتيك الفعلي للتفعيل التلقائي:
+                            </label>
+                            <input
+                              list={`um-profiles-${req.id}`}
+                              value={profileOverrides[req.id] ?? req.requestedProfile}
+                              onChange={(e) =>
+                                setProfileOverrides((prev) => ({
+                                  ...prev,
+                                  [req.id]: e.target.value,
+                                }))
+                              }
+                              placeholder="اسم البروفايل في User Manager"
+                              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-mono-num text-slate-900 dark:text-white"
+                            />
+                            {portalPackages.length > 0 && (
+                              <datalist id={`um-profiles-${req.id}`}>
+                                {portalPackages.map((pkg) => (
+                                  <option key={pkg.id} value={pkg.profileName}>
+                                    {pkg.displayName} ({pkg.priceEgp} ج.م)
+                                  </option>
+                                ))}
+                              </datalist>
+                            )}
+                          </div>
+                          <input
+                            placeholder="ملاحظة الإدارة للمشترك (اختياري)..."
+                            value={adminNotes[req.id] || ''}
+                            onChange={(e) =>
+                              setAdminNotes((prev) => ({ ...prev, [req.id]: e.target.value }))
+                            }
+                            className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs text-slate-900 dark:text-white"
+                          />
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              data-testid={`approve-renew-${req.id}`}
+                              disabled={busy}
+                              onClick={() => handleReviewRenewal(req.id, 'approved')}
+                              className="flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+                            >
+                              <Zap className="w-3.5 h-3.5" />
+                              موافقة وتجديد تلقائي
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleReviewRenewal(req.id, 'rejected')}
+                              className="inline-flex items-center justify-center gap-1 px-3 py-2.5 rounded-lg bg-rose-600/15 hover:bg-rose-600/25 disabled:opacity-50 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                            >
+                              <XCircle className="w-3.5 h-3.5" />
+                              رفض
+                            </button>
+                          </div>
                         </div>
-                      </div>
+                      ) : (
+                        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3 py-2 text-[11px] text-slate-500">
+                          بانتظار مراجعة واعتماد المدير العام لتنفيذ التجديد التلقائي.
+                        </div>
+                      )
                     ) : (
                       <div className="space-y-2 pt-1">
                         {req.status === 'approved' && req.executionStatus && req.executionStatus !== 'idle' && (
@@ -359,7 +436,7 @@ export const TicketsRenewalsPage: React.FC = () => {
                             ) : (
                               <Clock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                             )}
-                            <div>
+                            <div className="flex-1 min-w-0">
                               <div className="font-bold">
                                 {req.executionStatus === 'completed'
                                   ? 'تم تفعيل الباقة وتصفير العدادات على الميكروتيك'
@@ -375,6 +452,43 @@ export const TicketsRenewalsPage: React.FC = () => {
                             </div>
                           </div>
                         )}
+                        {canApproveRenewals &&
+                          req.status === 'approved' &&
+                          (req.executionStatus === 'failed' || req.executionStatus === 'queued') && (
+                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-0.5">
+                              <input
+                                list={`um-retry-profiles-${req.id}`}
+                                value={profileOverrides[req.id] ?? req.requestedProfile}
+                                onChange={(e) =>
+                                  setProfileOverrides((prev) => ({
+                                    ...prev,
+                                    [req.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="اسم البروفايل في User Manager"
+                                className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-[11px] font-mono-num text-slate-900 dark:text-white"
+                              />
+                              {portalPackages.length > 0 && (
+                                <datalist id={`um-retry-profiles-${req.id}`}>
+                                  {portalPackages.map((pkg) => (
+                                    <option key={pkg.id} value={pkg.profileName}>
+                                      {pkg.displayName}
+                                    </option>
+                                  ))}
+                                </datalist>
+                              )}
+                              <button
+                                type="button"
+                                data-testid={`retry-renew-${req.id}`}
+                                disabled={busy}
+                                onClick={() => handleRetryRenewal(req.id)}
+                                className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer shrink-0"
+                              >
+                                <RefreshCw className="w-3.5 h-3.5" />
+                                إعادة محاولة التفعيل (بدون فاتورة جديدة)
+                              </button>
+                            </div>
+                          )}
                         <div className="flex items-center justify-between text-[11px] text-slate-500">
                           <span>
                             بواسطة: {req.reviewedBy || 'الإدارة'}
@@ -475,42 +589,44 @@ export const TicketsRenewalsPage: React.FC = () => {
                       {t.description}
                     </p>
 
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <input
-                        placeholder="اكتب الرد الفني للمشترك..."
-                        value={draft}
-                        onChange={(e) =>
-                          setReplyDrafts((prev) => ({ ...prev, [t.id]: e.target.value }))
-                        }
-                        className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white"
-                      />
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          disabled={busy}
-                          onClick={() => handleUpdateTicket(t.id, 'in_progress')}
-                          className="px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold"
-                        >
-                          جاري الفحص
-                        </button>
-                        <button
-                          disabled={busy}
-                          onClick={() => handleUpdateTicket(t.id, 'resolved')}
-                          className="inline-flex items-center gap-1 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
-                        >
-                          <Send className="w-3.5 h-3.5" />
-                          تم الحل
-                        </button>
-                        <a
-                          href={waUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg bg-green-600/15 text-green-700 dark:text-green-400 text-xs font-semibold"
-                        >
-                          <MessageCircle className="w-3.5 h-3.5" />
-                          واتساب
-                        </a>
+                    {canReplyTickets && (
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          placeholder="اكتب الرد الفني للمشترك..."
+                          value={draft}
+                          onChange={(e) =>
+                            setReplyDrafts((prev) => ({ ...prev, [t.id]: e.target.value }))
+                          }
+                          className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white"
+                        />
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            disabled={busy}
+                            onClick={() => handleUpdateTicket(t.id, 'in_progress')}
+                            className="px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold cursor-pointer"
+                          >
+                            جاري الفحص
+                          </button>
+                          <button
+                            disabled={busy}
+                            onClick={() => handleUpdateTicket(t.id, 'resolved')}
+                            className="inline-flex items-center gap-1 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                            تم الحل
+                          </button>
+                          <a
+                            href={waUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg bg-green-600/15 text-green-700 dark:text-green-400 text-xs font-semibold"
+                          >
+                            <MessageCircle className="w-3.5 h-3.5" />
+                            واتساب
+                          </a>
+                        </div>
                       </div>
-                    </div>
+                    )}
                   </div>
                 );
               })}

@@ -72,7 +72,9 @@ function statusBadgeClass(status: BillingStatus): string {
 }
 
 export const BillingPage: React.FC = () => {
-  const { user, isAdmin, portalConfig, portalProfiles } = useNetWatch();
+  const { user, isAdmin, userPermissions, portalConfig, portalProfiles } = useNetWatch();
+  const canManageBilling = userPermissions.canManageBilling;
+  const canSettleCustody = isAdmin && userPermissions.canSettleCustody;
   const {
     invoices,
     expenses,
@@ -336,18 +338,20 @@ export const BillingPage: React.FC = () => {
               كل الشهور
             </button>
           )}
-          <button
-            onClick={() => setShowNewInvoice((v) => !v)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors"
-          >
-            <Plus className="w-4 h-4" />
-            فاتورة جديدة
-          </button>
-          {isAdmin && (
+          {canManageBilling && (
+            <button
+              onClick={() => setShowNewInvoice((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              فاتورة جديدة
+            </button>
+          )}
+          {isAdmin && canManageBilling && (
             <button
               onClick={handleGenerateMonthly}
               disabled={busy || portalProfiles.length === 0}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-xs font-semibold transition-colors"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-xs font-semibold transition-colors cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
               توليد فواتير الشهر ({portalProfiles.length})
@@ -598,7 +602,7 @@ export const BillingPage: React.FC = () => {
           <UserCheck className="w-3.5 h-3.5" />
           عهدة المحصّلين ({custodyList.length})
         </button>
-        {isAdmin && (
+        {canSettleCustody && (
           <button
             onClick={() => setSubTab('expenses')}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
@@ -756,12 +760,14 @@ export const BillingPage: React.FC = () => {
                         </td>
                         <td className="py-2.5 px-3">
                           <div className="flex items-center gap-1.5 flex-wrap">
-                            <button
-                              onClick={() => openPayModal(inv)}
-                              className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold"
-                            >
-                              {inv.status === 'paid' ? 'تعديل' : 'تحصيل'}
-                            </button>
+                            {canManageBilling && (
+                              <button
+                                onClick={() => openPayModal(inv)}
+                                className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer"
+                              >
+                                {inv.status === 'paid' ? 'تعديل' : 'تحصيل'}
+                              </button>
+                            )}
                             <a
                               href={inv.paidAmountEgp > 0 ? receiptUrl : reminderUrl}
                               target="_blank"
@@ -776,11 +782,11 @@ export const BillingPage: React.FC = () => {
                               <MessageCircle className="w-3 h-3" />
                               {inv.paidAmountEgp > 0 ? 'إيصال' : 'تذكير'}
                             </a>
-                            {isAdmin && (
+                            {isAdmin && canManageBilling && (
                               <button
                                 onClick={() => deleteInvoice(inv.id)}
                                 title="حذف الفاتورة"
-                                className="p-1 rounded text-rose-500 hover:bg-rose-500/10"
+                                className="p-1 rounded text-rose-500 hover:bg-rose-500/10 cursor-pointer"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
@@ -844,7 +850,7 @@ export const BillingPage: React.FC = () => {
                   </div>
                 </div>
 
-                {isAdmin && c.unsettledAmountEgp > 0 && (
+                {canSettleCustody && c.unsettledAmountEgp > 0 && (
                   <button
                     disabled={busy}
                     onClick={() => handleSettleCollector(c.collectorUid, c.collectorName)}
@@ -861,7 +867,7 @@ export const BillingPage: React.FC = () => {
       )}
 
       {/* TAB 3: EXPENSES (ADMIN ONLY) */}
-      {subTab === 'expenses' && isAdmin && (
+      {subTab === 'expenses' && canSettleCustody && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
           <form
             onSubmit={handleCreateExpense}

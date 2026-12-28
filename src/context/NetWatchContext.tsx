@@ -1488,12 +1488,12 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               const localPkgs = sanitizePortalPackages(
                 readLocalJson<unknown>(LOCAL_PORTAL_CATALOG_KEY, [])
               );
-              const payload = buildPublicPortalCatalogPayload(
+              const { firestoreData } = buildPublicPortalCatalogPayload(
                 portalConfigRef.current,
                 localPkgs,
                 serverTimestamp()
               );
-              void setDoc(doc(db, 'portalCatalog', 'main'), payload).catch(() => undefined);
+              void setDoc(doc(db, 'portalCatalog', 'main'), firestoreData).catch(() => undefined);
             }
           },
           (error) => console.warn('portalCatalog/main warning:', error)
@@ -3246,10 +3246,14 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           updatedAt: serverTimestamp(),
         });
         // Mirror non-secret public fields & package catalog to /portalCatalog/main for customer portal reads
-        await setDoc(
-          doc(db, 'portalCatalog', 'main'),
-          buildPublicPortalCatalogPayload(clean, portalPackagesRef.current, serverTimestamp())
-        ).catch((catErr) => console.warn('portalCatalog/main mirror warning:', catErr));
+        const { firestoreData: mirroredCatalogData } = buildPublicPortalCatalogPayload(
+          clean,
+          portalPackagesRef.current,
+          serverTimestamp()
+        );
+        await setDoc(doc(db, 'portalCatalog', 'main'), mirroredCatalogData).catch((catErr) =>
+          console.warn('portalCatalog/main mirror warning:', catErr)
+        );
         setLastCloudSyncError(null);
         await appendAudit('update_portal_config', `حفظ إعدادات بوابة العملاء (${clean.customerPortalUrl})`);
         return { cloudSynced: true };
@@ -3289,10 +3293,12 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       try {
-        await setDoc(
-          doc(db, 'portalCatalog', 'main'),
-          buildPublicPortalCatalogPayload(portalConfigRef.current, cleanPkgs, serverTimestamp())
+        const { firestoreData } = buildPublicPortalCatalogPayload(
+          portalConfigRef.current,
+          cleanPkgs,
+          serverTimestamp()
         );
+        await setDoc(doc(db, 'portalCatalog', 'main'), firestoreData);
         setLastCloudSyncError(null);
         await appendAudit(
           'update_portal_catalog',

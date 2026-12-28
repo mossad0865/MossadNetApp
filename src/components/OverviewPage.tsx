@@ -49,12 +49,14 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
     devices,
     deviceStates,
     isAdmin,
+    userPermissions,
     duplicateDeviceCount,
     saveDevice,
     deleteDevice,
     cleanupDuplicateDevices,
     applyLiveDeviceStates,
   } = useNetWatch();
+  const canEditDevices = isAdmin && userPermissions.canEditDevices;
 
   const [search, setSearch] = useState('');
   const [siteFilter, setSiteFilter] = useState('all');
@@ -300,7 +302,7 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
       </div>
 
       {/* Duplicate Devices Cleanup Banner */}
-      {isAdmin && duplicateDeviceCount > 0 && (
+      {canEditDevices && duplicateDeviceCount > 0 && (
         <div className="rounded-xl border border-amber-400/50 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-xs text-amber-900 dark:text-amber-200">
             <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
@@ -428,22 +430,26 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
               {pollingAll ? 'جاري الفحص...' : 'فحص الأجهزة الآن'}
             </button>
 
-            <button
-              type="button"
-              onClick={() => handleOpenScanner(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Radar className="w-4 h-4" />
-              اكتشاف الشبكة
-            </button>
-            <button
-              type="button"
-              onClick={handleOpenAdd}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              إضافة جهاز
-            </button>
+            {canEditDevices && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleOpenScanner(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Radar className="w-4 h-4" />
+                  اكتشاف الشبكة
+                </button>
+                <button
+                  type="button"
+                  onClick={handleOpenAdd}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  إضافة جهاز
+                </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -621,7 +627,7 @@ export const OverviewPage: React.FC<Props> = ({ onSelectDevice }) => {
                           >
                             <Activity className="w-4 h-4" />
                           </button>
-                          {isAdmin && (
+                          {canEditDevices && (
                             <>
                               <button
                                 type="button"

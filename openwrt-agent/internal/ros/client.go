@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -417,43 +418,84 @@ func (s *Session) FetchUserManSnapshot(preferredVersion string) (*UMSnapshot, er
 		}
 	}
 
+	var paymentRows []map[string]string
+	if ver != "v7" {
+		paymentRows = safeCmd([]string{"/tool/user-manager/payment/print"}, 6*time.Second)
+	}
+
+	profilesLower := make(map[string]UMProfile, len(profileRows))
 	for _, p := range profileRows {
-		pname := p["name"]
+		pname := strings.TrimSpace(p["name"])
 		if pname == "" {
 			continue
 		}
 		linkedLim := firstNonEmpty(limNameByProfile[pname], p["limitation"], pname)
 		lim := limByName[linkedLim]
-		snap.Profiles[pname] = UMProfile{
+		prof := UMProfile{
 			Name:          pname,
-			Validity:      firstNonEmpty(p["validity"], "unlimited"),
+			Validity:      firstNonEmpty(p["validity"], p["validity-time"], "unlimited"),
 			Price:         ParseFloat(p["price"], 0),
 			RateLimit:     firstNonEmpty(p["rate-limit"], lim.rateLimit),
 			TransferLimit: lim.transferLimit,
 			UptimeLimit:   lim.uptimeLimit,
 		}
+		snap.Profiles[pname] = prof
+		profilesLower[strings.ToLower(pname)] = prof
 	}
 
 	type v7UP struct {
 		profile string
 		state   string
 		endTime string
+		rank    int
+	}
+	stateRank := func(raw string) int {
+		st := strings.ToLower(strings.TrimSpace(raw))
+		switch {
+		case st == "running-active":
+			return 4
+		case st == "running":
+			return 3
+		case st == "waiting":
+			return 2
+		case strings.Contains(st, "used") || strings.Contains(st, "expired"):
+			return 0
+		default:
+			return 1
+		}
 	}
 	v7ByUser := make(map[string]v7UP, len(userProfileRows))
 	for _, up := range userProfileRows {
-		u, p := up["user"], up["profile"]
-		if u == "" || p == "" {
+		uKey := strings.ToLower(strings.TrimSpace(up["user"]))
+		p := strings.TrimSpace(up["profile"])
+		if uKey == "" || p == "" {
 			continue
 		}
-		prev, ok := v7ByUser[u]
-		if !ok || up["state"] == "running-active" {
-			v7ByUser[u] = v7UP{
+		et := strings.TrimSpace(firstNonEmpty(up["end-time"], up["till-time"]))
+		rnk := stateRank(up["state"])
+		prev, ok := v7ByUser[uKey]
+		if !ok || rnk > prev.rank || (rnk == prev.rank && et != "" && prev.endTime == "") {
+			v7ByUser[uKey] = v7UP{
 				profile: p,
 				state:   up["state"],
-				endTime: up["end-time"],
+				endTime: et,
+				rank:    rnk,
 			}
-		} else {
-			_ = prev
+		}
+	}
+
+	// Best-effort latest payment timestamp per user on RouterOS v6 (for computing expiry when API omits till-time)
+	latestV6PaymentByUser := make(map[string]time.Time)
+	for _, pr := range paymentRows {
+		uKey := strings.ToLower(strings.TrimSpace(firstNonEmpty(pr["user"], pr["username"])))
+		if uKey == "" {
+			continue
+		}
+		rawTs := firstNonEmpty(pr["trans-end"], pr["trans-start"], pr["time"])
+		if parsedTs, ok := ParseRouterOSTime(rawTs); ok {
+			if prevTs, exists := latestV6PaymentByUser[uKey]; !exists || parsedTs.After(prevTs) {
+				latestV6PaymentByUser[uKey] = parsedTs
+			}
 		}
 	}
 
@@ -481,10 +523,14 @@ func (s *Session) FetchUserManSnapshot(preferredVersion string) (*UMSnapshot, er
 		if name == "" {
 			continue
 		}
+		lowerName := strings.ToLower(name)
 		disabled := ParseBool(u["disabled"])
-		v7p := v7ByUser[name]
-		assignedProf := firstNonEmpty(v7p.profile, u["actual-profile"], u["profile"], u["group"], "default")
-		profObj := snap.Profiles[assignedProf]
+		v7p := v7ByUser[lowerName]
+		assignedProf := strings.TrimSpace(firstNonEmpty(v7p.profile, u["actual-profile"], u["profile"], u["group"], "default"))
+		profObj, foundProf := snap.Profiles[assignedProf]
+		if !foundProf {
+			profObj = profilesLower[strings.ToLower(assignedProf)]
+		}
 
 		firstName := strings.TrimSpace(u["first-name"])
 		lastName := strings.TrimSpace(u["last-name"])
@@ -502,7 +548,21 @@ func (s *Session) FetchUserManSnapshot(preferredVersion string) (*UMSnapshot, er
 			comment = parsedMeta.Comment
 		}
 
-		endTime := firstNonEmpty(v7p.endTime, u["till-time"], u["end-time"], u["valid-until"])
+		endTime := strings.TrimSpace(firstNonEmpty(
+			v7p.endTime,
+			u["actual-profile-end-time"],
+			u["till-time"],
+			u["end-time"],
+			u["valid-until"],
+			u["expire-time"],
+		))
+		if endTime == "" && ver != "v7" {
+			if payTs, hasPay := latestV6PaymentByUser[lowerName]; hasPay {
+				if computed := ComputeEndTimeFromValidity(profObj.Validity, payTs); computed != "" {
+					endTime = computed
+				}
+			}
+		}
 		stateRaw := strings.ToLower(v7p.state)
 		state := "active"
 		if disabled {
@@ -511,7 +571,6 @@ func (s *Session) FetchUserManSnapshot(preferredVersion string) (*UMSnapshot, er
 			state = "expired"
 		}
 
-		lowerName := strings.ToLower(name)
 		id := u[".id"]
 		if id == "" {
 			id = fmt.Sprintf("umu-%d", idx)
@@ -890,13 +949,46 @@ func (s *Session) RenewSubscriberPackage(preferredVersion, username, newProfile 
 		return 0, fmt.Errorf("تعذر اكتشاف إصدار اليوزر مانجر: %w", detErr)
 	}
 
+	// Pre-flight: verify the target profile actually exists in MikroTik User Manager
+	// BEFORE clearing old profiles or resetting counters!
+	profPrintPath := "/tool/user-manager/profile/print"
+	if ver == "v7" {
+		profPrintPath = "/user-manager/profile/print"
+	}
+	if profRows, profErr := s.Command([]string{profPrintPath}, 10*time.Second); profErr == nil && len(profRows) > 0 {
+		resolvedProf := ""
+		for _, pr := range profRows {
+			pName := strings.TrimSpace(pr["name"])
+			if pName != "" && strings.EqualFold(pName, cleanProf) {
+				resolvedProf = pName
+				break
+			}
+		}
+		if resolvedProf == "" {
+			for _, pr := range profRows {
+				pName := strings.TrimSpace(pr["name"])
+				pDisp := strings.TrimSpace(pr["name-for-users"])
+				if pName != "" && pDisp != "" && strings.EqualFold(pDisp, cleanProf) {
+					resolvedProf = pName
+					break
+				}
+			}
+		}
+		if resolvedProf == "" {
+			return 0, fmt.Errorf("الباقة «%s» غير موجودة في اليوزر مانجر بالميكروتيك — تم إيقاف التجديد للحفاظ على باقة المشترك الحالية", cleanProf)
+		}
+		cleanProf = resolvedProf
+	}
+
 	if ver == "v7" {
 		userID := ""
+		actualName := cleanUser
 		if rows, cmdErr := s.Command([]string{"/user-manager/user/print"}, 14*time.Second); cmdErr == nil {
 			for _, r := range rows {
 				uName := strings.TrimSpace(firstNonEmpty(r["name"], r["username"]))
 				if strings.EqualFold(uName, cleanUser) {
 					userID = r[".id"]
+					actualName = uName
 					break
 				}
 			}
@@ -908,7 +1000,7 @@ func (s *Session) RenewSubscriberPackage(preferredVersion, username, newProfile 
 		// Remove previous user-profile assignments for this subscriber
 		if upRows, upErr := s.Command([]string{"/user-manager/user-profile/print"}, 10*time.Second); upErr == nil {
 			for _, r := range upRows {
-				if strings.EqualFold(strings.TrimSpace(r["user"]), cleanUser) && r[".id"] != "" {
+				if strings.EqualFold(strings.TrimSpace(r["user"]), actualName) && r[".id"] != "" {
 					_, _ = s.Command([]string{"/user-manager/user-profile/remove", "=.id=" + r[".id"]}, 6*time.Second)
 				}
 			}
@@ -916,8 +1008,8 @@ func (s *Session) RenewSubscriberPackage(preferredVersion, username, newProfile 
 
 		_, _ = s.Command([]string{"/user-manager/user/reset-counters", "=.id=" + userID}, 8*time.Second)
 		_, _ = s.Command([]string{"/user-manager/user/set", "=.id=" + userID, "=disabled=no"}, 8*time.Second)
-		if _, addErr := s.Command([]string{"/user-manager/user-profile/add", "=user=" + cleanUser, "=profile=" + cleanProf}, 10*time.Second); addErr != nil {
-			return 0, fmt.Errorf("فشل تفعيل الباقة (%s) للمشترك (%s): %w", cleanProf, cleanUser, addErr)
+		if _, addErr := s.Command([]string{"/user-manager/user-profile/add", "=user=" + actualName, "=profile=" + cleanProf}, 10*time.Second); addErr != nil {
+			return 0, fmt.Errorf("فشل تفعيل الباقة (%s) للمشترك (%s): %w", cleanProf, actualName, addErr)
 		}
 	} else {
 		userID := ""
@@ -1179,3 +1271,74 @@ func firstNonEmpty(vals ...string) string {
 	}
 	return ""
 }
+
+var validityTokenRe = regexp.MustCompile(`(?i)(\d+)\s*([wdhms])`)
+
+// ParseValidityDuration parses RouterOS validity strings (e.g. "4w2d", "30d", "1w", "24h", "30d 00:00:00")
+// into a time.Duration. Returns 0 for unlimited or unrecognized strings.
+func ParseValidityDuration(raw string) time.Duration {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || s == "unlimited" || s == "0s" || s == "0" || s == "none" {
+		return 0
+	}
+	var total time.Duration
+	for _, m := range validityTokenRe.FindAllStringSubmatch(s, -1) {
+		n, err := strconv.Atoi(m[1])
+		if err != nil || n <= 0 {
+			continue
+		}
+		switch strings.ToLower(m[2]) {
+		case "w":
+			total += time.Duration(n) * 7 * 24 * time.Hour
+		case "d":
+			total += time.Duration(n) * 24 * time.Hour
+		case "h":
+			total += time.Duration(n) * time.Hour
+		case "m":
+			total += time.Duration(n) * time.Minute
+		case "s":
+			total += time.Duration(n) * time.Second
+		}
+	}
+	return total
+}
+
+// ParseRouterOSTime parses RouterOS v6/v7 timestamps ("dec/28/2026 14:30:00", "2026-12-28 14:30:00", RFC3339).
+func ParseRouterOSTime(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	cairoLoc := time.FixedZone("Africa/Cairo", 2*3600)
+	// Normalize lowercase month names like "dec/28/2026 14:30:00" -> "Dec/28/2026 14:30:00"
+	norm := s
+	if len(norm) >= 3 && norm[3] == '/' {
+		norm = strings.ToUpper(norm[:1]) + strings.ToLower(norm[1:3]) + norm[3:]
+	}
+	layouts := []string{
+		"Jan/02/2006 15:04:05",
+		"Jan/2/2006 15:04:05",
+		"Jan/02/2006",
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04",
+		"2006-01-02",
+		time.RFC3339,
+	}
+	for _, layout := range layouts {
+		if t, err := time.ParseInLocation(layout, norm, cairoLoc); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// ComputeEndTimeFromValidity formats start + validity duration as "YYYY-MM-DD HH:MM" (Africa/Cairo).
+func ComputeEndTimeFromValidity(validity string, start time.Time) string {
+	dur := ParseValidityDuration(validity)
+	if dur <= 0 {
+		return ""
+	}
+	cairoLoc := time.FixedZone("Africa/Cairo", 2*3600)
+	return start.In(cairoLoc).Add(dur).Format("2006-01-02 15:04")
+}
+

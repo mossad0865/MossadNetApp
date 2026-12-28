@@ -244,7 +244,7 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<UserRole, StaffPermissions> = {
     canManageUsers: false,
     canEditDevices: false,
     canControlMikrotik: false,
-    canApproveRenewals: true,
+    canApproveRenewals: false,
     canManageBilling: true,
     canSettleCustody: false,
     canReplyTickets: true,
@@ -367,9 +367,10 @@ export function resolveUserPermissions(user?: UserProfile | null): StaffPermissi
   }
   const resolved = sanitizeStaffPermissions(user.permissions, user.role);
   if (user.role !== 'admin') {
-    // Security invariant: only full admin accounts can manage staff users & custody settlement
+    // Security invariant: only full admin accounts can manage staff users, settle custody, or approve auto-renewals
     resolved.canManageUsers = false;
     resolved.canSettleCustody = false;
+    resolved.canApproveRenewals = false;
   }
   return resolved;
 }
@@ -447,6 +448,7 @@ export function normalizeStaffAccessUpdate(input: StaffAccessUpdateInput): {
   if (role !== 'admin') {
     permissions.canManageUsers = false;
     permissions.canSettleCustody = false;
+    permissions.canApproveRenewals = false;
   }
 
   return {
