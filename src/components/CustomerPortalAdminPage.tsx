@@ -47,7 +47,7 @@ import {
   pullUserManagerSnapshot,
   pushSubscribersToMikrotikUserManager,
 } from '../lib/usermanSync';
-import { evaluatePackageExpiry } from '../lib/packageExpiry';
+import { evaluatePackageExpiry, formatMikrotikValidityArabic } from '../lib/packageExpiry';
 import { buildExpiryReminderMessage, buildWhatsAppUrl } from '../lib/whatsappTemplates';
 import { parsePriceEgp } from '../lib/wispBilling';
 import type {
@@ -1176,9 +1176,16 @@ export const CustomerPortalAdminPage: React.FC = () => {
                   const totalUsed = p.downloadUsed + p.uploadUsed;
                   const visiblePass = resolveVisiblePortalPassword(p, cfg);
                   const isPassShown = Boolean(revealedPassKeys[p.accessKey]);
+                  const catalogPkg = portalPackages.find(
+                    (pkg) =>
+                      pkg.profileName.trim().toLowerCase() ===
+                      (p.profile || '').trim().toLowerCase()
+                  );
+                  const effectiveValidity = p.validity || catalogPkg?.validityLabel;
+                  const validityArabic = formatMikrotikValidityArabic(effectiveValidity);
                   const exp = evaluatePackageExpiry({
                     endTime: p.endTime,
-                    validity: p.validity,
+                    validity: effectiveValidity,
                     nowMs,
                   });
                   return (
@@ -1241,7 +1248,7 @@ export const CustomerPortalAdminPage: React.FC = () => {
                             {p.rateLimit}
                           </div>
                         )}
-                        {exp.status !== 'unknown' && (
+                        {exp.status !== 'unknown' ? (
                           <div
                             className={`mt-1 inline-flex flex-wrap items-center gap-1 text-[11px] font-semibold ${
                               exp.tone === 'emerald'
@@ -1264,7 +1271,11 @@ export const CustomerPortalAdminPage: React.FC = () => {
                               </>
                             )}
                           </div>
-                        )}
+                        ) : validityArabic ? (
+                          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                            مدة الباقة: {validityArabic}
+                          </div>
+                        ) : null}
                       </td>
                       <td className="py-3 px-4 font-mono-num" dir="ltr">
                         <div className="font-semibold text-slate-800 dark:text-slate-200">

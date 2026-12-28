@@ -4,6 +4,7 @@ import {
   computeEndTimeFromDuration,
   evaluatePackageExpiry,
   formatExpiryDateDisplay,
+  formatMikrotikValidityArabic,
   parseMikrotikDate,
   parseMikrotikDurationMs,
   resolveMikrotikUserEndTime,
@@ -187,4 +188,15 @@ test('preservePortalMetadataOnPull preserves existing endTime and validity when 
     map
   );
   assert.equal(freshPull.endTime, '2027-02-20 23:59:00');
+});
+
+test('formatMikrotikValidityArabic formats RouterOS and Arabic durations cleanly', () => {
+  assert.equal(formatMikrotikValidityArabic('4w2d'), '30 يوم');
+  assert.equal(formatMikrotikValidityArabic('30d'), '30 يوم');
+  assert.equal(formatMikrotikValidityArabic('1w'), '7 أيام');
+  assert.equal(formatMikrotikValidityArabic('2d'), 'يومان');
+  assert.equal(formatMikrotikValidityArabic('1d'), 'يوم واحد');
+  assert.equal(formatMikrotikValidityArabic('12h'), '12 ساعة');
+  assert.equal(formatMikrotikValidityArabic('unlimited'), 'مفتوحة');
+  assert.equal(formatMikrotikValidityArabic('غير محدد'), '');
 });
