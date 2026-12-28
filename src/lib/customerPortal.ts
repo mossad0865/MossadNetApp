@@ -1,5 +1,6 @@
 import type { UserManSnapshot, UserManUser } from '../data/mikrotikDemo';
 import type { PortalConfig, PortalProfile } from '../types/netwatch';
+import { computeEndTimeFromDuration, formatExpiryTimestamp, parseMikrotikDate } from './packageExpiry';
 
 const PORTAL_KEY_PEPPER = 'mousaad-network-portal-v1';
 
@@ -307,7 +308,20 @@ export function parseMikrotikUserPortalResponse(body: string): {
         if (obj['download-used'] != null) usage.downloadUsed = Number(obj['download-used']) || 0;
         if (obj['upload-used'] != null) usage.uploadUsed = Number(obj['upload-used']) || 0;
         if (obj['uptime-used']) usage.uptimeUsed = String(obj['uptime-used']);
-        if (obj['end-time']) usage.endTime = String(obj['end-time']);
+        const rawEnd =
+          obj['end-time'] ||
+          obj['actual-profile-end-time'] ||
+          obj['till-time'] ||
+          obj['valid-until'];
+        if (rawEnd) {
+          const parsedEnd = parseMikrotikDate(String(rawEnd));
+          usage.endTime = parsedEnd ? formatExpiryTimestamp(parsedEnd) : String(rawEnd);
+        } else if (obj['actual-profile-left'] || obj['left-time']) {
+          const computed = computeEndTimeFromDuration(
+            String(obj['actual-profile-left'] || obj['left-time'])
+          );
+          if (computed) usage.endTime = computed;
+        }
         if (obj['transfer-limit'] != null) usage.transferLimit = Number(obj['transfer-limit']) || 0;
         if (usage.downloadUsed != null || usage.uploadUsed != null || usage.profile) {
           return { authenticated: true, usage };
@@ -359,8 +373,21 @@ export function parseMikrotikUserPortalResponse(body: string): {
       usage.uptimeUsed = val;
     } else if (label.includes('profile') || label.includes('الباقة')) {
       usage.profile = val;
-    } else if (label.includes('expir') || label.includes('end time') || label.includes('valid till') || label.includes('الانتهاء')) {
-      usage.endTime = val;
+    } else if (
+      label.includes('expir') ||
+      label.includes('end time') ||
+      label.includes('valid till') ||
+      label.includes('till time') ||
+      label.includes('الانتهاء')
+    ) {
+      const parsedEnd = parseMikrotikDate(val);
+      usage.endTime = parsedEnd ? formatExpiryTimestamp(parsedEnd) : val;
+    } else if (
+      !usage.endTime &&
+      (label.includes('time left') || label.includes('left time') || label.includes('الوقت المتبقي'))
+    ) {
+      const computed = computeEndTimeFromDuration(val);
+      if (computed) usage.endTime = computed;
     }
   }
 

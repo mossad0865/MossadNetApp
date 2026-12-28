@@ -13,6 +13,7 @@ import {
   splitFullNameForUserMan,
   type UserManUpsertSubscriberInput,
 } from '../src/lib/usermanMeta.ts';
+import { resolveMikrotikUserEndTime, selectBestV7UserProfiles } from '../src/lib/packageExpiry.ts';
 
 export type UserManVersion = 'auto' | 'v7' | 'v6';
 
@@ -365,40 +366,18 @@ export async function fetchUserManagerSnapshot(
     if (p.name) profileByName.set(p.name, p);
   }
 
-  const userProfiles: UserManUserProfile[] = userProfileRows.map((up, idx) => ({
-    id: String(up['.id'] ?? `umup-${idx}`),
-    user: String(up.user ?? ''),
-    profile: String(up.profile ?? ''),
-    state: String(up.state ?? ''),
-    endTime: String(up['end-time'] ?? ''),
-  }));
+  const userProfiles: Array<UserManUserProfile & { startTime?: string }> = userProfileRows.map(
+    (up, idx) => ({
+      id: String(up['.id'] ?? `umup-${idx}`),
+      user: String(up.user ?? ''),
+      profile: String(up.profile ?? ''),
+      state: String(up.state ?? ''),
+      endTime: String(up['end-time'] ?? ''),
+      startTime: String(up['start-time'] ?? ''),
+    })
+  );
 
-  const profileByNameLower = new Map<string, UserManProfile>();
-  for (const p of profiles) {
-    if (p.name) profileByNameLower.set(p.name.trim().toLowerCase(), p);
-  }
-
-  const stateRank = (rawState: string): number => {
-    const st = rawState.trim().toLowerCase();
-    if (st === 'running-active') return 4;
-    if (st === 'running') return 3;
-    if (st === 'waiting') return 2;
-    if (st.includes('used') || st.includes('expired')) return 0;
-    return 1;
-  };
-
-  const v7ProfileByUser = new Map<string, UserManUserProfile>();
-  for (const up of userProfiles) {
-    const uKey = up.user.trim().toLowerCase();
-    if (uKey && up.profile) {
-      const prev = v7ProfileByUser.get(uKey);
-      const nextRank = stateRank(up.state);
-      const prevRank = prev ? stateRank(prev.state) : -1;
-      if (!prev || nextRank > prevRank || (nextRank === prevRank && up.endTime && !prev.endTime)) {
-        v7ProfileByUser.set(uKey, up);
-      }
-    }
-  }
+  const v7ProfileByUser = selectBestV7UserProfiles(userProfiles);
 
   const users: UserManUser[] = userRows.map((u, idx) => {
     const name = String(u.name ?? u.username ?? '');
@@ -407,9 +386,7 @@ export async function fetchUserManagerSnapshot(
     const assignedProfile =
       v7Up?.profile ||
       String(u['actual-profile'] ?? u.profile ?? u.group ?? 'default');
-    const profObj =
-      profileByName.get(assignedProfile) ||
-      profileByNameLower.get(assignedProfile.trim().toLowerCase());
+    const profObj = profileByName.get(assignedProfile);
     const firstName = String(u['first-name'] ?? '').trim();
     const lastName = String(u['last-name'] ?? '').trim();
     const rawComment = String(u.comment ?? '').trim();
@@ -428,16 +405,11 @@ export async function fetchUserManagerSnapshot(
       rawComment.includes('TEL:') || rawComment.includes('LOC:') || rawComment.includes('NOTE:')
         ? parsedMeta.comment
         : rawComment;
-    const endTime =
-      v7Up?.endTime ||
-      String(
-        u['actual-profile-end-time'] ??
-          u['till-time'] ??
-          u['end-time'] ??
-          u['valid-until'] ??
-          u['expire-time'] ??
-          ''
-      );
+    const endTime = resolveMikrotikUserEndTime({
+      userRow: u,
+      v7UserProfile: v7Up,
+      profileValidity: profObj?.validity || profObj?.uptimeLimit,
+    });
     const stateRaw = (v7Up?.state || '').toLowerCase();
     const state: 'active' | 'disabled' | 'expired' = disabled
       ? 'disabled'
@@ -989,72 +961,13 @@ export async function executeUserManagerAction(
 
     case 'renew_package': {
       const username = sanitizeText(params.name || params.username || '', 64);
-      const requestedProfile = sanitizeText(params.profile || '', 64);
+      const profile = sanitizeText(params.profile || '', 64);
       const customer = sanitizeText(params.group || cfg.username || 'admin', 64);
       const shouldDisconnect = params.disconnectSession !== false;
       if (!id && !username) throw new Error('معرّف أو اسم المشترك مطلوب للتجديد.');
-      if (!requestedProfile) throw new Error('يرجى اختيار الباقة المطلوب تفعيلها.');
-
-      // 0. Pre-flight: verify the target profile actually exists in User Manager BEFORE touching active profiles/counters
-      const profPath =
-        version === 'v7'
-          ? isRest
-            ? '/user-manager/profile'
-            : '/user-manager/profile/print'
-          : '/tool/user-manager/profile/print';
-      const profRows = await runMikrotikCommand(
-        mkCfg,
-        profPath,
-        undefined,
-        version === 'v7' && isRest ? 'GET' : 'POST'
-      ).catch(() => []);
-
-      let profile = requestedProfile;
-      if (profRows.length > 0) {
-        const wantedLower = requestedProfile.toLowerCase();
-        const exact = profRows.find(
-          (r) => String(r.name ?? '').trim().toLowerCase() === wantedLower
-        );
-        const byDisplay =
-          exact ||
-          profRows.find(
-            (r) => String(r['name-for-users'] ?? '').trim().toLowerCase() === wantedLower
-          );
-        if (!byDisplay) {
-          throw new Error(
-            `الباقة «${requestedProfile}» غير موجودة في اليوزر مانجر بالميكروتيك — تم إيقاف التجديد للحفاظ على باقة المشترك الحالية.`
-          );
-        }
-        profile = String(byDisplay.name ?? requestedProfile).trim() || requestedProfile;
-      }
-
-      // Resolve missing user ID on v7/v6 if caller only provided username
-      let effectiveId = id;
-      if (!effectiveId && username) {
-        const userPath =
-          version === 'v7'
-            ? isRest
-              ? '/user-manager/user'
-              : '/user-manager/user/print'
-            : '/tool/user-manager/user/print';
-        const uRows = await runMikrotikCommand(
-          mkCfg,
-          userPath,
-          undefined,
-          version === 'v7' && isRest ? 'GET' : 'POST'
-        ).catch(() => []);
-        const foundU = uRows.find(
-          (u) => String(u.name ?? u.username ?? '').trim().toLowerCase() === username.toLowerCase()
-        );
-        if (foundU && foundU['.id']) {
-          effectiveId = String(foundU['.id']);
-        }
-      }
+      if (!profile) throw new Error('يرجى اختيار الباقة المطلوب تفعيلها.');
 
       if (version === 'v7') {
-        if (!effectiveId) {
-          throw new Error(`لم يُعثر على المشترك (${username}) في User Manager v7.`);
-        }
         if (isRest) {
           if (username) {
             const existingUps = await runMikrotikCommand(mkCfg, '/user-manager/user-profile', undefined, 'GET').catch(() => []);
@@ -1065,12 +978,14 @@ export async function executeUserManagerAction(
               }
             }
           }
-          await runMikrotikCommand(mkCfg, '/user-manager/user/reset-counters', { '.id': effectiveId }, 'POST');
-          await runMikrotikCommand(mkCfg, `/user-manager/user/${encodeURIComponent(effectiveId)}`, { disabled: 'false' }, 'PATCH').catch(() => undefined);
+          if (id) {
+            await runMikrotikCommand(mkCfg, '/user-manager/user/reset-counters', { '.id': id }, 'POST');
+            await runMikrotikCommand(mkCfg, `/user-manager/user/${encodeURIComponent(id)}`, { disabled: 'false' }, 'PATCH').catch(() => undefined);
+          }
           await runMikrotikCommand(
             mkCfg,
             '/user-manager/user-profile',
-            { user: username || effectiveId, profile },
+            { user: username || id, profile },
             'PUT'
           );
         } else {
@@ -1083,40 +998,37 @@ export async function executeUserManagerAction(
               }
             }
           }
-          await runMikrotikCommand(mkCfg, '/user-manager/user/reset-counters', { '.id': effectiveId });
-          await runMikrotikCommand(mkCfg, '/user-manager/user/set', { '.id': effectiveId, disabled: 'no' }).catch(() => undefined);
+          if (id) {
+            await runMikrotikCommand(mkCfg, '/user-manager/user/reset-counters', { '.id': id });
+            await runMikrotikCommand(mkCfg, '/user-manager/user/set', { '.id': id, disabled: 'no' }).catch(() => undefined);
+          }
           await runMikrotikCommand(mkCfg, '/user-manager/user-profile/add', {
-            user: username || effectiveId,
+            user: username || id,
             profile,
           });
         }
       } else {
         // RouterOS v6 User Manager atomic renewal:
         // 1. Clear old/expired profiles so they don't block activation
-        await runV6UserNumbersCommand(mkCfg, '/tool/user-manager/user/clear-profiles', effectiveId, username).catch(() => undefined);
+        await runV6UserNumbersCommand(mkCfg, '/tool/user-manager/user/clear-profiles', id, username).catch(() => undefined);
         // 2. Reset real consumption counters (download-used, upload-used, uptime-used -> 0)
-        await runV6UserNumbersCommand(mkCfg, '/tool/user-manager/user/reset-counters', effectiveId, username);
+        await runV6UserNumbersCommand(mkCfg, '/tool/user-manager/user/reset-counters', id, username);
         // 3. Ensure user account is enabled
-        if (effectiveId) {
+        if (id) {
           await runMikrotikCommand(mkCfg, '/tool/user-manager/user/set', {
-            '.id': effectiveId,
+            '.id': id,
             disabled: 'no',
           }).catch(() => undefined);
         }
         // 4. Create & activate the selected package immediately
         await runMikrotikCommand(mkCfg, '/tool/user-manager/user/create-and-activate-profile', {
           customer,
-          numbers: username || effectiveId,
+          numbers: username || id,
           profile,
         });
       }
 
-      // 5. Also ensure any local PPPoE secret or Hotspot user is enabled
-      if (username) {
-        await syncLocalPppAndHotspotDisabled(mkCfg, username, false).catch(() => undefined);
-      }
-
-      // 6. Disconnect active PPPoE / Hotspot / UM sessions so metering starts at 0 right away
+      // 5. Disconnect active PPPoE / Hotspot / UM sessions so metering starts at 0 right away
       let kicked = 0;
       if (shouldDisconnect && username) {
         const res = await disconnectActiveSubscriberSessions(mkCfg, version, username);

@@ -8,10 +8,12 @@ import {
   buildAdminPasswordResetProfile,
   buildCustomerPasswordMigratedProfile,
   buildPublicPortalCatalogPayload,
+  extractPackagesFromPortalProfiles,
   mergeMikrotikProfilesIntoCatalog,
   resolveMatchedLoginIdentifier,
   resolveVisiblePortalPassword,
   sanitizePortalPackages,
+  shouldPublishCatalogAfterMerge,
   validateCustomerPasswordChange,
 } from './portalCatalogAndPassword';
 import { findDuplicatePortalProfiles } from './dedup';
@@ -287,3 +289,110 @@ test('preservePortalMetadataOnPull keeps customer custom portalPassword and acce
   assert.equal(merged.phone, '01012345678');
   assert.equal(merged.downloadUsed, 80 * 1024 ** 3);
 });
+
+test('buildPublicPortalCatalogPayload.firestoreData strictly matches firestore.rules isValidPortalCatalog keys', () => {
+  const ALLOWED_KEYS = new Set([
+    'wispName',
+    'supportPhone',
+    'whatsappSupportPhone',
+    'vodafoneCashNumber',
+    'instapayHandle',
+    'fawryCode',
+    'packages',
+    'updatedAt',
+  ]);
+
+  const sentinel = { _methodName: 'serverTimestamp' };
+  const payload = buildPublicPortalCatalogPayload(BASE_CONFIG, DEFAULT_DEMO_PACKAGES, sentinel);
+  const { firestoreData } = payload;
+
+  // Verify the wrapper object itself would fail rules (regression guard for the old bug)
+  assert.equal('catalog' in payload && 'firestoreData' in payload, true);
+  assert.equal('catalog' in firestoreData, false);
+  assert.equal('firestoreData' in firestoreData, false);
+
+  // Verify firestoreData has required keys and ONLY allowed keys
+  assert.equal(typeof firestoreData.wispName, 'string');
+  assert.ok((firestoreData.wispName as string).length >= 1);
+  assert.equal(Array.isArray(firestoreData.packages), true);
+  assert.equal((firestoreData.packages as unknown[]).length, 3);
+  assert.equal(firestoreData.updatedAt, sentinel);
+  for (const key of Object.keys(firestoreData)) {
+    assert.ok(ALLOWED_KEYS.has(key), `Unexpected Firestore catalog key: ${key}`);
+  }
+});
+
+test('mergeMikrotikProfilesIntoCatalog preserves hidden (enabled: false) flag and custom prices on repeated auto-sync', () => {
+  const adminCustomized = [
+    {
+      ...DEFAULT_DEMO_PACKAGES[0],
+      displayName: 'باقة المنزل المخصّصة',
+      priceEgp: 275,
+      enabled: false,
+    },
+  ];
+  const umProfiles: UserManProfile[] = [
+    {
+      id: '*1',
+      name: 'Home-10M-150GB',
+      nameForUsers: 'Home 10M',
+      price: 150,
+      rateLimit: '10M/10M',
+      transferLimit: 150 * 1024 ** 3,
+      validity: '30d',
+      startsWhen: 'assigned',
+      overrideSharedUsers: '1',
+    },
+  ];
+
+  const merged = mergeMikrotikProfilesIntoCatalog(umProfiles, adminCustomized);
+  assert.equal(merged.added, 0);
+  assert.equal(merged.updated, 0);
+  assert.equal(merged.packages.length, 1);
+  assert.equal(merged.packages[0].priceEgp, 275);
+  assert.equal(merged.packages[0].displayName, 'باقة المنزل المخصّصة');
+  assert.equal(merged.packages[0].enabled, false);
+  assert.equal(shouldPublishCatalogAfterMerge(merged, true), false);
+  assert.equal(shouldPublishCatalogAfterMerge(merged, false), true);
+});
+
+test('extractPackagesFromPortalProfiles derives unique packages from subscribers without overwriting existing catalog', () => {
+  const profiles: PortalProfile[] = [
+    makeProfile({
+      profile: 'Home-10M-150GB',
+      price: '180 ج.م',
+      rateLimit: '10M/10M',
+      transferLimit: 150 * 1024 ** 3,
+    }),
+    makeProfile({
+      phone: '01099990000',
+      umUsername: 'sara_net',
+      profile: 'Super-25M-300GB',
+      price: '٣٢٠ ج.م',
+      rateLimit: '25M/25M',
+      transferLimit: 300 * 1024 ** 3,
+      validity: '30 يوم',
+    }),
+    makeProfile({
+      phone: '01088880000',
+      umUsername: 'ali_net',
+      profile: 'Super-25M-300GB',
+      price: '320',
+    }),
+  ];
+
+  const res = extractPackagesFromPortalProfiles(profiles, [DEFAULT_DEMO_PACKAGES[0]]);
+  assert.equal(res.added, 1);
+  assert.equal(res.packages.length, 2);
+
+  const existing = res.packages.find((p) => p.profileName === 'Home-10M-150GB');
+  assert.equal(existing?.priceEgp, 200); // preserved
+
+  const extracted = res.packages.find((p) => p.profileName === 'Super-25M-300GB');
+  assert.ok(extracted);
+  assert.equal(extracted.priceEgp, 320);
+  assert.equal(extracted.speedLabel, '25M/25M');
+  assert.equal(extracted.quotaLabel, '300 GB');
+  assert.equal(extracted.enabled, true);
+});
+

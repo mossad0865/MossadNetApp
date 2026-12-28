@@ -13,6 +13,7 @@ import {
   deleteField,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   onSnapshot,
@@ -59,7 +60,9 @@ import {
   buildAdminPasswordResetProfile,
   buildCustomerPasswordMigratedProfile,
   buildPublicPortalCatalogPayload,
+  mergeMikrotikProfilesIntoCatalog,
   sanitizePortalPackages,
+  shouldPublishCatalogAfterMerge,
   validateCustomerPasswordChange,
 } from '../lib/portalCatalogAndPassword';
 import {
@@ -71,7 +74,7 @@ import {
 } from '../lib/adminVault';
 import { shouldThrottleRefreshOrder } from '../lib/customerSync';
 import { preservePortalMetadataOnPull } from '../lib/usermanMeta';
-import { createDemoUserManSnapshot } from '../data/mikrotikDemo';
+import { createDemoUserManSnapshot, type UserManProfile } from '../data/mikrotikDemo';
 import {
   isNativeAndroidNetworkAvailable,
   nativeFetchCustomerPortalUsage,
@@ -329,6 +332,9 @@ export interface NetWatchContextValue {
   portalConfig: PortalConfig;
   portalPackages: PortalPackageOption[];
   publicPortalCatalog: PublicPortalCatalog;
+  portalCatalogCloudSynced: boolean;
+  portalCatalogLoading: boolean;
+  portalCatalogError: string | null;
   portalProfiles: PortalProfile[];
   cloudPortalSyncedCount: number;
   lastCloudSyncError: string | null;
@@ -361,6 +367,11 @@ export interface NetWatchContextValue {
     source: 'mikrotik_lan' | 'firebase_order' | 'firebase_cache' | 'demo';
     message: string;
     updatedAt: string;
+  }>;
+  refreshPublicPortalCatalog: () => Promise<{
+    ok: boolean;
+    count: number;
+    error?: string;
   }>;
   requestCustomerPackageToggle: (action: PortalControlAction) => Promise<{
     ok: boolean;
@@ -421,6 +432,15 @@ export interface NetWatchContextValue {
   savePortalPackages: (
     packages: PortalPackageOption[]
   ) => Promise<{ cloudSynced: boolean; cloudError?: string }>;
+  syncCatalogFromMikrotikProfiles: (
+    umProfiles: UserManProfile[]
+  ) => Promise<{
+    added: number;
+    updated: number;
+    total: number;
+    cloudSynced: boolean;
+    cloudError?: string;
+  }>;
   savePortalProfile: (
     profile: PortalProfile,
     previousAccessKey?: string
@@ -535,6 +555,9 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     fawryCode: portalConfig.fawryCode || undefined,
     packages: portalPackages,
   }));
+  const [portalCatalogCloudSynced, setPortalCatalogCloudSynced] = useState<boolean>(false);
+  const [portalCatalogLoading, setPortalCatalogLoading] = useState<boolean>(false);
+  const [portalCatalogError, setPortalCatalogError] = useState<string | null>(null);
 
   const demoPortalSeed = useMemo(
     () => buildDemoPortalProfiles(createDemoUserManSnapshot(), DEFAULT_PORTAL_CONFIG),
@@ -599,6 +622,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const adminVaultRef = useRef<LocalAdminVault>(adminVault);
   const portalConfigRef = useRef<PortalConfig>(portalConfig);
   const portalPackagesRef = useRef<PortalPackageOption[]>(portalPackages);
+  const portalCatalogCloudSyncedRef = useRef<boolean>(portalCatalogCloudSynced);
   const portalProfilesRef = useRef<PortalProfile[]>(portalProfiles);
   const autoSeededCatalogRef = useRef<boolean>(false);
   const autoSyncPrefsRef = useRef<AutoSyncPreferences>(autoSyncPrefs);
@@ -633,6 +657,9 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   useEffect(() => {
     portalPackagesRef.current = portalPackages;
   }, [portalPackages]);
+  useEffect(() => {
+    portalCatalogCloudSyncedRef.current = portalCatalogCloudSynced;
+  }, [portalCatalogCloudSynced]);
   useEffect(() => {
     portalProfilesRef.current = portalProfiles;
   }, [portalProfiles]);
@@ -1468,6 +1495,8 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               const d = snap.data() as Record<string, unknown>;
               const pkgs = sanitizePortalPackages(d.packages);
               setPortalPackages(pkgs);
+              setPortalCatalogCloudSynced(true);
+              portalCatalogCloudSyncedRef.current = true;
               writeLocalJson(LOCAL_PORTAL_CATALOG_KEY, pkgs);
               setPublicPortalCatalog({
                 wispName: String(d.wispName ?? portalConfigRef.current.wispName),
@@ -1483,20 +1512,33 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 packages: pkgs,
                 updatedAt: d.updatedAt ? toIso(d.updatedAt) : undefined,
               });
-            } else if (!autoSeededCatalogRef.current) {
-              autoSeededCatalogRef.current = true;
-              const localPkgs = sanitizePortalPackages(
-                readLocalJson<unknown>(LOCAL_PORTAL_CATALOG_KEY, [])
-              );
-              const { firestoreData } = buildPublicPortalCatalogPayload(
-                portalConfigRef.current,
-                localPkgs,
-                serverTimestamp()
-              );
-              void setDoc(doc(db, 'portalCatalog', 'main'), firestoreData).catch(() => undefined);
+            } else {
+              setPortalCatalogCloudSynced(false);
+              portalCatalogCloudSyncedRef.current = false;
+              if (!autoSeededCatalogRef.current) {
+                autoSeededCatalogRef.current = true;
+                const localPkgs = sanitizePortalPackages(
+                  readLocalJson<unknown>(LOCAL_PORTAL_CATALOG_KEY, [])
+                );
+                const { firestoreData } = buildPublicPortalCatalogPayload(
+                  portalConfigRef.current,
+                  localPkgs,
+                  serverTimestamp()
+                );
+                void setDoc(doc(db, 'portalCatalog', 'main'), firestoreData)
+                  .then(() => {
+                    setPortalCatalogCloudSynced(true);
+                    portalCatalogCloudSyncedRef.current = true;
+                  })
+                  .catch((seedErr) => console.warn('portalCatalog/main auto-seed warning:', seedErr));
+              }
             }
           },
-          (error) => console.warn('portalCatalog/main warning:', error)
+          (error) => {
+            setPortalCatalogCloudSynced(false);
+            portalCatalogCloudSyncedRef.current = false;
+            console.warn('portalCatalog/main warning:', error);
+          }
         )
       );
 
@@ -2037,57 +2079,64 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
   }, [mode, customerAccessKey]);
 
-  // Fetch public /portalCatalog/main once per customer session (1 read) for live packages & payment numbers
+  // Fetch public /portalCatalog/main on customer session open or explicit refresh button click (1 read)
+  const refreshPublicPortalCatalog = useCallback(async (): Promise<{
+    ok: boolean;
+    count: number;
+    error?: string;
+  }> => {
+    setPortalCatalogLoading(true);
+    setPortalCatalogError(null);
+    try {
+      const ref = doc(db, 'portalCatalog', 'main');
+      let snap;
+      try {
+        snap = await getDocFromServer(ref);
+      } catch {
+        snap = await getDoc(ref);
+      }
+
+      if (!snap.exists()) {
+        setPortalCatalogCloudSynced(false);
+        portalCatalogCloudSyncedRef.current = false;
+        setPublicPortalCatalog((prev) => ({
+          ...prev,
+          packages: [],
+        }));
+        return { ok: true, count: 0 };
+      }
+
+      const d = snap.data() as Record<string, unknown>;
+      const pkgs = sanitizePortalPackages(d.packages);
+      setPortalCatalogCloudSynced(true);
+      portalCatalogCloudSyncedRef.current = true;
+      setPublicPortalCatalog({
+        wispName: String(d.wispName ?? portalConfigRef.current.wispName),
+        supportPhone: d.supportPhone ? String(d.supportPhone) : undefined,
+        whatsappSupportPhone: d.whatsappSupportPhone
+          ? String(d.whatsappSupportPhone)
+          : undefined,
+        vodafoneCashNumber: d.vodafoneCashNumber ? String(d.vodafoneCashNumber) : undefined,
+        instapayHandle: d.instapayHandle ? String(d.instapayHandle) : undefined,
+        fawryCode: d.fawryCode ? String(d.fawryCode) : undefined,
+        packages: pkgs,
+        updatedAt: d.updatedAt ? toIso(d.updatedAt) : undefined,
+      });
+      return { ok: true, count: pkgs.filter((p) => p.enabled).length };
+    } catch (err) {
+      console.warn('refreshPublicPortalCatalog failed:', err);
+      const errorMsg = 'تعذر تحميل الباقات المتاحة حالياً — تحقق من اتصالك بالإنترنت ثم أعد المحاولة.';
+      setPortalCatalogError(errorMsg);
+      return { ok: false, count: 0, error: errorMsg };
+    } finally {
+      setPortalCatalogLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (mode !== 'customer') return;
-    let active = true;
-    const isDemoCust =
-      Boolean(customerProfile?.accessKey) &&
-      demoPortalSeed.some((p) => p.accessKey === customerProfile?.accessKey);
-    if (isDemoCust) {
-      setPublicPortalCatalog({
-        wispName: portalConfigRef.current.wispName,
-        supportPhone: portalConfigRef.current.supportPhone || '01012345678',
-        whatsappSupportPhone:
-          portalConfigRef.current.whatsappSupportPhone ||
-          portalConfigRef.current.supportPhone ||
-          '01012345678',
-        vodafoneCashNumber: portalConfigRef.current.vodafoneCashNumber || '01012345678',
-        instapayHandle: portalConfigRef.current.instapayHandle || 'mossadnet@instapay',
-        fawryCode: portalConfigRef.current.fawryCode || '78842',
-        packages:
-          portalPackagesRef.current.length > 0 ? portalPackagesRef.current : DEFAULT_DEMO_PACKAGES,
-      });
-      return;
-    }
-
-    void (async () => {
-      try {
-        const snap = await getDoc(doc(db, 'portalCatalog', 'main'));
-        if (!active || !snap.exists()) return;
-        const d = snap.data() as Record<string, unknown>;
-        const pkgs = sanitizePortalPackages(d.packages);
-        setPublicPortalCatalog({
-          wispName: String(d.wispName ?? portalConfigRef.current.wispName),
-          supportPhone: d.supportPhone ? String(d.supportPhone) : undefined,
-          whatsappSupportPhone: d.whatsappSupportPhone
-            ? String(d.whatsappSupportPhone)
-            : undefined,
-          vodafoneCashNumber: d.vodafoneCashNumber ? String(d.vodafoneCashNumber) : undefined,
-          instapayHandle: d.instapayHandle ? String(d.instapayHandle) : undefined,
-          fawryCode: d.fawryCode ? String(d.fawryCode) : undefined,
-          packages: pkgs,
-          updatedAt: d.updatedAt ? toIso(d.updatedAt) : undefined,
-        });
-      } catch {
-        // Offline or catalog not yet published -> keep local fallback gracefully
-      }
-    })();
-
-    return () => {
-      active = false;
-    };
-  }, [mode, customerProfile?.accessKey, demoPortalSeed]);
+    void refreshPublicPortalCatalog();
+  }, [mode, customerProfile?.accessKey, refreshPublicPortalCatalog]);
 
   const loginAsCustomer = useCallback(
     async (
@@ -3246,14 +3295,17 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           updatedAt: serverTimestamp(),
         });
         // Mirror non-secret public fields & package catalog to /portalCatalog/main for customer portal reads
-        const { firestoreData: mirroredCatalogData } = buildPublicPortalCatalogPayload(
+        const { firestoreData: catalogFirestoreData } = buildPublicPortalCatalogPayload(
           clean,
           portalPackagesRef.current,
           serverTimestamp()
         );
-        await setDoc(doc(db, 'portalCatalog', 'main'), mirroredCatalogData).catch((catErr) =>
-          console.warn('portalCatalog/main mirror warning:', catErr)
-        );
+        await setDoc(doc(db, 'portalCatalog', 'main'), catalogFirestoreData)
+          .then(() => {
+            setPortalCatalogCloudSynced(true);
+            portalCatalogCloudSyncedRef.current = true;
+          })
+          .catch((catErr) => console.warn('portalCatalog/main mirror warning:', catErr));
         setLastCloudSyncError(null);
         await appendAudit('update_portal_config', `حفظ إعدادات بوابة العملاء (${clean.customerPortalUrl})`);
         return { cloudSynced: true };
@@ -3299,6 +3351,8 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           serverTimestamp()
         );
         await setDoc(doc(db, 'portalCatalog', 'main'), firestoreData);
+        setPortalCatalogCloudSynced(true);
+        portalCatalogCloudSyncedRef.current = true;
         setLastCloudSyncError(null);
         await appendAudit(
           'update_portal_catalog',
@@ -3307,12 +3361,53 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return { cloudSynced: true };
       } catch (err) {
         console.error('savePortalPackages Firestore write failed:', err);
+        setPortalCatalogCloudSynced(false);
+        portalCatalogCloudSyncedRef.current = false;
         const cloudError = formatCloudSyncError(err);
         setLastCloudSyncError(cloudError);
         return { cloudSynced: false, cloudError };
       }
     },
     [mode, appendAudit]
+  );
+
+  const syncCatalogFromMikrotikProfiles = useCallback(
+    async (
+      umProfiles: UserManProfile[]
+    ): Promise<{
+      added: number;
+      updated: number;
+      total: number;
+      cloudSynced: boolean;
+      cloudError?: string;
+    }> => {
+      if (!Array.isArray(umProfiles) || umProfiles.length === 0) {
+        return {
+          added: 0,
+          updated: 0,
+          total: portalPackagesRef.current.length,
+          cloudSynced: portalCatalogCloudSyncedRef.current,
+        };
+      }
+      const merged = mergeMikrotikProfilesIntoCatalog(umProfiles, portalPackagesRef.current);
+      if (!shouldPublishCatalogAfterMerge(merged, portalCatalogCloudSyncedRef.current)) {
+        return {
+          added: 0,
+          updated: 0,
+          total: merged.packages.length,
+          cloudSynced: true,
+        };
+      }
+      const saveRes = await savePortalPackages(merged.packages);
+      return {
+        added: merged.added,
+        updated: merged.updated,
+        total: merged.packages.length,
+        cloudSynced: saveRes.cloudSynced,
+        cloudError: saveRes.cloudError,
+      };
+    },
+    [savePortalPackages]
   );
 
   const savePortalProfile = useCallback(
@@ -3764,6 +3859,12 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           silentAudit: true,
         });
 
+        // Automatically merge newly discovered User Manager profiles into public package catalog
+        // while preserving all manual admin pricing, display names, and visibility flags.
+        if (pullRes.snapshot.profiles.length > 0) {
+          await syncCatalogFromMikrotikProfiles(pullRes.snapshot.profiles).catch(() => undefined);
+        }
+
         const changed = batchRes.added + batchRes.updated;
         const unchanged = batchRes.unchanged ?? Math.max(0, mapped.length - changed);
 
@@ -3829,7 +3930,13 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         autoSyncInFlightRef.current = false;
       }
     },
-    [mode, autoSyncSupported, syncPortalProfilesBatch, androidBackgroundEnabled]
+    [
+      mode,
+      autoSyncSupported,
+      syncPortalProfilesBatch,
+      syncCatalogFromMikrotikProfiles,
+      androidBackgroundEnabled,
+    ]
   );
 
   // Periodic background Auto-Sync scheduler (every 15m or 30m, quota-safe delta-only)
@@ -4364,6 +4471,9 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       portalConfig,
       portalPackages,
       publicPortalCatalog,
+      portalCatalogCloudSynced,
+      portalCatalogLoading,
+      portalCatalogError,
       portalProfiles,
       cloudPortalSyncedCount,
       lastCloudSyncError,
@@ -4382,6 +4492,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       loginAsCustomer,
       updateCustomerLiveProfile,
       requestCustomerRefresh,
+      refreshPublicPortalCatalog,
       requestCustomerPackageToggle,
       changeCustomerPortalPassword,
       logout,
@@ -4402,6 +4513,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateTeamUserPermissions,
       savePortalConfig,
       savePortalPackages,
+      syncCatalogFromMikrotikProfiles,
       savePortalProfile,
       resetCustomerPortalPassword,
       syncPortalProfilesBatch,
@@ -4445,6 +4557,9 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       portalConfig,
       portalPackages,
       publicPortalCatalog,
+      portalCatalogCloudSynced,
+      portalCatalogLoading,
+      portalCatalogError,
       portalProfiles,
       cloudPortalSyncedCount,
       lastCloudSyncError,
@@ -4463,6 +4578,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       loginAsCustomer,
       updateCustomerLiveProfile,
       requestCustomerRefresh,
+      refreshPublicPortalCatalog,
       requestCustomerPackageToggle,
       changeCustomerPortalPassword,
       logout,
@@ -4483,6 +4599,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateTeamUserPermissions,
       savePortalConfig,
       savePortalPackages,
+      syncCatalogFromMikrotikProfiles,
       savePortalProfile,
       resetCustomerPortalPassword,
       syncPortalProfilesBatch,

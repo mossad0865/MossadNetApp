@@ -142,29 +142,14 @@ export function preservePortalMetadataOnPull(
     prev.portalPasswordHint === 'مخصص' ||
     prev.portalPasswordHint === 'كلمة مرور مخصّصة' ||
     (Boolean(prev.portalPassword) && prev.portalPassword !== incoming.portalPassword);
-  const sameProfile =
-    !incoming.profile.trim() ||
-    !prev.profile.trim() ||
-    incoming.profile.trim().toLowerCase() === prev.profile.trim().toLowerCase();
-
   return {
     ...incoming,
     accessKey: hasCustomPassword && prev.accessKey ? prev.accessKey : incoming.accessKey,
     phone: incoming.phone.trim() || prev.phone.trim(),
     location: (incoming.location || '').trim() || (prev.location || '').trim() || undefined,
     comment: (incoming.comment || '').trim() || (prev.comment || '').trim() || undefined,
-    rateLimit: (incoming.rateLimit || '').trim() || (prev.rateLimit || '').trim(),
-    price: (incoming.price || '').trim() || (sameProfile ? (prev.price || '').trim() : '') || undefined,
-    validity:
-      (incoming.validity || '').trim() &&
-      incoming.validity?.trim().toLowerCase() !== 'unlimited' &&
-      incoming.validity?.trim() !== 'غير محدد'
-        ? incoming.validity
-        : (prev.validity || '').trim() || incoming.validity || undefined,
-    endTime:
-      (incoming.endTime || '').trim() ||
-      (sameProfile ? (prev.endTime || '').trim() : '') ||
-      undefined,
+    validity: (incoming.validity || '').trim() || (prev.validity || '').trim() || undefined,
+    endTime: (incoming.endTime || '').trim() || (prev.endTime || '').trim() || undefined,
     portalPassword: hasCustomPassword
       ? prev.portalPassword || incoming.portalPassword
       : incoming.portalPassword || prev.portalPassword,
@@ -173,7 +158,5 @@ export function preservePortalMetadataOnPull(
       : incoming.portalPasswordHint || prev.portalPasswordHint,
     enabled: prev.enabled,
     customerPaused: incoming.status === 'disabled' && Boolean(prev.customerPaused),
-    lat: incoming.lat ?? prev.lat,
-    lng: incoming.lng ?? prev.lng,
   };
 }

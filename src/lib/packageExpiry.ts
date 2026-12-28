@@ -1,6 +1,6 @@
 /**
- * Utilities for parsing, computing, and formatting MikroTik User Manager v6/v7
- * package validity durations and expiry timestamps (`endTime`) in clear Arabic.
+ * Pure MikroTik User Manager (v6 & v7) package expiry date parser, duration converter,
+ * and live remaining-days calculator for Customer & Admin dashboards.
  */
 
 const MONTH_MAP: Record<string, number> = {
@@ -18,301 +18,522 @@ const MONTH_MAP: Record<string, number> = {
   dec: 11,
 };
 
-/**
- * Parses MikroTik duration strings (`4w2d`, `30d`, `1w`, `24h`, `30d 00:00:00`)
- * as well as Arabic/English labels (`30 يوم`, `7 أيام`, `1 شهر`, `1 month`) into total seconds.
- * Returns 0 if unlimited, zero, or unrecognized.
- */
-export function parseMikrotikValidityToSeconds(raw: string | undefined | null): number {
-  const s = String(raw || '').trim().toLowerCase();
-  if (!s || s === 'unlimited' || s === '0s' || s === '0' || s === 'none' || s === 'غير محدود') {
-    return 0;
-  }
+const MS_PER_MINUTE = 60 * 1000;
+const MS_PER_HOUR = 60 * MS_PER_MINUTE;
+const MS_PER_DAY = 24 * MS_PER_HOUR;
 
-  let totalSec = 0;
+function pad2(n: number): string {
+  return String(Math.max(0, Math.floor(n))).padStart(2, '0');
+}
 
-  // 1. Standard MikroTik duration tokens: e.g. 4w2d3h15m10s or 30d
-  const rosRe = /(\d+)\s*(w|d|h|m|s)(?![a-z])/gi;
-  let match: RegExpExecArray | null;
-  let foundRos = false;
-  while ((match = rosRe.exec(s)) !== null) {
-    foundRos = true;
-    const val = Number(match[1]);
-    const unit = match[2].toLowerCase();
-    if (!Number.isFinite(val) || val <= 0) continue;
-    if (unit === 'w') totalSec += val * 7 * 86400;
-    else if (unit === 'd') totalSec += val * 86400;
-    else if (unit === 'h') totalSec += val * 3600;
-    else if (unit === 'm') totalSec += val * 60;
-    else if (unit === 's') totalSec += val;
-  }
+function normalizeDigits(raw: string): string {
+  return raw
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+}
 
-  // Optional HH:MM:SS suffix (e.g. "30d 12:00:00" or "00:30:00")
-  const hmsMatch = s.match(/(\d{1,2}):(\d{2}):(\d{2})/);
-  if (hmsMatch) {
-    foundRos = true;
-    totalSec +=
-      Number(hmsMatch[1]) * 3600 + Number(hmsMatch[2]) * 60 + Number(hmsMatch[3]);
-  }
-  if (foundRos && totalSec > 0) return totalSec;
-
-  // 2. Arabic / English human labels ("30 يوم", "أسبوع", "شهر", "30 days", "1 month")
-  const arabicOrEnglishNum = s.match(/(\d+)/);
-  const qty = arabicOrEnglishNum ? Number(arabicOrEnglishNum[1]) : 1;
-  if (s.includes('شهر') || s.includes('month')) {
-    return Math.max(1, qty) * 30 * 86400;
-  }
-  if (s.includes('اسبوع') || s.includes('أسبوع') || s.includes('week')) {
-    return Math.max(1, qty) * 7 * 86400;
-  }
-  if (s.includes('يوم') || s.includes('أيام') || s.includes('ايام') || s.includes('day')) {
-    return Math.max(1, qty) * 86400;
-  }
-  if (s.includes('ساع') || s.includes('hour')) {
-    return Math.max(1, qty) * 3600;
-  }
-
-  return 0;
+export function isUnlimitedExpiryLiteral(raw: string | undefined | null): boolean {
+  const clean = String(raw ?? '').trim().toLowerCase();
+  return (
+    clean === 'unlimited' ||
+    clean === 'never' ||
+    clean === 'infinity' ||
+    clean === 'مفتوحة' ||
+    clean === 'غير محدودة'
+  );
 }
 
 /**
- * Formats a MikroTik validity string (`4w2d`, `30d`, `1w`, `unlimited`) into clean Arabic.
+ * Parses MikroTik duration strings (e.g. "30d", "4w2d", "1w3d12:00:00", "18d12h30m",
+ * "720h", "30 يوم", "أسبوع", "شهر") into milliseconds.
+ * Returns null if unlimited, zero, or unparseable.
  */
-export function formatPackageValidityArabic(raw: string | undefined | null): string {
-  const s = String(raw || '').trim();
-  if (!s) return '';
-  const lower = s.toLowerCase();
-  if (lower === 'unlimited' || lower === 'none' || lower === '0s' || lower === 'غير محدد') {
-    return 'غير محدود';
-  }
-  const sec = parseMikrotikValidityToSeconds(s);
-  if (sec <= 0) return s;
-
-  const days = Math.floor(sec / 86400);
-  const remHours = Math.floor((sec % 86400) / 3600);
-  if (days >= 1 && remHours === 0) {
-    if (days === 1) return 'يوم واحد';
-    if (days === 2) return 'يومان';
-    if (days <= 10) return `${days} أيام`;
-    return `${days} يوم`;
-  }
-  if (days >= 1) {
-    return `${days} يوم و ${remHours} ساعة`;
-  }
-  const hours = Math.floor(sec / 3600);
-  if (hours >= 1) {
-    if (hours === 1) return 'ساعة واحدة';
-    if (hours === 2) return 'ساعتان';
-    if (hours <= 10) return `${hours} ساعات`;
-    return `${hours} ساعة`;
-  }
-  const mins = Math.max(1, Math.round(sec / 60));
-  return `${mins} دقيقة`;
-}
-
-/**
- * Parses RouterOS v6/v7 and ISO date strings into a JS `Date` (local time).
- * Supports:
- * - `2026-12-28 14:30:00` or `2026-12-28 14:30`
- * - `dec/28/2026 14:30:00` or `Dec/28/2026`
- * - `2026-12-28T14:30:00.000Z` / ISO 8601
- * - `28/12/2026`
- */
-export function parseRouterOsDate(raw: string | undefined | null): Date | null {
-  const s = String(raw || '').trim();
-  if (!s) return null;
-  const lower = s.toLowerCase();
+export function parseMikrotikDurationMs(raw: string | undefined | null): number | null {
+  const original = normalizeDigits(String(raw ?? '')).trim();
+  if (!original) return null;
+  const lower = original.toLowerCase();
   if (
-    lower === 'unlimited' ||
-    lower === 'not-yet-running' ||
-    lower === 'never' ||
+    isUnlimitedExpiryLiteral(lower) ||
     lower === 'none' ||
+    lower === '0' ||
+    lower === '0s' ||
+    lower === '00:00:00' ||
     lower === 'غير محدد'
   ) {
     return null;
   }
 
-  // RouterOS v6 format: "dec/28/2026 14:30:00" or "dec/28/2026"
-  const rosV6 = s.match(
-    /^([a-z]{3})\/(\d{1,2})\/(\d{4})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/i
-  );
-  if (rosV6) {
-    const m = MONTH_MAP[rosV6[1].toLowerCase()];
-    if (m !== undefined) {
-      const d = new Date(
-        Number(rosV6[3]),
-        m,
-        Number(rosV6[2]),
-        Number(rosV6[4] || 0),
-        Number(rosV6[5] || 0),
-        Number(rosV6[6] || 0)
-      );
-      if (!Number.isNaN(d.getTime())) return d;
+  // Arabic natural durations: "30 يوم", "7 أيام", "أسبوع", "أسبوعين", "شهر", "شهرين", "3 شهور"
+  if (/^شهرين$/.test(lower)) return 60 * MS_PER_DAY;
+  if (/^شهر(?:\s+واحد)?$/.test(lower)) return 30 * MS_PER_DAY;
+  if (/^أسبوعين|اسبوعين$/.test(lower)) return 14 * MS_PER_DAY;
+  if (/^أسبوع|اسبوع$/.test(lower)) return 7 * MS_PER_DAY;
+  if (/^يومين$/.test(lower)) return 2 * MS_PER_DAY;
+  if (/^يوم(?:\s+واحد)?$/.test(lower)) return MS_PER_DAY;
+
+  const arDays = lower.match(/^(\d+)\s*(?:يوم|أيام|ايام|يوماً|يوما)$/);
+  if (arDays) {
+    const n = Number.parseInt(arDays[1], 10);
+    return n > 0 ? n * MS_PER_DAY : null;
+  }
+  const arWeeks = lower.match(/^(\d+)\s*(?:أسبوع|اسبوع|أسابيع|اسابيع)$/);
+  if (arWeeks) {
+    const n = Number.parseInt(arWeeks[1], 10);
+    return n > 0 ? n * 7 * MS_PER_DAY : null;
+  }
+  const arMonths = lower.match(/^(\d+)\s*(?:شهر|شهور|أشهر|اشهر)$/);
+  if (arMonths) {
+    const n = Number.parseInt(arMonths[1], 10);
+    return n > 0 ? n * 30 * MS_PER_DAY : null;
+  }
+  const arHours = lower.match(/^(\d+)\s*(?:ساعة|ساعه|ساعات)$/);
+  if (arHours) {
+    const n = Number.parseInt(arHours[1], 10);
+    return n > 0 ? n * MS_PER_HOUR : null;
+  }
+
+  let totalMs = 0;
+  let matchedAny = false;
+
+  // Extract w/d/h/m/s units (e.g., "4w2d", "18d12h30m15s", "30d", "1w 2d 03:04:05")
+  const unitRegex =
+    /(\d+)\s*(weeks?|w|days?|d|hours?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])/gi;
+  let rest = lower;
+  let m: RegExpExecArray | null;
+  while ((m = unitRegex.exec(lower)) !== null) {
+    const val = Number.parseInt(m[1], 10);
+    const unit = m[2].toLowerCase();
+    if (!Number.isFinite(val)) continue;
+    matchedAny = true;
+    if (unit.startsWith('w')) totalMs += val * 7 * MS_PER_DAY;
+    else if (unit.startsWith('d')) totalMs += val * MS_PER_DAY;
+    else if (unit.startsWith('h')) totalMs += val * MS_PER_HOUR;
+    else if (unit.startsWith('m')) totalMs += val * MS_PER_MINUTE;
+    else if (unit.startsWith('s')) totalMs += val * 1000;
+  }
+  rest = rest.replace(unitRegex, ' ').trim();
+
+  // Optional trailing HH:MM:SS clock component (MikroTik often formats "4w2d 00:00:00" or "18d05:30:00")
+  const clockMatch = rest.match(/(\d{1,3}):(\d{2})(?::(\d{2}))?/);
+  if (clockMatch) {
+    const hh = Number.parseInt(clockMatch[1], 10);
+    const mm = Number.parseInt(clockMatch[2], 10);
+    const ss = Number.parseInt(clockMatch[3] || '0', 10);
+    if (Number.isFinite(hh) && Number.isFinite(mm) && Number.isFinite(ss)) {
+      totalMs += hh * MS_PER_HOUR + mm * MS_PER_MINUTE + ss * 1000;
+      matchedAny = true;
     }
   }
 
-  // RouterOS v7 format: "2026-12-28 14:30:00" or "2026-12-28 14:30" or "2026-12-28"
-  const rosV7 = s.match(
-    /^(\d{4})-(\d{2})-(\d{2})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
-  );
-  if (rosV7) {
-    const d = new Date(
-      Number(rosV7[1]),
-      Number(rosV7[2]) - 1,
-      Number(rosV7[3]),
-      Number(rosV7[4] || 23),
-      Number(rosV7[5] || 59),
-      Number(rosV7[6] || 0)
-    );
-    if (!Number.isNaN(d.getTime())) return d;
+  if (matchedAny && totalMs > 0) {
+    return totalMs;
   }
 
-  // DD/MM/YYYY
-  const dmy = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-  if (dmy) {
-    const d = new Date(Number(dmy[3]), Number(dmy[2]) - 1, Number(dmy[1]), 23, 59, 0);
-    if (!Number.isNaN(d.getTime())) return d;
+  // Pure integer fallback (e.g., "30" -> 30 days)
+  if (/^\d{1,4}$/.test(lower)) {
+    const days = Number.parseInt(lower, 10);
+    if (days > 0 && days <= 3650) return days * MS_PER_DAY;
   }
 
-  // ISO / standard Date.parse fallback
-  const ms = Date.parse(s);
-  if (Number.isFinite(ms)) {
-    return new Date(ms);
-  }
   return null;
 }
 
 /**
- * Formats a `Date` as `YYYY-MM-DD HH:MM` in local time for consistent storage & display.
+ * Parses MikroTik RouterOS v6/v7 & standard date strings into a valid local Date.
+ * Supports:
+ * - "dec/31/2026 23:59:00" or "dec/31/2026" (RouterOS v6/v7 classic format)
+ * - "2026-12-31 23:59:00" or "2026-12-31" (RouterOS v7 ISO-like format)
+ * - "2026-12-31T23:59:00Z" (ISO 8601)
+ * - "2026/12/31" or "31/12/2026"
  */
-export function formatDateTimeYmdHm(date: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
+export function parseMikrotikDate(raw: string | undefined | null): Date | null {
+  const clean = normalizeDigits(String(raw ?? '')).trim();
+  if (!clean) return null;
+  const lower = clean.toLowerCase();
+  if (
+    isUnlimitedExpiryLiteral(lower) ||
+    lower === 'none' ||
+    lower === 'null' ||
+    lower === 'undefined' ||
+    lower === '0' ||
+    lower === 'غير محدد' ||
+    lower === '—' ||
+    lower === '-'
+  ) {
+    return null;
+  }
+
+  // 1. MikroTik classic: "mmm/dd/yyyy" with optional "HH:MM:SS"
+  const rosClassic = clean.match(
+    /^([a-zA-Z]{3})\/(\d{1,2})\/(\d{4})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
+  );
+  if (rosClassic) {
+    const month = MONTH_MAP[rosClassic[1].toLowerCase()];
+    const day = Number.parseInt(rosClassic[2], 10);
+    const year = Number.parseInt(rosClassic[3], 10);
+    const hh = rosClassic[4] ? Number.parseInt(rosClassic[4], 10) : 23;
+    const mm = rosClassic[5] ? Number.parseInt(rosClassic[5], 10) : 59;
+    const ss = rosClassic[6] ? Number.parseInt(rosClassic[6], 10) : 59;
+    if (month !== undefined && day >= 1 && day <= 31 && year >= 2000 && year <= 2100) {
+      const d = new Date(year, month, day, hh, mm, ss);
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+  }
+
+  // 2. YYYY-MM-DD or YYYY/MM/DD with optional HH:MM(:SS)
+  const ymd = clean.match(
+    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
+  );
+  if (ymd) {
+    const year = Number.parseInt(ymd[1], 10);
+    const month = Number.parseInt(ymd[2], 10) - 1;
+    const day = Number.parseInt(ymd[3], 10);
+    const hh = ymd[4] ? Number.parseInt(ymd[4], 10) : 23;
+    const mm = ymd[5] ? Number.parseInt(ymd[5], 10) : 59;
+    const ss = ymd[6] ? Number.parseInt(ymd[6], 10) : 59;
+    if (month >= 0 && month <= 11 && day >= 1 && day <= 31 && year >= 2000 && year <= 2100) {
+      const d = new Date(year, month, day, hh, mm, ss);
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+  }
+
+  // 3. DD/MM/YYYY or DD-MM-YYYY with optional HH:MM(:SS)
+  const dmy = clean.match(
+    /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
+  );
+  if (dmy) {
+    const day = Number.parseInt(dmy[1], 10);
+    const month = Number.parseInt(dmy[2], 10) - 1;
+    const year = Number.parseInt(dmy[3], 10);
+    const hh = dmy[4] ? Number.parseInt(dmy[4], 10) : 23;
+    const mm = dmy[5] ? Number.parseInt(dmy[5], 10) : 59;
+    const ss = dmy[6] ? Number.parseInt(dmy[6], 10) : 59;
+    if (month >= 0 && month <= 11 && day >= 1 && day <= 31 && year >= 2000 && year <= 2100) {
+      const d = new Date(year, month, day, hh, mm, ss);
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+  }
+
+  // 4. Full ISO-8601 (with timezone offset or Z)
+  if (/^\d{4}-\d{2}-\d{2}T/.test(clean)) {
+    const parsed = new Date(clean);
+    if (!Number.isNaN(parsed.getTime()) && parsed.getFullYear() >= 2000) {
+      return parsed;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Canonical sortable timestamp stored in Firestore `portalProfiles.endTime`: "YYYY-MM-DD HH:mm:ss"
+ */
+export function formatExpiryTimestamp(date: Date): string {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(
     date.getHours()
-  )}:${pad(date.getMinutes())}`;
+  )}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
 }
 
 /**
- * Computes the expected package expiry timestamp string (`YYYY-MM-DD HH:MM`) from `startDate`
- * plus the package validity duration (falls back to `fallbackDays` if validity is empty/unparsed).
+ * Clean human-friendly expiry date string for Arabic/RTL cards: "YYYY/MM/DD"
  */
-export function computeEndTimeFromValidity(
-  validity: string | undefined | null,
-  startDate: Date = new Date(),
-  fallbackDays = 30
-): string {
-  const sec = parseMikrotikValidityToSeconds(validity);
-  const lower = String(validity || '').trim().toLowerCase();
-  if (sec <= 0 && (lower === 'unlimited' || lower === 'غير محدود')) {
-    return '';
-  }
-  const effectiveSec = sec > 0 ? sec : fallbackDays > 0 ? fallbackDays * 86400 : 0;
-  if (effectiveSec <= 0) return '';
-  return formatDateTimeYmdHm(new Date(startDate.getTime() + effectiveSec * 1000));
-}
-
-export interface FormattedPackageExpiry {
-  hasDate: boolean;
-  dateLabel: string;
-  remainingLabel: string;
-  tone: 'ok' | 'warning' | 'expired' | 'neutral';
+export function formatExpiryDateDisplay(date: Date): string {
+  return `${date.getFullYear()}/${pad2(date.getMonth() + 1)}/${pad2(date.getDate())}`;
 }
 
 /**
- * Produces a user-friendly Arabic expiry summary + remaining countdown for the Customer Portal.
+ * Computes a canonical expiry timestamp string from a MikroTik/Arabic duration and base timestamp.
  */
-export function formatPackageExpiryArabic(
-  endTime: string | undefined | null,
-  validity?: string | null,
-  now: Date = new Date()
-): FormattedPackageExpiry {
-  const raw = String(endTime || '').trim();
-  const lower = raw.toLowerCase();
+export function computeEndTimeFromDuration(
+  durationRaw: string | undefined | null,
+  fromMs: number = Date.now()
+): string | null {
+  const durMs = parseMikrotikDurationMs(durationRaw);
+  if (!durMs || durMs <= 0) return null;
+  const target = new Date(fromMs + durMs);
+  if (Number.isNaN(target.getTime())) return null;
+  return formatExpiryTimestamp(target);
+}
 
-  if (lower === 'not-yet-running') {
-    const valAr = formatPackageValidityArabic(validity);
+/**
+ * Selects the best RouterOS v7 `/user-manager/user-profile` assignment per username
+ * (case-insensitive), prioritizing active/running profiles with a valid end-time
+ * over older `used` or `expired` profile history rows.
+ */
+export function selectBestV7UserProfiles<
+  T extends { user: string; profile: string; state?: string; endTime?: string }
+>(rows: T[]): Map<string, T> {
+  const scoreRow = (row: T): number => {
+    const st = String(row.state || '').trim().toLowerCase();
+    const hasDate = Boolean(parseMikrotikDate(row.endTime));
+    const isUnlimited = isUnlimitedExpiryLiteral(row.endTime);
+
+    let score = 0;
+    if (st === 'running-active') score += 100;
+    else if (st === 'running' || st === 'active') score += 80;
+    else if (st === 'waiting') score += 50;
+    else if (st.includes('used') || st.includes('expired')) score += 10;
+    else score += 30;
+
+    if (hasDate) score += 20;
+    else if (isUnlimited) score += 5;
+    return score;
+  };
+
+  const map = new Map<string, T>();
+  for (const row of rows) {
+    const key = String(row.user || '').trim().toLowerCase();
+    if (!key || !String(row.profile || '').trim()) continue;
+    const prev = map.get(key);
+    if (!prev) {
+      map.set(key, row);
+      continue;
+    }
+    const prevScore = scoreRow(prev);
+    const nextScore = scoreRow(row);
+    if (nextScore > prevScore) {
+      map.set(key, row);
+    } else if (nextScore === prevScore) {
+      const prevDate = parseMikrotikDate(prev.endTime);
+      const nextDate = parseMikrotikDate(row.endTime);
+      if (nextDate && (!prevDate || nextDate.getTime() >= prevDate.getTime())) {
+        map.set(key, row);
+      }
+    }
+  }
+  return map;
+}
+
+/**
+ * Unified MikroTik RouterOS v6 & v7 `endTime` extractor.
+ * Checks direct date fields, v6 remaining-time fields (`actual-profile-left`, `left-time`),
+ * and `start-time` + `validity` fallback.
+ */
+export function resolveMikrotikUserEndTime(input: {
+  userRow: Record<string, unknown>;
+  v7UserProfile?: { endTime?: string; startTime?: string; state?: string } | null;
+  profileValidity?: string;
+  nowMs?: number;
+}): string {
+  const nowMs = input.nowMs ?? Date.now();
+  const u = input.userRow || {};
+  const str = (key: string): string => String(u[key] ?? '').trim();
+
+  // 1. Direct expiry date fields across RouterOS v7 and v6
+  const directCandidates = [
+    String(input.v7UserProfile?.endTime ?? '').trim(),
+    str('actual-profile-end-time'),
+    str('active-profile-end-time'),
+    str('profile-end-time'),
+    str('till-time'),
+    str('end-time'),
+    str('valid-until'),
+    str('valid-till'),
+    str('expires-at'),
+  ].filter(Boolean);
+
+  let sawUnlimited = false;
+  for (const cand of directCandidates) {
+    if (isUnlimitedExpiryLiteral(cand)) {
+      sawUnlimited = true;
+      continue;
+    }
+    const parsed = parseMikrotikDate(cand);
+    if (parsed) {
+      return formatExpiryTimestamp(parsed);
+    }
+  }
+
+  // 2. RouterOS v6 remaining-time fields (e.g., actual-profile-left="18d12h30m", left-time="2w4d")
+  const leftCandidates = [
+    str('actual-profile-left'),
+    str('profile-left'),
+    str('left-time'),
+    str('time-left'),
+  ].filter(Boolean);
+
+  for (const left of leftCandidates) {
+    const computed = computeEndTimeFromDuration(left, nowMs);
+    if (computed) return computed;
+  }
+
+  // 3. Start-time + profile validity fallback (works on v6 & v7 when start-time is recorded)
+  const startCandidates = [
+    String(input.v7UserProfile?.startTime ?? '').trim(),
+    str('actual-profile-start-time'),
+    str('start-time'),
+    str('first-login'),
+  ].filter(Boolean);
+
+  const validityMs = parseMikrotikDurationMs(input.profileValidity);
+  if (validityMs && validityMs > 0) {
+    for (const sc of startCandidates) {
+      const startDate = parseMikrotikDate(sc);
+      if (startDate) {
+        return formatExpiryTimestamp(new Date(startDate.getTime() + validityMs));
+      }
+    }
+  }
+
+  if (sawUnlimited) return 'unlimited';
+  return '';
+}
+
+export type PackageExpiryStatus =
+  | 'active'
+  | 'expiring_soon'
+  | 'expires_today'
+  | 'expired'
+  | 'unlimited'
+  | 'unknown';
+
+export interface PackageExpiryInfo {
+  status: PackageExpiryStatus;
+  date: Date | null;
+  formattedDate: string;
+  daysRemaining: number | null;
+  headline: string;
+  isEstimated: boolean;
+  source: 'mikrotik' | 'estimated_renewal' | 'unlimited' | 'none';
+  tone: 'emerald' | 'amber' | 'rose' | 'sky' | 'slate';
+}
+
+export function formatArabicRemainingDays(days: number): string {
+  if (days <= 0) return 'تنتهي اليوم';
+  if (days === 1) return 'باقي يوم واحد';
+  if (days === 2) return 'باقي يومان';
+  if (days >= 3 && days <= 10) return `باقي ${days} أيام`;
+  return `باقي ${days} يوم`;
+}
+
+export function formatArabicExpiredDays(daysAgo: number): string {
+  if (daysAgo <= 0) return 'منتهية اليوم';
+  if (daysAgo === 1) return 'منتهية منذ يوم';
+  if (daysAgo === 2) return 'منتهية منذ يومين';
+  if (daysAgo >= 3 && daysAgo <= 10) return `منتهية منذ ${daysAgo} أيام`;
+  return `منتهية منذ ${daysAgo} يوم`;
+}
+
+/**
+ * Evaluates live remaining days & formatted expiry date for display in Customer & Admin UI.
+ * Prefers real `endTime` from MikroTik; falls back to `renewedAt + validity` if `endTime` is blank.
+ */
+export function evaluatePackageExpiry(input: {
+  endTime?: string | null;
+  validity?: string | null;
+  renewedAt?: string | null;
+  nowMs?: number;
+}): PackageExpiryInfo {
+  const nowMs = input.nowMs ?? Date.now();
+  const rawEnd = String(input.endTime ?? '').trim();
+
+  if (isUnlimitedExpiryLiteral(rawEnd)) {
     return {
-      hasDate: false,
-      dateLabel: 'يبدأ عند أول اتصال',
-      remainingLabel: valAr ? `المدة: ${valAr}` : 'بانتظار أول دخول',
-      tone: 'neutral',
+      status: 'unlimited',
+      date: null,
+      formattedDate: 'غير محددة المدة',
+      daysRemaining: null,
+      headline: 'باقة مفتوحة المدة',
+      isEstimated: false,
+      source: 'unlimited',
+      tone: 'sky',
     };
   }
-  if (lower === 'unlimited') {
-    return {
-      hasDate: false,
-      dateLabel: 'مفتوحة (بدون تاريخ انتهاء)',
-      remainingLabel: '',
-      tone: 'ok',
-    };
+
+  let resolvedDate = parseMikrotikDate(rawEnd);
+  let isEstimated = false;
+  let source: PackageExpiryInfo['source'] = resolvedDate ? 'mikrotik' : 'none';
+
+  // Fallback: compute from renewal date + package validity if MikroTik did not provide endTime
+  if (!resolvedDate && input.renewedAt) {
+    const renewedDate = parseMikrotikDate(input.renewedAt) || new Date(input.renewedAt);
+    const validRenew = renewedDate && !Number.isNaN(renewedDate.getTime());
+    const validityMs = parseMikrotikDurationMs(input.validity || '30d');
+    if (validRenew && validityMs && validityMs > 0) {
+      resolvedDate = new Date(renewedDate.getTime() + validityMs);
+      isEstimated = true;
+      source = 'estimated_renewal';
+    }
   }
 
-  const parsed = parseRouterOsDate(raw);
-  if (parsed) {
-    const dateLabel = formatDateTimeYmdHm(parsed);
-    const diffMs = parsed.getTime() - now.getTime();
-    if (diffMs <= 0) {
-      const agoDays = Math.floor(Math.abs(diffMs) / 86400_000);
+  if (!resolvedDate) {
+    if (isUnlimitedExpiryLiteral(input.validity)) {
       return {
-        hasDate: true,
-        dateLabel,
-        remainingLabel:
-          agoDays === 0
-            ? 'انتهت اليوم'
-            : agoDays === 1
-              ? 'منتهية منذ يوم'
-              : `منتهية منذ ${agoDays} يوم`,
-        tone: 'expired',
+        status: 'unlimited',
+        date: null,
+        formattedDate: 'غير محددة المدة',
+        daysRemaining: null,
+        headline: 'باقة مفتوحة المدة',
+        isEstimated: false,
+        source: 'unlimited',
+        tone: 'sky',
       };
     }
-
-    const totalHours = Math.ceil(diffMs / 3600_000);
-    const daysLeft = Math.floor(diffMs / 86400_000);
-    const hoursLeft = Math.floor((diffMs % 86400_000) / 3600_000);
-
-    let remainingLabel: string;
-    if (daysLeft >= 1) {
-      if (daysLeft === 1) remainingLabel = hoursLeft > 0 ? `متبقي يوم و ${hoursLeft} س` : 'متبقي يوم واحد';
-      else if (daysLeft === 2) remainingLabel = 'متبقي يومان';
-      else if (daysLeft <= 10) remainingLabel = `متبقي ${daysLeft} أيام`;
-      else remainingLabel = `متبقي ${daysLeft} يوم`;
-    } else {
-      remainingLabel = totalHours <= 1 ? 'متبقي أقل من ساعة' : `متبقي ${totalHours} ساعة`;
-    }
-
-    const tone: FormattedPackageExpiry['tone'] = daysLeft <= 3 ? 'warning' : 'ok';
     return {
-      hasDate: true,
-      dateLabel,
-      remainingLabel,
-      tone,
+      status: 'unknown',
+      date: null,
+      formattedDate: 'غير محدد',
+      daysRemaining: null,
+      headline: 'غير محدد',
+      isEstimated: false,
+      source: 'none',
+      tone: 'slate',
     };
   }
 
-  // Raw non-empty non-date string (e.g. custom admin text)
-  if (raw && raw !== 'غير محدد') {
+  const diffMs = resolvedDate.getTime() - nowMs;
+  const formattedDate = formatExpiryDateDisplay(resolvedDate);
+
+  if (diffMs < 0) {
+    const daysAgo = Math.floor(Math.abs(diffMs) / MS_PER_DAY);
     return {
-      hasDate: true,
-      dateLabel: raw,
-      remainingLabel: '',
-      tone: 'neutral',
+      status: 'expired',
+      date: resolvedDate,
+      formattedDate,
+      daysRemaining: -Math.max(0, daysAgo),
+      headline: formatArabicExpiredDays(daysAgo),
+      isEstimated,
+      source,
+      tone: 'rose',
     };
   }
 
-  // No exact endTime -> fall back gracefully to package validity duration
-  const valAr = formatPackageValidityArabic(validity);
-  if (valAr && valAr !== 'غير محدود') {
+  // Compare local calendar dates so "tomorrow at 10:00" isn't confused with "today"
+  const nowDate = new Date(nowMs);
+  const startOfToday = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate()
+  ).getTime();
+  const startOfExpiryDay = new Date(
+    resolvedDate.getFullYear(),
+    resolvedDate.getMonth(),
+    resolvedDate.getDate()
+  ).getTime();
+  const calendarDaysDiff = Math.round((startOfExpiryDay - startOfToday) / MS_PER_DAY);
+
+  if (calendarDaysDiff <= 0) {
     return {
-      hasDate: false,
-      dateLabel: `مدة الباقة: ${valAr}`,
-      remainingLabel: 'يتحدث التاريخ تلقائياً عند التجديد',
-      tone: 'neutral',
+      status: 'expires_today',
+      date: resolvedDate,
+      formattedDate,
+      daysRemaining: 0,
+      headline: 'تنتهي اليوم',
+      isEstimated,
+      source,
+      tone: 'amber',
     };
   }
+
+  const isSoon = calendarDaysDiff <= 5;
   return {
-    hasDate: false,
-    dateLabel: 'غير محدد',
-    remainingLabel: '',
-    tone: 'neutral',
+    status: isSoon ? 'expiring_soon' : 'active',
+    date: resolvedDate,
+    formattedDate,
+    daysRemaining: calendarDaysDiff,
+    headline: formatArabicRemainingDays(calendarDaysDiff),
+    isEstimated,
+    source,
+    tone: isSoon ? 'amber' : 'emerald',
   };
 }

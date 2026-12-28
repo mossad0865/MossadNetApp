@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Calendar,
   Check,
   CloudUpload,
   Copy,
@@ -37,6 +38,7 @@ import {
   sanitizePortalUrl,
 } from '../lib/customerPortal';
 import {
+  extractPackagesFromPortalProfiles,
   mergeMikrotikProfilesIntoCatalog,
   resolveVisiblePortalPassword,
 } from '../lib/portalCatalogAndPassword';
@@ -45,6 +47,7 @@ import {
   pullUserManagerSnapshot,
   pushSubscribersToMikrotikUserManager,
 } from '../lib/usermanSync';
+import { evaluatePackageExpiry } from '../lib/packageExpiry';
 import { buildExpiryReminderMessage, buildWhatsAppUrl } from '../lib/whatsappTemplates';
 import { parsePriceEgp } from '../lib/wispBilling';
 import type {
@@ -54,7 +57,6 @@ import type {
   PortalProfile,
 } from '../types/netwatch';
 import { formatBytes } from '../utils/metrics';
-import { formatPackageExpiryArabic, formatPackageValidityArabic } from '../lib/packageExpiry';
 import { AutoSyncControlCard } from './AutoSyncControlCard';
 
 function safeCustomerId(seed: string): string {
@@ -68,6 +70,7 @@ export const CustomerPortalAdminPage: React.FC = () => {
     adminVault,
     portalConfig,
     portalPackages,
+    portalCatalogCloudSynced,
     portalProfiles,
     cloudPortalSyncedCount,
     lastCloudSyncError,
@@ -91,6 +94,17 @@ export const CustomerPortalAdminPage: React.FC = () => {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [revealedPassKeys, setRevealedPassKeys] = useState<Record<string, boolean>>({});
   const [resettingKey, setResettingKey] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const syncClock = () => setNowMs(Date.now());
+    const id = window.setInterval(syncClock, 60_000);
+    window.addEventListener('focus', syncClock);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('focus', syncClock);
+    };
+  }, []);
 
   // Package Catalog state
   const [catalogDraft, setCatalogDraft] = useState<PortalPackageOption[]>(portalPackages);
@@ -216,7 +230,9 @@ export const CustomerPortalAdminPage: React.FC = () => {
     showToast(
       res.cloudSynced
         ? 'تم تحديث ظهور الباقة في بوابة العملاء سحابياً.'
-        : 'تم تحديث ظهور الباقة في الكتالوج.'
+        : res.cloudError
+          ? `تم التحديث محلياً فقط — تعذر النشر في Firebase: ${res.cloudError}`
+          : 'تم تحديث ظهور الباقة محلياً.'
     );
   };
 
@@ -227,8 +243,49 @@ export const CustomerPortalAdminPage: React.FC = () => {
     showToast(
       res.cloudSynced
         ? 'تم حذف الباقة وتحديث بوابة العملاء سحابياً.'
-        : 'تم حذف الباقة من الكتالوج.'
+        : res.cloudError
+          ? `تم الحذف محلياً فقط — تعذر التحديث في Firebase: ${res.cloudError}`
+          : 'تم حذف الباقة من الكتالوج.'
     );
+  };
+
+  const handlePublishCatalogNow = async () => {
+    setSavingCatalog(true);
+    try {
+      const res = await savePortalPackages(catalogDraft);
+      showToast(
+        res.cloudSynced
+          ? `تم نشر كتالوج الباقات (${catalogDraft.length} باقة) في Firebase بنجاح — يظهر الآن للعملاء.`
+          : res.cloudError || 'تعذر نشر الباقات في Firebase — تأكد من الاتصال بالإنترنت.'
+      );
+    } finally {
+      setSavingCatalog(false);
+    }
+  };
+
+  const handleExtractPackagesFromProfiles = async () => {
+    const { packages: extracted, added } = extractPackagesFromPortalProfiles(
+      portalProfiles,
+      catalogDraft
+    );
+    if (added === 0 && extracted.length === 0) {
+      showToast('لم يتم العثور على أسماء باقات في ملفات المشتركين الحالية.');
+      return;
+    }
+    setCatalogDraft(extracted);
+    setSavingCatalog(true);
+    try {
+      const res = await savePortalPackages(extracted);
+      showToast(
+        res.cloudSynced
+          ? `تم استخراج ${added} باقة من المشتركين ونشر الكتالوج (${extracted.length} باقة) في Firebase — يمكنك الآن تعديل أسعارها.`
+          : res.cloudError
+            ? `تم استخراج ${added} باقة محلياً لكن تعذر النشر في Firebase: ${res.cloudError}`
+            : `تم استخراج ${added} باقة محلياً بنجاح.`
+      );
+    } finally {
+      setSavingCatalog(false);
+    }
   };
 
   const handleImportPackagesFromUserMan = async () => {
@@ -238,7 +295,7 @@ export const CustomerPortalAdminPage: React.FC = () => {
       if (mode !== 'demo') {
         const pull = await pullUserManagerSnapshot(adminVault, cfg, { timeoutMs: 14_000 });
         if (!pull.ok || !pull.snapshot) {
-          showToast(pull.error || 'تعذر الاتصال باليوزر مانجر لسحب الباقات — يمكنك إضافتها يدوياً.');
+          showToast(pull.error || 'تعذر الاتصال باليوزر مانجر لسحب الباقات — يمكنك استخراجها من المشتركين أو إضافتها يدوياً.');
           return;
         }
         umProfiles = pull.snapshot.profiles;
@@ -253,7 +310,9 @@ export const CustomerPortalAdminPage: React.FC = () => {
       showToast(
         res.cloudSynced
           ? `تم استيراد ومزامنة ${merged.length} باقة (${added} جديدة) من اليوزر مانجر ونشرها للعملاء في Firebase.`
-          : `تم استيراد ${merged.length} باقة (${added} جديدة) من اليوزر مانجر بنجاح.`
+          : res.cloudError
+            ? `تم استيراد ${merged.length} باقة محلياً فقط — تعذر النشر في Firebase: ${res.cloudError}`
+            : `تم استيراد ${merged.length} باقة (${added} جديدة) من اليوزر مانجر.`
       );
     } finally {
       setImportingCatalog(false);
@@ -915,10 +974,33 @@ export const CustomerPortalAdminPage: React.FC = () => {
               كتالوج الباقات المتاحة للعملاء ({catalogDraft.length})
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              تظهر هذه الباقات وأسعارها للعميل في تبويب «الباقات والتجديد» ليختار باقته بضغطة واحدة، وعند موافقتك تُفعّل تلقائياً على الميكروتيك
+              تُستورد الباقات تلقائياً عند مزامنة اليوزر مانجر مع الحفاظ على أسعارك وتعديلاتك اليدوية، وتظهر فوراً في تبويب «الباقات والتجديد» للعميل.
             </p>
+            <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]">
+              {portalCatalogCloudSynced ? (
+                <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                  ✓ منشور سحابياً في Firebase · يظهر الآن على هواتف العملاء
+                </span>
+              ) : (
+                <span className="text-amber-600 dark:text-amber-400 font-semibold">
+                  ! لم يُنشر في Firebase بعد — اضغط «نشر في Firebase» لإظهار الباقات للعملاء
+                </span>
+              )}
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {!portalCatalogCloudSynced && catalogDraft.length > 0 && (
+              <button
+                type="button"
+                data-testid="publish-catalog-cloud-btn"
+                disabled={savingCatalog || importingCatalog}
+                onClick={handlePublishCatalogNow}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 disabled:opacity-50 text-xs font-semibold cursor-pointer"
+              >
+                <CloudUpload className="w-3.5 h-3.5" />
+                {savingCatalog ? 'جاري النشر...' : 'نشر في Firebase'}
+              </button>
+            )}
             <button
               type="button"
               data-testid="import-userman-packages-btn"
@@ -942,13 +1024,27 @@ export const CustomerPortalAdminPage: React.FC = () => {
         </div>
 
         {catalogDraft.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-6 text-center space-y-2">
-            <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-              لم تتم إضافة باقات في كتالوج العملاء بعد
-            </p>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              اضغط «استيراد الباقات من اليوزر مانجر» لسحب باقاتك تلقائياً ثم اضبط أسعارها، أو أضف باقة يدوياً.
-            </p>
+          <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-6 text-center space-y-3">
+            <div className="space-y-1">
+              <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                لم تتم إضافة باقات في كتالوج العملاء بعد
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                اضغط «استيراد الباقات من اليوزر مانجر» لسحب باقاتك تلقائياً ثم اضبط أسعارها، أو أضف باقة يدوياً.
+              </p>
+            </div>
+            {portalProfiles.length > 0 && (
+              <button
+                type="button"
+                data-testid="extract-packages-from-profiles-btn"
+                disabled={savingCatalog}
+                onClick={handleExtractPackagesFromProfiles}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 disabled:opacity-50 text-xs font-semibold cursor-pointer"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                استخراج الباقات تلقائياً من المشتركين الحاليين ({portalProfiles.length})
+              </button>
+            )}
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -1080,6 +1176,11 @@ export const CustomerPortalAdminPage: React.FC = () => {
                   const totalUsed = p.downloadUsed + p.uploadUsed;
                   const visiblePass = resolveVisiblePortalPassword(p, cfg);
                   const isPassShown = Boolean(revealedPassKeys[p.accessKey]);
+                  const exp = evaluatePackageExpiry({
+                    endTime: p.endTime,
+                    validity: p.validity,
+                    nowMs,
+                  });
                   return (
                     <tr key={p.accessKey} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                       <td className="py-3 px-4">
@@ -1140,38 +1241,30 @@ export const CustomerPortalAdminPage: React.FC = () => {
                             {p.rateLimit}
                           </div>
                         )}
-                        {(() => {
-                          const catalogPkg = portalPackages.find(
-                            (pkg) =>
-                              pkg.profileName.trim().toLowerCase() ===
-                              (p.profile || '').trim().toLowerCase()
-                          );
-                          const effectiveValidity = p.validity || catalogPkg?.validityLabel;
-                          const expiryInfo = formatPackageExpiryArabic(p.endTime, effectiveValidity);
-                          const validityLabel = formatPackageValidityArabic(effectiveValidity);
-                          if (expiryInfo.hasDate) {
-                            const toneClass =
-                              expiryInfo.tone === 'expired'
-                                ? 'text-rose-600 dark:text-rose-400 font-semibold'
-                                : expiryInfo.tone === 'warning'
-                                  ? 'text-amber-600 dark:text-amber-400 font-semibold'
-                                  : 'text-emerald-600 dark:text-emerald-400';
-                            return (
-                              <div className={`text-[11px] mt-0.5 ${toneClass}`}>
-                                ينتهي: {expiryInfo.dateLabel}
-                                {expiryInfo.remainingLabel ? ` (${expiryInfo.remainingLabel})` : ''}
-                              </div>
-                            );
-                          }
-                          if (validityLabel) {
-                            return (
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                                مدة الباقة: {validityLabel}
-                              </div>
-                            );
-                          }
-                          return null;
-                        })()}
+                        {exp.status !== 'unknown' && (
+                          <div
+                            className={`mt-1 inline-flex flex-wrap items-center gap-1 text-[11px] font-semibold ${
+                              exp.tone === 'emerald'
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : exp.tone === 'amber'
+                                  ? 'text-amber-700 dark:text-amber-400'
+                                  : exp.tone === 'rose'
+                                    ? 'text-rose-700 dark:text-rose-400'
+                                    : 'text-sky-700 dark:text-sky-400'
+                            }`}
+                          >
+                            <Calendar className="w-3 h-3 shrink-0" />
+                            <span>{exp.headline}</span>
+                            {exp.status !== 'unlimited' && (
+                              <>
+                                <span className="text-slate-400 font-normal">·</span>
+                                <span className="font-mono-num" dir="ltr">
+                                  {exp.formattedDate}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 font-mono-num" dir="ltr">
                         <div className="font-semibold text-slate-800 dark:text-slate-200">
@@ -1227,7 +1320,10 @@ export const CustomerPortalAdminPage: React.FC = () => {
                                 wispName: cfg.wispName,
                                 customerName: p.fullName,
                                 packageName: p.profile,
-                                endTime: p.endTime,
+                                endTime:
+                                  exp.status !== 'unknown' && exp.status !== 'unlimited'
+                                    ? exp.formattedDate
+                                    : p.endTime,
                                 amountEgp: parsePriceEgp(p.price),
                                 vodafoneCash: cfg.vodafoneCashNumber,
                                 instapay: cfg.instapayHandle,

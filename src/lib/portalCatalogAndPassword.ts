@@ -201,6 +201,74 @@ export function mergeMikrotikProfilesIntoCatalog(
 }
 
 /**
+ * Extracts unique packages from existing synced customer PortalProfiles and merges them
+ * into the admin's package catalog without overwriting existing manual pricing or settings.
+ * Useful when the router is currently unreachable on LAN but subscribers are already synced.
+ */
+export function extractPackagesFromPortalProfiles(
+  profiles: PortalProfile[],
+  existingPackages: PortalPackageOption[]
+): { packages: PortalPackageOption[]; added: number } {
+  const cleanExisting = sanitizePortalPackages(existingPackages);
+  const byProfileLower = new Map<string, PortalPackageOption>();
+  for (const pkg of cleanExisting) {
+    byProfileLower.set(pkg.profileName.trim().toLowerCase(), { ...pkg });
+  }
+
+  let added = 0;
+  let nextSort = cleanExisting.length + 1;
+
+  for (const prof of profiles) {
+    const pName = String(prof.profile || '').trim().slice(0, 80);
+    if (!pName) continue;
+    const key = pName.toLowerCase();
+    if (byProfileLower.has(key)) continue;
+
+    const rawPriceText = normalizeArabicDigits(String(prof.price ?? '')).replace(/[^\d.]/g, '');
+    const parsedPrice = Number.parseFloat(rawPriceText);
+    const priceEgp =
+      Number.isFinite(parsedPrice) && parsedPrice > 0
+        ? Math.min(1_000_000, Math.round(parsedPrice))
+        : 0;
+
+    const speedLabel = String(prof.rateLimit || '').trim().slice(0, 48) || 'حسب الباقة';
+    const quotaLabel = formatQuotaLabel(prof.transferLimit);
+    const validityLabel = String(prof.validity || '30 يوم').trim().slice(0, 48) || '30 يوم';
+
+    byProfileLower.set(key, {
+      id: makePkgId(pName, nextSort),
+      profileName: pName,
+      displayName: pName,
+      priceEgp,
+      speedLabel,
+      quotaLabel,
+      validityLabel,
+      enabled: true,
+      sortOrder: nextSort++,
+    });
+    added += 1;
+  }
+
+  return {
+    packages: sanitizePortalPackages(Array.from(byProfileLower.values())),
+    added,
+  };
+}
+
+/**
+ * Determines whether an automatic User Manager catalog merge needs a Firestore write.
+ * Avoids redundant writes when nothing changed and the catalog is already synced to cloud.
+ */
+export function shouldPublishCatalogAfterMerge(
+  mergeResult: { packages: PortalPackageOption[]; added: number; updated: number },
+  hasCloudCatalog: boolean
+): boolean {
+  if (mergeResult.added > 0 || mergeResult.updated > 0) return true;
+  if (!hasCloudCatalog && mergeResult.packages.length > 0) return true;
+  return false;
+}
+
+/**
  * Builds the safe public-read `/portalCatalog/main` Firestore payload from PortalConfig + packages.
  * Explicitly excludes sensitive admin fields (`defaultFixedPassword`, `routerHost`, `usermanUrl`).
  */

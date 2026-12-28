@@ -53,11 +53,8 @@ import {
   type CustomerAutoRefreshPref,
   type CustomerRefreshIntervalSec,
 } from '../lib/customerSync';
+import { evaluatePackageExpiry } from '../lib/packageExpiry';
 import { parsePriceEgp } from '../lib/wispBilling';
-import {
-  formatPackageExpiryArabic,
-  formatPackageValidityArabic,
-} from '../lib/packageExpiry';
 import {
   PAYMENT_METHOD_LABELS,
   TICKET_CATEGORY_LABELS,
@@ -82,7 +79,10 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
     customerControlOrder,
     portalConfig,
     publicPortalCatalog,
+    portalCatalogLoading,
+    portalCatalogError,
     requestCustomerRefresh,
+    refreshPublicPortalCatalog,
     requestCustomerPackageToggle,
     changeCustomerPortalPassword,
     logout,
@@ -123,6 +123,7 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
   const [toggleNote, setToggleNote] = useState<string | null>(null);
 
   // Renewal catalog & form state
+  const renewalFormRef = useRef<HTMLFormElement | null>(null);
   const [selectedPkgId, setSelectedPkgId] = useState<string | null>(null);
   const [renewProfile, setRenewProfile] = useState('');
   const [renewAmount, setRenewAmount] = useState('');
@@ -131,6 +132,7 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
   const [renewNote, setRenewNote] = useState('');
   const [renewBusy, setRenewBusy] = useState(false);
   const [renewFeedback, setRenewFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [catalogStatusNote, setCatalogStatusNote] = useState<string | null>(null);
 
   // Support ticket state
   const [ticketOpen, setTicketOpen] = useState(false);
@@ -167,6 +169,62 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
   const instapayHandle = publicPortalCatalog.instapayHandle || portalConfig.instapayHandle || '';
   const fawryCode = publicPortalCatalog.fawryCode || portalConfig.fawryCode || '';
 
+  // Live clock tick (60s + focus/visibility) so remaining days updates automatically across midnight
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    const syncClock = () => setNowMs(Date.now());
+    const id = window.setInterval(syncClock, 60_000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') syncClock();
+    };
+    window.addEventListener('focus', syncClock);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('focus', syncClock);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
+
+  const expiryInfo = useMemo(
+    () =>
+      evaluatePackageExpiry({
+        endTime: customerProfile?.endTime,
+        validity: customerProfile?.validity,
+        renewedAt:
+          customerRenewalRequest?.status === 'approved'
+            ? customerRenewalRequest.reviewedAt || customerRenewalRequest.createdAt
+            : undefined,
+        nowMs,
+      }),
+    [
+      customerProfile?.endTime,
+      customerProfile?.validity,
+      customerRenewalRequest?.status,
+      customerRenewalRequest?.reviewedAt,
+      customerRenewalRequest?.createdAt,
+      nowMs,
+    ]
+  );
+
+  const expiryToneText =
+    expiryInfo.tone === 'emerald'
+      ? 'text-emerald-700 dark:text-emerald-400'
+      : expiryInfo.tone === 'amber'
+        ? 'text-amber-700 dark:text-amber-400'
+        : expiryInfo.tone === 'rose'
+          ? 'text-rose-700 dark:text-rose-400'
+          : expiryInfo.tone === 'sky'
+            ? 'text-sky-700 dark:text-sky-400'
+            : 'text-slate-600 dark:text-slate-400';
+
+  const expiryCardClasses =
+    expiryInfo.status === 'expired'
+      ? 'border-rose-300/80 dark:border-rose-500/40 bg-rose-50/40 dark:bg-rose-950/15'
+      : expiryInfo.status === 'expiring_soon' || expiryInfo.status === 'expires_today'
+        ? 'border-amber-300/80 dark:border-amber-500/40 bg-amber-50/40 dark:bg-amber-950/15'
+        : 'border-slate-200 dark:border-slate-800';
+
   useEffect(() => {
     if (!customerProfile) return;
     setRenewProfile((prev) => prev || customerProfile.profile || 'الباقة الشهرية');
@@ -179,6 +237,33 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
     setRenewProfile(pkg.profileName);
     setRenewAmount(String(pkg.priceEgp));
     setRenewFeedback(null);
+    setCatalogStatusNote(
+      `تم اختيار «${pkg.displayName}» (${pkg.priceEgp} ج.م) — يمكنك تعديل البيانات أو تأكيد الطلب بالأسفل.`
+    );
+    window.setTimeout(() => {
+      renewalFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 60);
+  };
+
+  const handleManualProfileChange = (nextValue: string) => {
+    setRenewProfile(nextValue);
+    const trimmed = nextValue.trim().toLowerCase();
+    const matched = enabledPackages.find(
+      (p) => p.profileName.trim().toLowerCase() === trimmed
+    );
+    setSelectedPkgId(matched ? matched.id : null);
+  };
+
+  const handleRefreshPackagesCatalog = async () => {
+    setCatalogStatusNote(null);
+    const res = await refreshPublicPortalCatalog();
+    if (res.ok) {
+      setCatalogStatusNote(
+        res.count > 0
+          ? `تم تحديث القائمة (${res.count} باقة متاحة الآن).`
+          : 'تم التحقق من السيرفر — لا توجد باقات منشورة حالياً.'
+      );
+    }
   };
 
   const handleSubmitRenewal = async (e: React.FormEvent) => {
@@ -286,6 +371,9 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
         setLiveNote('جاري إرسال أمر التحديث إلى Firebase والميكروتيك...');
       }
       try {
+        if (!silent) {
+          void refreshPublicPortalCatalog();
+        }
         const res = await requestCustomerRefresh({ silent });
         if (res.source === 'mikrotik_lan' || res.source === 'demo') {
           setLiveStatus('live');
@@ -306,7 +394,7 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
         setSecondsLeft(autoRefresh.intervalSec);
       }
     },
-    [customerProfile, requestCustomerRefresh, autoRefresh.intervalSec]
+    [customerProfile, requestCustomerRefresh, refreshPublicPortalCatalog, autoRefresh.intervalSec]
   );
 
   // Reflect real-time refresh order completion pushed from Firebase
@@ -723,49 +811,23 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                       <Clock className="w-3.5 h-3.5 text-slate-400" />
                       آخر تحديث: {formatRelativeArabic(customerProfile.lastSyncedAt)}
                     </span>
-                    {(() => {
-                      const exp = formatPackageExpiryArabic(
-                        customerProfile.endTime,
-                        customerProfile.validity || customerProfile.uptimeLimit
-                      );
-                      if (!exp.hasDate && exp.dateLabel === 'غير محدد') return null;
-                      return (
-                        <span
-                          data-testid="customer-header-expiry"
-                          className={`inline-flex items-center gap-1.5 ${
-                            exp.tone === 'expired'
-                              ? 'text-rose-600 dark:text-rose-400 font-semibold'
-                              : exp.tone === 'warning'
-                                ? 'text-amber-600 dark:text-amber-400 font-semibold'
-                                : ''
-                          }`}
-                        >
-                          <Calendar className="w-3.5 h-3.5 shrink-0" />
-                          <span>{exp.hasDate ? 'الانتهاء:' : ''}</span>
-                          <strong
-                            className="font-mono-num text-slate-700 dark:text-slate-200"
-                            dir={exp.hasDate ? 'ltr' : 'rtl'}
-                          >
-                            {exp.dateLabel}
-                          </strong>
-                          {exp.remainingLabel && (
-                            <span
-                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                                exp.tone === 'expired'
-                                  ? 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
-                                  : exp.tone === 'warning'
-                                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                                    : exp.tone === 'ok'
-                                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                      : 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                              }`}
-                            >
-                              {exp.remainingLabel}
-                            </span>
-                          )}
-                        </span>
-                      );
-                    })()}
+                    {expiryInfo.status !== 'unknown' && (
+                      <span
+                        data-testid="customer-header-expiry"
+                        className={`inline-flex items-center gap-1.5 font-semibold ${expiryToneText}`}
+                      >
+                        <Calendar className="w-3.5 h-3.5 shrink-0" />
+                        <span>{expiryInfo.headline}</span>
+                        {expiryInfo.status !== 'unlimited' && (
+                          <>
+                            <span className="text-slate-400 dark:text-slate-500 font-normal">·</span>
+                            <strong className="font-mono-num" dir="ltr">
+                              {expiryInfo.formattedDate}
+                            </strong>
+                          </>
+                        )}
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -971,91 +1033,54 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                   تجديد أو تغيير الباقة ←
                 </button>
               </div>
-              {(() => {
-                const matchedPkg = enabledPackages.find(
-                  (p) =>
-                    p.profileName.trim().toLowerCase() ===
-                    (customerProfile.profile || '').trim().toLowerCase()
-                );
-                const rawValidity =
-                  customerProfile.validity ||
-                  matchedPkg?.validityLabel ||
-                  customerProfile.uptimeLimit ||
-                  '';
-                const validityArabic = formatPackageValidityArabic(rawValidity);
-                const expiryInfo = formatPackageExpiryArabic(customerProfile.endTime, rawValidity);
-                const effectivePrice =
-                  customerProfile.price && parsePriceEgp(customerProfile.price) > 0
-                    ? `${parsePriceEgp(customerProfile.price)} ج.م`
-                    : matchedPkg && matchedPkg.priceEgp > 0
-                      ? `${matchedPkg.priceEgp} ج.م`
-                      : '—';
-
-                return (
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
-                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3">
-                      <div className="text-slate-500 dark:text-slate-400">الباقة</div>
-                      <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5 truncate">
-                        {matchedPkg?.displayName || customerProfile.profile || 'الباقة الأساسية'}
-                      </div>
-                    </div>
-                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3">
-                      <div className="text-slate-500 dark:text-slate-400">السرعة</div>
-                      <div className="text-sm font-bold font-mono-num text-sky-600 dark:text-sky-400 mt-0.5" dir="ltr">
-                        {customerProfile.rateLimit || matchedPkg?.speedLabel || 'حسب الباقة'}
-                      </div>
-                    </div>
-                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3">
-                      <div className="text-slate-500 dark:text-slate-400">السعر / المدة</div>
-                      <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5">
-                        {effectivePrice}
-                        {validityArabic ? ` · ${validityArabic}` : ''}
-                      </div>
-                    </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3">
+                  <div className="text-slate-500 dark:text-slate-400">الباقة</div>
+                  <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5 truncate">
+                    {customerProfile.profile || 'الباقة الأساسية'}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3">
+                  <div className="text-slate-500 dark:text-slate-400">السرعة</div>
+                  <div className="text-sm font-bold font-mono-num text-sky-600 dark:text-sky-400 mt-0.5" dir="ltr">
+                    {customerProfile.rateLimit || 'حسب الباقة'}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3">
+                  <div className="text-slate-500 dark:text-slate-400">السعر / المدة</div>
+                  <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5">
+                    {customerProfile.price ? `${customerProfile.price} ج.م` : '—'}
+                    {customerProfile.validity ? ` · ${customerProfile.validity}` : ''}
+                  </div>
+                </div>
+                <div className={`rounded-xl border p-3 ${expiryCardClasses}`}>
+                  <div className="text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                    <Calendar className={`w-3.5 h-3.5 shrink-0 ${expiryToneText}`} />
+                    <span>انتهاء الباقة</span>
+                  </div>
+                  <div
+                    data-testid="customer-expiry-remaining"
+                    className={`text-sm font-bold mt-0.5 ${expiryToneText}`}
+                  >
+                    {expiryInfo.headline}
+                  </div>
+                  {expiryInfo.status !== 'unknown' && expiryInfo.status !== 'unlimited' && (
                     <div
-                      data-testid="customer-expiry-card"
-                      className={`rounded-xl border p-3 ${
-                        expiryInfo.tone === 'expired'
-                          ? 'border-rose-300 dark:border-rose-800 bg-rose-50/50 dark:bg-rose-950/25'
-                          : expiryInfo.tone === 'warning'
-                            ? 'border-amber-300 dark:border-amber-800 bg-amber-50/50 dark:bg-amber-950/25'
-                            : 'border-slate-200 dark:border-slate-800'
-                      }`}
+                      data-testid="customer-expiry-date"
+                      className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-1"
                     >
-                      <div className="text-slate-500 dark:text-slate-400">تاريخ الانتهاء</div>
-                      <div
-                        className={`text-sm font-bold mt-0.5 ${
-                          expiryInfo.hasDate ? 'font-mono-num' : ''
-                        } ${
-                          expiryInfo.tone === 'expired'
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : expiryInfo.tone === 'warning'
-                              ? 'text-amber-700 dark:text-amber-300'
-                              : 'text-slate-900 dark:text-white'
-                        }`}
-                        dir={expiryInfo.hasDate ? 'ltr' : 'rtl'}
-                      >
-                        {expiryInfo.dateLabel}
-                      </div>
-                      {expiryInfo.remainingLabel && (
-                        <div
-                          className={`text-[11px] font-semibold mt-0.5 ${
-                            expiryInfo.tone === 'expired'
-                              ? 'text-rose-600 dark:text-rose-300'
-                              : expiryInfo.tone === 'warning'
-                                ? 'text-amber-700 dark:text-amber-300'
-                                : expiryInfo.tone === 'ok'
-                                  ? 'text-emerald-600 dark:text-emerald-400'
-                                  : 'text-slate-500 dark:text-slate-400'
-                          }`}
-                        >
-                          {expiryInfo.remainingLabel}
-                        </div>
+                      <span className="font-mono-num" dir="ltr">
+                        {expiryInfo.formattedDate}
+                      </span>
+                      {expiryInfo.isEstimated && (
+                        <span className="text-[10px] text-slate-400 dark:text-slate-500">
+                          · محسوب من التجديد
+                        </span>
                       )}
                     </div>
-                  </div>
-                );
-              })()}
+                  )}
+                </div>
+              </div>
             </section>
           </div>
         )}
@@ -1210,6 +1235,52 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
         {/* ==================== TAB 3: PACKAGES CATALOG & RENEWAL ==================== */}
         {activeTab === 'packages' && (
           <div data-testid="customer-panel-packages" className="space-y-5">
+            {/* Live Current Package & Expiry Strip */}
+            <section
+              data-testid="customer-packages-expiry-banner"
+              className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 shadow-xs"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center shrink-0">
+                  <Calendar className={`w-4 h-4 ${expiryToneText}`} />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                    باقتك الحالية:{' '}
+                    <strong className="text-slate-800 dark:text-slate-200">
+                      {customerProfile.profile || 'الباقة الأساسية'}
+                    </strong>
+                  </div>
+                  <div
+                    className={`text-sm font-bold mt-0.5 flex flex-wrap items-center gap-1.5 ${expiryToneText}`}
+                  >
+                    <span>{expiryInfo.headline}</span>
+                    {expiryInfo.status !== 'unknown' && expiryInfo.status !== 'unlimited' && (
+                      <>
+                        <span className="text-slate-400 dark:text-slate-500 font-normal">·</span>
+                        <span
+                          className="font-mono-num text-xs text-slate-600 dark:text-slate-300"
+                          dir="ltr"
+                        >
+                          {expiryInfo.formattedDate}
+                        </span>
+                      </>
+                    )}
+                    {expiryInfo.isEstimated && (
+                      <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                        (محسوب من التجديد)
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+              {customerProfile.validity && (
+                <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num" dir="ltr">
+                  {customerProfile.validity}
+                </div>
+              )}
+            </section>
+
             {/* Live Status of Latest Renewal Request */}
             {customerRenewalRequest && (
               <section
@@ -1281,20 +1352,75 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
 
             {/* Available Packages Catalog */}
             <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4 shadow-xs">
-              <div>
-                <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                  <Layers className="w-5 h-5 text-emerald-500" />
-                  الباقات المتاحة في الشبكة
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  اختر الباقة المناسبة لك بضغطة واحدة ليتم تعبئة طلب التجديد بسعرها تلقائياً
-                </p>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <Layers className="w-5 h-5 text-emerald-500" />
+                    الباقات المتاحة في الشبكة
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    اضغط على أي باقة لتعبئة نموذج التجديد باسمها وسعرها تلقائياً مع إمكانية التعديل اليدوي
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="customer-refresh-packages-btn"
+                  disabled={portalCatalogLoading}
+                  onClick={handleRefreshPackagesCatalog}
+                  className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${portalCatalogLoading ? 'animate-spin' : ''}`} />
+                  {portalCatalogLoading ? 'جاري التحديث...' : 'تحديث الباقات'}
+                </button>
               </div>
 
-              {enabledPackages.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-5 text-center text-xs text-slate-500 dark:text-slate-400">
-                  يمكنك كتابة اسم الباقة المطلوبة مباشرة في نموذج التجديد بالأسفل (باقتك الحالية:{' '}
-                  <strong>{customerProfile.profile || 'الباقة الشهرية'}</strong>).
+              {portalCatalogError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span>{portalCatalogError}</span>
+                  <button
+                    type="button"
+                    onClick={handleRefreshPackagesCatalog}
+                    className="min-h-[36px] px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold cursor-pointer"
+                  >
+                    إعادة المحاولة
+                  </button>
+                </div>
+              )}
+
+              {catalogStatusNote && !portalCatalogError && (
+                <div
+                  role="status"
+                  className="rounded-xl border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/25 px-3.5 py-2 text-xs text-emerald-800 dark:text-emerald-300"
+                >
+                  {catalogStatusNote}
+                </div>
+              )}
+
+              {portalCatalogLoading && enabledPackages.length === 0 ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {[0, 1, 2].map((idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 p-4 space-y-3 animate-pulse"
+                    >
+                      <div className="h-4 w-2/3 rounded bg-slate-200 dark:bg-slate-800" />
+                      <div className="h-3 w-1/2 rounded bg-slate-200 dark:bg-slate-800" />
+                      <div className="h-9 w-full rounded-lg bg-slate-200 dark:bg-slate-800" />
+                    </div>
+                  ))}
+                </div>
+              ) : enabledPackages.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-5 text-center space-y-2.5 text-xs text-slate-500 dark:text-slate-400">
+                  <p>
+                    لا توجد باقات منشورة في الكتالوج حالياً — يمكنك الضغط على «تحديث الباقات» أو كتابة اسم الباقة المطلوبة مباشرة في نموذج التجديد بالأسفل (باقتك الحالية:{' '}
+                    <strong className="text-slate-700 dark:text-slate-200">
+                      {customerProfile.profile || 'الباقة الشهرية'}
+                    </strong>
+                    ).
+                  </p>
                 </div>
               ) : (
                 <div
@@ -1306,16 +1432,19 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                       customerProfile.profile.trim().toLowerCase() ===
                       pkg.profileName.trim().toLowerCase();
                     const isSelected =
-                      selectedPkgId === pkg.id ||
-                      renewProfile.trim().toLowerCase() === pkg.profileName.trim().toLowerCase();
+                      selectedPkgId !== null
+                        ? selectedPkgId === pkg.id
+                        : renewProfile.trim().toLowerCase() === pkg.profileName.trim().toLowerCase();
+                    const metaParts = [pkg.speedLabel, pkg.quotaLabel, pkg.validityLabel].filter(Boolean);
 
                     return (
                       <button
                         key={pkg.id}
                         type="button"
+                        aria-pressed={isSelected}
                         data-testid={`customer-pkg-card-${pkg.id}`}
                         onClick={() => handleSelectPackage(pkg)}
-                        className={`text-right rounded-2xl border-2 p-4 flex flex-col justify-between gap-3 transition-all cursor-pointer ${
+                        className={`text-right rounded-2xl border-2 p-4 flex flex-col justify-between gap-3 transition-colors cursor-pointer ${
                           isSelected
                             ? 'border-emerald-500 bg-emerald-50/60 dark:bg-emerald-950/25 shadow-xs'
                             : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 hover:border-sky-400 dark:hover:border-sky-600'
@@ -1328,28 +1457,29 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                                 {pkg.displayName}
                               </div>
                               {isCurrent && (
-                                <span className="inline-block mt-1 px-2 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 text-[10px] font-bold">
+                                <div className="mt-0.5 text-[11px] font-semibold text-sky-600 dark:text-sky-400">
                                   باقتك الحالية
-                                </span>
+                                </div>
                               )}
                             </div>
                             <div className="text-left shrink-0">
-                              <span className="text-lg font-extrabold font-mono-num text-emerald-600 dark:text-emerald-400">
+                              <span className="text-lg font-extrabold font-mono-num tabular-nums text-emerald-600 dark:text-emerald-400">
                                 {pkg.priceEgp}
                               </span>
                               <span className="text-[11px] text-slate-500 mr-0.5">ج.م</span>
                             </div>
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
-                            {pkg.speedLabel && (
-                              <span className="font-mono-num font-semibold" dir="ltr">
-                                ⚡ {pkg.speedLabel}
-                              </span>
-                            )}
-                            {pkg.quotaLabel && <span>📦 {pkg.quotaLabel}</span>}
-                            {pkg.validityLabel && <span>⏱ {pkg.validityLabel}</span>}
-                          </div>
+                          {metaParts.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
+                              {metaParts.map((part, idx) => (
+                                <React.Fragment key={`${pkg.id}_m_${idx}`}>
+                                  {idx > 0 && <span aria-hidden="true" className="text-slate-400">·</span>}
+                                  <span className="font-mono-num tabular-nums">{part}</span>
+                                </React.Fragment>
+                              ))}
+                            </div>
+                          )}
 
                           {pkg.description && (
                             <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
@@ -1359,7 +1489,7 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                         </div>
 
                         <div
-                          className={`w-full py-1.5 rounded-lg text-center text-xs font-bold ${
+                          className={`w-full min-h-[40px] flex items-center justify-center rounded-xl text-center text-xs font-bold ${
                             isSelected
                               ? 'bg-emerald-600 text-white'
                               : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
@@ -1466,6 +1596,7 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
 
               {/* Renewal Form */}
               <form
+                ref={renewalFormRef}
                 onSubmit={handleSubmitRenewal}
                 data-testid="customer-renewal-form"
                 className="md:col-span-3 rounded-2xl border border-emerald-200/80 dark:border-emerald-900/60 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-3.5 shadow-xs"
@@ -1495,45 +1626,14 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                     <label htmlFor="cr-profile" className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
                       الباقة المطلوبة
                     </label>
-                    {enabledPackages.length > 0 ? (
-                      <select
-                        id="cr-profile"
-                        required
-                        value={renewProfile}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          const matched = enabledPackages.find((p) => p.profileName === val);
-                          if (matched) {
-                            handleSelectPackage(matched);
-                          } else {
-                            setSelectedPkgId(null);
-                            setRenewProfile(val);
-                          }
-                        }}
-                        className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm"
-                      >
-                        {!enabledPackages.some(
-                          (p) => p.profileName.trim().toLowerCase() === renewProfile.trim().toLowerCase()
-                        ) &&
-                          renewProfile.trim() && (
-                            <option value={renewProfile}>{renewProfile} (باقتك الحالية)</option>
-                          )}
-                        {enabledPackages.map((pkg) => (
-                          <option key={pkg.id} value={pkg.profileName}>
-                            {pkg.displayName} — {pkg.priceEgp} ج.م
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
-                      <input
-                        id="cr-profile"
-                        required
-                        value={renewProfile}
-                        onChange={(e) => setRenewProfile(e.target.value)}
-                        placeholder="اختر من الباقات بالأعلى"
-                        className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm"
-                      />
-                    )}
+                    <input
+                      id="cr-profile"
+                      required
+                      value={renewProfile}
+                      onChange={(e) => handleManualProfileChange(e.target.value)}
+                      placeholder="اختر من الباقات بالأعلى أو اكتب اسم الباقة"
+                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm"
+                    />
                   </div>
                   <div>
                     <label htmlFor="cr-amount" className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
@@ -1545,18 +1645,10 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                       type="number"
                       min={0}
                       dir="ltr"
-                      readOnly={
-                        enabledPackages.length > 0 &&
-                        enabledPackages.some(
-                          (p) =>
-                            p.profileName.trim().toLowerCase() === renewProfile.trim().toLowerCase() &&
-                            p.priceEgp > 0
-                        )
-                      }
                       value={renewAmount}
                       onChange={(e) => setRenewAmount(e.target.value)}
                       placeholder="200"
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm font-mono-num text-left read-only:opacity-80"
+                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm font-mono-num text-left"
                     />
                   </div>
                 </div>

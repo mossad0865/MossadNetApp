@@ -80,7 +80,15 @@ function generateLocalDemoVouchers(
 }
 
 export const UserManagerPage: React.FC = () => {
-  const { portalConfig, portalProfiles, syncPortalProfilesBatch, savePortalProfile, adminVault, saveAdminVault } = useNetWatch();
+  const {
+    portalConfig,
+    portalProfiles,
+    syncPortalProfilesBatch,
+    syncCatalogFromMikrotikProfiles,
+    savePortalProfile,
+    adminVault,
+    saveAdminVault,
+  } = useNetWatch();
 
   // Connection form state (pre-filled automatically from local device vault)
   const [url, setUrl] = useState(
@@ -187,18 +195,28 @@ export const UserManagerPage: React.FC = () => {
         buildPortalProfileFromUserMan(u, snapshot, portalConfig)
       );
       const res = await syncPortalProfilesBatch(profiles);
+      const catRes =
+        snapshot.profiles.length > 0
+          ? await syncCatalogFromMikrotikProfiles(snapshot.profiles)
+          : null;
       const modeDesc =
         portalConfig.defaultPasswordMode === 'fixed'
           ? `بكلمة المرور الموحّدة (${portalConfig.defaultFixedPassword})`
           : 'بنفس اسم المستخدم';
+      const catalogNote =
+        catRes && catRes.total > 0
+          ? catRes.added > 0
+            ? ` وتحديث كتالوج الباقات (+${catRes.added} باقة جديدة)`
+            : ' ومزامنة كتالوج الباقات'
+          : '';
       if (res.cloudSynced) {
         showToast(
-          `تمت مزامنة ورفع ${res.synced} مشترك إلى Firebase وبوابة العملاء ${modeDesc} — يمكن للعملاء الدخول الآن من أي هاتف!`
+          `تمت مزامنة ورفع ${res.synced} مشترك${catalogNote} إلى Firebase وبوابة العملاء ${modeDesc}!`
         );
       } else if (res.cloudError) {
         setErrorMsg(`تم الحفظ محلياً فقط (${res.synced} مشترك) — تعذر الرفع إلى Firebase: ${res.cloudError}`);
       } else {
-        showToast(`تمت مزامنة ${res.synced} مشترك إلى بوابة العملاء ${modeDesc}.`);
+        showToast(`تمت مزامنة ${res.synced} مشترك${catalogNote} إلى بوابة العملاء ${modeDesc}.`);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر مزامنة المشتركين لبوابة العملاء.');

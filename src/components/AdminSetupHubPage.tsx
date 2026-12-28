@@ -67,6 +67,7 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
     lastCloudSyncError,
     savePortalProfile,
     syncPortalProfilesBatch,
+    syncCatalogFromMikrotikProfiles,
     pushAllLocalToFirebase,
   } = useNetWatch();
 
@@ -236,10 +237,13 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
           buildPortalProfileFromUserMan(u, conn.snapshot, portalConfig)
         );
         const res = await syncPortalProfilesBatch(mapped);
+        if (conn.snapshot.profiles.length > 0) {
+          await syncCatalogFromMikrotikProfiles(conn.snapshot.profiles).catch(() => undefined);
+        }
         if (res.cloudSynced) {
           showToast(
             'ok',
-            `تم سحب ${res.synced} عميل مباشرة من الميكروتيك ورفعهم إلى Firebase سحابياً! يمكن للعملاء الدخول الآن من أي هاتف.`
+            `تم سحب ${res.synced} عميل ومزامنة الباقات مباشرة من الميكروتيك ورفعهم إلى Firebase سحابياً! يمكن للعملاء الدخول الآن من أي هاتف.`
           );
         } else {
           showToast(
@@ -278,10 +282,13 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
         buildPortalProfileFromUserMan(u, data.snapshot, portalConfig)
       );
       const synced = await syncPortalProfilesBatch(mapped);
+      if (Array.isArray(data.snapshot?.profiles) && data.snapshot.profiles.length > 0) {
+        await syncCatalogFromMikrotikProfiles(data.snapshot.profiles).catch(() => undefined);
+      }
       if (synced.cloudSynced) {
         showToast(
           'ok',
-          `تم سحب ${synced.synced} عميل من الميكروتيك ورفعهم إلى Firebase بنجاح! جاهزون للدخول من أي موبايل.`
+          `تم سحب ${synced.synced} عميل ومزامنة الباقات من الميكروتيك ورفعهم إلى Firebase بنجاح! جاهزون للدخول من أي موبايل.`
         );
       } else {
         showToast(
