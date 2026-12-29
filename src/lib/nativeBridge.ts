@@ -17,9 +17,12 @@ import {
   splitFullNameForUserMan,
   type UserManUpsertSubscriberInput,
 } from './usermanMeta';
-import { parseMikrotikUserPortalResponse, sanitizePortalUrl } from './customerPortal';
 import {
-  extractLatestV6PaymentByUser,
+  extractMikrotikLoginForm,
+  parseMikrotikUserPortalResponse,
+  sanitizePortalUrl,
+} from './customerPortal';
+import {
   pickEffectiveValidity,
   resolveMikrotikUserEndTime,
   selectBestV7UserProfiles,
@@ -817,7 +820,6 @@ export async function nativeFetchUserManagerSnapshot(
           { path: '/tool/user-manager/router/print' },
           { path: '/tool/user-manager/profile/limitation/print' },
           { path: '/tool/user-manager/profile/profile-limitation/print' },
-          { path: '/tool/user-manager/payment/print' },
         ];
 
   const results = await runNativeBatch(mkCfg, cmds, 18000);
@@ -843,7 +845,6 @@ export async function nativeFetchUserManagerSnapshot(
   const routerRows = version === 'v7' ? rowsAt(4) : rowsAt(3);
   const limitRows = version === 'v7' ? rowsAt(5) : rowsAt(4);
   const profLimRows = version === 'v7' ? rowsAt(6) : rowsAt(5);
-  const paymentRows = version === 'v6' ? rowsAt(6) : [];
 
   const limitations: UserManLimitation[] = limitRows.map((lim, idx) => ({
     id: lim['.id'] || `uml-${idx}`,
@@ -898,10 +899,14 @@ export async function nativeFetchUserManagerSnapshot(
 
   const profileByName = new Map<string, UserManProfile>();
   const profileByNameLower = new Map<string, UserManProfile>();
+  const profileValidityByName = new Map<string, string>();
   for (const p of profiles) {
     if (p.name) {
+      const lower = p.name.trim().toLowerCase();
       profileByName.set(p.name, p);
-      profileByNameLower.set(p.name.trim().toLowerCase(), p);
+      profileByNameLower.set(lower, p);
+      const effVal = pickEffectiveValidity(p.validity, p.uptimeLimit);
+      if (effVal) profileValidityByName.set(lower, effVal);
     }
   }
 
@@ -916,9 +921,7 @@ export async function nativeFetchUserManagerSnapshot(
     })
   );
 
-  const userProfileMap = selectBestV7UserProfiles(userProfiles);
-  const latestV6PaymentByUser =
-    version === 'v6' ? extractLatestV6PaymentByUser(paymentRows) : new Map<string, Date>();
+  const userProfileMap = selectBestV7UserProfiles(userProfiles, profileValidityByName);
 
   const users: UserManUser[] = userRows.map((u, idx) => {
     const name = u.name || u.username || '';
@@ -949,8 +952,6 @@ export async function nativeFetchUserManagerSnapshot(
     const endTime = resolveMikrotikUserEndTime({
       userRow: u,
       v7UserProfile: up,
-      profileValidity: pickEffectiveValidity(profObj?.validity, profObj?.uptimeLimit),
-      latestV6Payment: latestV6PaymentByUser.get(name.trim().toLowerCase()),
     });
     const stateRaw = (up?.state || '').toLowerCase();
     const state: 'active' | 'disabled' | 'expired' = disabled
@@ -986,6 +987,45 @@ export async function nativeFetchUserManagerSnapshot(
       state,
     };
   });
+
+  // RouterOS v6 Binary API omits `till-time` from `/tool/user-manager/user/print`.
+  // When the router's web portal is reachable on LAN, read `Till time` directly from `/user`.
+  if (version === 'v6' && webReachable) {
+    const missingEnd = users.filter((u) => !u.endTime && u.name.trim() !== '');
+    if (missingEnd.length > 0) {
+      let portalBase = '';
+      try {
+        const parsedUrl = new URL(sanitizePortalUrl(cfg.url));
+        const pathNoSlash = parsedUrl.pathname.replace(/\/+$/, '');
+        portalBase = /\/userman$/i.test(pathNoSlash)
+          ? `${parsedUrl.origin}${pathNoSlash.replace(/\/userman$/i, '/user')}`
+          : `${parsedUrl.origin}/user`;
+      } catch {
+        portalBase = '';
+      }
+      if (portalBase) {
+        const deadline = Date.now() + 8000;
+        let nextIdx = 0;
+        let aborted = false;
+        const worker = async () => {
+          while (!aborted && Date.now() < deadline) {
+            const idx = nextIdx++;
+            if (idx >= missingEnd.length) return;
+            const u = missingEnd[idx];
+            const res = await nativeFetchCustomerPortalUsage(portalBase, u.name, u.password || '');
+            if (!res.reachable) {
+              aborted = true;
+              return;
+            }
+            if (res.authenticated && res.usage.endTime) {
+              u.endTime = res.usage.endTime;
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(3, missingEnd.length) }, () => worker()));
+      }
+    }
+  }
 
   const sessions: UserManSession[] = sessionRows.slice(-250).reverse().map((s, idx) => ({
     id: s['.id'] || String(idx),
@@ -2241,16 +2281,68 @@ export async function nativeFetchCustomerPortalUsage(
   const baseUrl = sanitizePortalUrl(portalUrl);
 
   try {
-    // 1. Auto-submit login form to MikroTik User Manager /user (v6) or /um (v7)
-    const formBody = `name=${encodeURIComponent(umUsername)}&password=${encodeURIComponent(umPassword)}&login=${encodeURIComponent(umUsername)}`;
-    const loginRes = await MousaadNetwork.httpRequest({
+    const mergeCookies = (existing: string, incoming: string[] | string | undefined): string => {
+      const map = new Map<string, string>();
+      for (const pair of existing.split(';')) {
+        const eq = pair.indexOf('=');
+        if (eq > 0) map.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+      }
+      const list = Array.isArray(incoming) ? incoming : incoming ? [String(incoming)] : [];
+      for (const c of list) {
+        const first = c.split(';')[0] || '';
+        const eq = first.indexOf('=');
+        if (eq > 0) map.set(first.slice(0, eq).trim(), first.slice(eq + 1).trim());
+      }
+      return Array.from(map.entries())
+        .map(([k, v]) => `${k}=${v}`)
+        .join('; ');
+    };
+
+    // 1. GET the login page first to extract exact action URL, field names, hidden inputs (e.g. subs / public-id), and cookies
+    let cookieHeader = '';
+    const initRes = await MousaadNetwork.httpRequest({
       url: baseUrl,
+      method: 'GET',
+      followRedirects: true,
+      timeoutMs: 5000,
+    }).catch(() => null);
+
+    if (initRes && initRes.status === 0) {
+      return {
+        reachable: false,
+        authenticated: false,
+        usage: {},
+        error: 'تعذر الوصول إلى صفحة الراوتر المحلية — تأكد من اتصالك بشبكة الواي فاي.',
+      };
+    }
+
+    if (initRes?.cookies) {
+      cookieHeader = mergeCookies(cookieHeader, initRes.cookies);
+    }
+
+    const form = extractMikrotikLoginForm(initRes?.body || '', baseUrl);
+    const params = new URLSearchParams();
+    for (const [k, v] of Object.entries(form.hiddenFields)) {
+      params.set(k, v);
+    }
+    params.set(form.userField, umUsername);
+    params.set(form.passField, umPassword);
+    if (form.userField !== 'login' && !params.has('login')) {
+      params.set('login', umUsername);
+    }
+
+    // 2. Auto-submit login form to MikroTik User Manager /user (v6) or /um (v7)
+    const loginHeaders: Record<string, string> = {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Referer: baseUrl,
+    };
+    if (cookieHeader) loginHeaders.Cookie = cookieHeader;
+
+    const loginRes = await MousaadNetwork.httpRequest({
+      url: form.actionUrl || baseUrl,
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Referer: baseUrl,
-      },
-      body: formBody,
+      headers: loginHeaders,
+      body: params.toString(),
       followRedirects: true,
       timeoutMs: 6000,
     });
@@ -2264,14 +2356,14 @@ export async function nativeFetchCustomerPortalUsage(
       };
     }
 
-    const cookieHeader = Array.isArray(loginRes.cookies)
-      ? loginRes.cookies.map((c) => c.split(';')[0]).join('; ')
-      : String(loginRes.cookies || '').trim();
-
+    cookieHeader = mergeCookies(cookieHeader, loginRes.cookies);
     let parsed = parseMikrotikUserPortalResponse(loginRes.body || '');
 
-    // 2. If redirected or requires follow-up GET with session cookie, fetch status page
-    if ((!parsed.authenticated || (!parsed.usage.downloadUsed && !parsed.usage.profile)) && cookieHeader) {
+    // 3. If redirected or requires follow-up GET with session cookie, fetch status page (needed for v6 Till time)
+    if (
+      (!parsed.authenticated || !parsed.usage.endTime || (!parsed.usage.downloadUsed && !parsed.usage.profile)) &&
+      cookieHeader
+    ) {
       const followUps = [baseUrl, `${baseUrl}?page=status`, `${baseUrl}/status`];
       for (const nextUrl of followUps) {
         const statusRes = await MousaadNetwork.httpRequest({
@@ -2282,13 +2374,14 @@ export async function nativeFetchCustomerPortalUsage(
           timeoutMs: 5000,
         }).catch(() => null);
         if (statusRes?.body) {
+          cookieHeader = mergeCookies(cookieHeader, statusRes.cookies);
           const nextParsed = parseMikrotikUserPortalResponse(statusRes.body);
           if (nextParsed.authenticated) {
             parsed = {
               authenticated: true,
               usage: { ...parsed.usage, ...nextParsed.usage },
             };
-            if (parsed.usage.downloadUsed !== undefined || parsed.usage.profile) {
+            if (parsed.usage.endTime && (parsed.usage.downloadUsed !== undefined || parsed.usage.profile)) {
               break;
             }
           }

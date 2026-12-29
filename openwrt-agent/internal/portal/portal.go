@@ -310,7 +310,7 @@ func BuildFromUserMan(u ros.UMUser, cfg Config, existing *Profile, nowISO string
 	}
 
 	endTime := strings.TrimSpace(u.EndTime)
-	if endTime == "" && sameProfile {
+	if endTime == "" && !u.EndTimeAuthoritative && sameProfile {
 		endTime = existingEndTime(existing)
 	}
 

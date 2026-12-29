@@ -14,7 +14,10 @@ import {
   type UserManUpsertSubscriberInput,
 } from '../src/lib/usermanMeta.ts';
 import {
-  extractLatestV6PaymentByUser,
+  extractMikrotikLoginForm,
+  parseMikrotikUserPortalResponse,
+} from '../src/lib/customerPortal.ts';
+import {
   pickEffectiveValidity,
   resolveMikrotikUserEndTime,
   selectBestV7UserProfiles,
@@ -232,6 +235,218 @@ export async function detectAndTestUserManager(
   return { version, webReachable: await webProbePromise };
 }
 
+function buildCandidateV6PortalUrls(cfg: UserManConnectionConfig): string[] {
+  const candidates: string[] = [];
+  const push = (raw: string) => {
+    const clean = raw.trim().replace(/\/+$/, '');
+    if (clean && !candidates.includes(clean)) candidates.push(clean);
+  };
+
+  if (cfg.url) {
+    try {
+      const parsed = new URL(cfg.url);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        const pathNoSlash = parsed.pathname.replace(/\/+$/, '');
+        if (/\/userman$/i.test(pathNoSlash)) {
+          push(`${parsed.origin}${pathNoSlash.replace(/\/userman$/i, '/user')}`);
+        } else if (/\/user$/i.test(pathNoSlash)) {
+          push(`${parsed.origin}${pathNoSlash}`);
+        }
+        push(`${parsed.origin}/user`);
+      }
+    } catch {
+      // ignore invalid cfg.url
+    }
+  }
+
+  const host = (cfg.resolvedIp || cfg.host || '').trim();
+  if (host) {
+    const proto = cfg.useHttps ? 'https' : 'http';
+    const portSuffix =
+      cfg.webPort &&
+      ((proto === 'http' && cfg.webPort !== 80) || (proto === 'https' && cfg.webPort !== 443))
+        ? `:${cfg.webPort}`
+        : '';
+    push(`${proto}://${host}${portSuffix}/user`);
+    if (proto === 'https') {
+      push(`http://${host}/user`);
+    }
+  }
+
+  return candidates;
+}
+
+async function fetchWithCookies(
+  url: string,
+  init: RequestInit,
+  cookieJar: Map<string, string>,
+  timeoutMs: number
+): Promise<{ ok: boolean; status: number; body: string; finalUrl: string }> {
+  let currentUrl = url;
+  let currentInit: RequestInit = init;
+
+  for (let hop = 0; hop < 4; hop += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const headers = new Headers(currentInit.headers || {});
+      if (cookieJar.size > 0) {
+        const cookieStr = Array.from(cookieJar.entries())
+          .map(([k, v]) => `${k}=${v}`)
+          .join('; ');
+        headers.set('Cookie', cookieStr);
+      }
+
+      const res = await fetch(currentUrl, {
+        ...currentInit,
+        headers,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+
+      const setCookies =
+        typeof res.headers.getSetCookie === 'function'
+          ? res.headers.getSetCookie()
+          : res.headers.get('set-cookie')
+            ? [res.headers.get('set-cookie')!]
+            : [];
+      for (const sc of setCookies) {
+        const firstPart = sc.split(';')[0] || '';
+        const eq = firstPart.indexOf('=');
+        if (eq > 0) {
+          cookieJar.set(firstPart.slice(0, eq).trim(), firstPart.slice(eq + 1).trim());
+        }
+      }
+
+      const location = res.headers.get('location');
+      if (res.status >= 300 && res.status < 400 && location) {
+        currentUrl = new URL(location, currentUrl).toString();
+        currentInit = { method: 'GET', headers: { Referer: url } };
+        continue;
+      }
+
+      const body = await res.text();
+      return { ok: true, status: res.status, body, finalUrl: currentUrl };
+    } catch {
+      return { ok: false, status: 0, body: '', finalUrl: currentUrl };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return { ok: false, status: 0, body: '', finalUrl: currentUrl };
+}
+
+async function fetchV6UserPortalTillTime(
+  baseUrl: string,
+  username: string,
+  password: string,
+  timeoutMs = 3000
+): Promise<{ endTime?: string; reachable: boolean }> {
+  const cookieJar = new Map<string, string>();
+  const getRes = await fetchWithCookies(baseUrl, { method: 'GET' }, cookieJar, timeoutMs);
+  if (!getRes.ok || getRes.status === 0) {
+    return { reachable: false };
+  }
+
+  const form = extractMikrotikLoginForm(getRes.body, getRes.finalUrl || baseUrl);
+  const params = new URLSearchParams();
+  for (const [k, v] of Object.entries(form.hiddenFields)) {
+    params.set(k, v);
+  }
+  params.set(form.userField, username);
+  params.set(form.passField, password);
+  if (form.userField !== 'login' && !params.has('login')) {
+    params.set('login', username);
+  }
+
+  const postRes = await fetchWithCookies(
+    form.actionUrl,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Referer: baseUrl,
+      },
+      body: params.toString(),
+    },
+    cookieJar,
+    timeoutMs
+  );
+  if (!postRes.ok || postRes.status === 0) {
+    return { reachable: false };
+  }
+
+  const parsed = parseMikrotikUserPortalResponse(postRes.body);
+  if (parsed.authenticated && parsed.usage.endTime) {
+    return { endTime: parsed.usage.endTime, reachable: true };
+  }
+
+  if (cookieJar.size > 0) {
+    for (const nextUrl of [`${baseUrl}?page=status`, `${baseUrl}/status`]) {
+      const statusRes = await fetchWithCookies(
+        nextUrl,
+        { method: 'GET', headers: { Referer: baseUrl } },
+        cookieJar,
+        timeoutMs
+      );
+      if (statusRes.ok && statusRes.body) {
+        const nextParsed = parseMikrotikUserPortalResponse(statusRes.body);
+        if (nextParsed.authenticated && nextParsed.usage.endTime) {
+          return { endTime: nextParsed.usage.endTime, reachable: true };
+        }
+      }
+    }
+  }
+
+  return { reachable: true };
+}
+
+async function enrichV6UsersWithPortalTillTime(
+  cfg: UserManConnectionConfig,
+  users: UserManUser[]
+): Promise<void> {
+  const targets = users.filter((u) => !u.endTime && u.name.trim() !== '');
+  if (targets.length === 0) return;
+
+  const candidates = buildCandidateV6PortalUrls(cfg);
+  if (candidates.length === 0) return;
+
+  let activeBaseUrl = '';
+  for (const cand of candidates) {
+    const probeJar = new Map<string, string>();
+    const probe = await fetchWithCookies(cand, { method: 'GET' }, probeJar, 2000);
+    if (probe.ok && probe.status >= 200 && probe.status < 500) {
+      activeBaseUrl = cand;
+      break;
+    }
+  }
+  if (!activeBaseUrl) return;
+
+  const deadline = Date.now() + 8000;
+  let nextIdx = 0;
+  let aborted = false;
+
+  const worker = async () => {
+    while (!aborted && Date.now() < deadline) {
+      const idx = nextIdx++;
+      if (idx >= targets.length) return;
+      const u = targets[idx];
+      const res = await fetchV6UserPortalTillTime(activeBaseUrl, u.name, u.password || '', 2500);
+      if (!res.reachable) {
+        aborted = true;
+        return;
+      }
+      if (res.endTime) {
+        u.endTime = res.endTime;
+      }
+    }
+  };
+
+  const workers = Array.from({ length: Math.min(4, targets.length) }, () => worker());
+  await Promise.all(workers);
+}
+
 export async function fetchUserManagerSnapshot(
   cfg: UserManConnectionConfig,
   detectedVersion: 'v7' | 'v6'
@@ -255,7 +470,6 @@ export async function fetchUserManagerSnapshot(
   let routerRows: Record<string, unknown>[] = [];
   let limitRows: Record<string, unknown>[] = [];
   let profLimRows: Record<string, unknown>[] = [];
-  let paymentRows: Record<string, unknown>[] = [];
 
   if (isRest) {
     const safeRest = async (restPath: string, timeoutMs = 12000) => {
@@ -308,8 +522,6 @@ export async function fetchUserManagerSnapshot(
           routerRows = await safeCmd(['/tool/user-manager/router/print'], 10000);
           limitRows = await safeCmd(['/tool/user-manager/profile/limitation/print'], 10000);
           profLimRows = await safeCmd(['/tool/user-manager/profile/profile-limitation/print'], 10000);
-          // Best-effort v6 payment history for computing expiry when API omits end-time & left-time
-          paymentRows = await safeCmd(['/tool/user-manager/payment/print'], 8000);
         }
       },
       18000
@@ -371,10 +583,14 @@ export async function fetchUserManagerSnapshot(
 
   const profileByName = new Map<string, UserManProfile>();
   const profileByNameLower = new Map<string, UserManProfile>();
+  const profileValidityByName = new Map<string, string>();
   for (const p of profiles) {
     if (p.name) {
+      const lower = p.name.trim().toLowerCase();
       profileByName.set(p.name, p);
-      profileByNameLower.set(p.name.trim().toLowerCase(), p);
+      profileByNameLower.set(lower, p);
+      const effVal = pickEffectiveValidity(p.validity, p.uptimeLimit);
+      if (effVal) profileValidityByName.set(lower, effVal);
     }
   }
 
@@ -389,9 +605,7 @@ export async function fetchUserManagerSnapshot(
     })
   );
 
-  const v7ProfileByUser = selectBestV7UserProfiles(userProfiles);
-  const latestV6PaymentByUser =
-    detectedVersion === 'v6' ? extractLatestV6PaymentByUser(paymentRows) : new Map<string, Date>();
+  const v7ProfileByUser = selectBestV7UserProfiles(userProfiles, profileValidityByName);
 
   const users: UserManUser[] = userRows.map((u, idx) => {
     const name = String(u.name ?? u.username ?? '');
@@ -424,8 +638,6 @@ export async function fetchUserManagerSnapshot(
     const endTime = resolveMikrotikUserEndTime({
       userRow: u,
       v7UserProfile: v7Up,
-      profileValidity: pickEffectiveValidity(profObj?.validity, profObj?.uptimeLimit),
-      latestV6Payment: latestV6PaymentByUser.get(name.trim().toLowerCase()),
     });
     const stateRaw = (v7Up?.state || '').toLowerCase();
     const state: 'active' | 'disabled' | 'expired' = disabled
@@ -461,6 +673,12 @@ export async function fetchUserManagerSnapshot(
       state,
     };
   });
+
+  // RouterOS v6 Binary API omits `till-time` from `/tool/user-manager/user/print`.
+  // Read `Till time` directly from User Manager's `/user` web status page when reachable.
+  if (detectedVersion === 'v6') {
+    await enrichV6UsersWithPortalTillTime(cfg, users);
+  }
 
   const sessions: UserManSession[] = sessionRows.slice(-250).reverse().map((s, idx) => ({
     id: String(s['.id'] ?? `ums-${idx}`),

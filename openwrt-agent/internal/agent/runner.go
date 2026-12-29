@@ -104,10 +104,19 @@ type Runner struct {
 	lastPortalCacheLoad time.Time
 	cachedPortalCfg     portal.Config
 	lastPortalCfgLoad   time.Time
+	v6TillCache         map[string]v6TillCacheEntry
 	mkFailCount         int
 	mkBackoffUntil      time.Time
 	lastCommandsRun     time.Time
 }
+
+type v6TillCacheEntry struct {
+	endTime       string
+	authoritative bool
+	fetchedAt     time.Time
+}
+
+const v6TillCacheTTL = 15 * time.Minute
 
 func NewRunner(version string, store *config.Store) *Runner {
 	cfg := store.Get()
@@ -124,6 +133,7 @@ func NewRunner(version string, store *config.Store) *Runner {
 		prevClientsByDev:   make(map[string]int),
 		cachedPortalByUser: make(map[string]portal.Profile),
 		cachedPortalByKey:  make(map[string]portal.Profile),
+		v6TillCache:        make(map[string]v6TillCacheEntry),
 		status: StatusSnapshot{
 			Version: version,
 			Arch:    runtime.GOOS + "/" + runtime.GOARCH,
@@ -133,6 +143,145 @@ func NewRunner(version string, store *config.Store) *Runner {
 	}
 	r.Logf("info", "تم تشغيل خدمة المساعد على OpenWrt (الإصدار %s - %s)", version, r.status.Arch)
 	return r
+}
+
+// enrichV6TillTimes populates UMUser.EndTime on RouterOS v6 snapshots directly from User Manager's
+// `/user` subscriber status page (`Till time`), because RouterOS v6 Binary API omits `till-time`.
+// When targetUsers is non-empty, only those usernames are queried.
+func (r *Runner) enrichV6TillTimes(ctx context.Context, snap *ros.UMSnapshot, cfg config.Config, pCfg portal.Config, targetUsers []string, forceFresh bool) {
+	if snap == nil || snap.Version != "v6" || len(snap.Users) == 0 {
+		return
+	}
+
+	var targetSet map[string]bool
+	if len(targetUsers) > 0 {
+		targetSet = make(map[string]bool, len(targetUsers))
+		for _, tu := range targetUsers {
+			if k := strings.ToLower(strings.TrimSpace(tu)); k != "" {
+				targetSet[k] = true
+			}
+		}
+		if len(targetSet) == 0 {
+			return
+		}
+	}
+
+	now := time.Now()
+	var needHTTP []int
+	r.mu.RLock()
+	for i := range snap.Users {
+		u := &snap.Users[i]
+		lowerName := strings.ToLower(strings.TrimSpace(u.Name))
+		if lowerName == "" {
+			continue
+		}
+		if targetSet != nil && !targetSet[lowerName] {
+			continue
+		}
+		if strings.TrimSpace(u.EndTime) != "" {
+			u.EndTimeAuthoritative = true
+			continue
+		}
+		if !forceFresh {
+			if cached, ok := r.v6TillCache[lowerName]; ok && now.Sub(cached.fetchedAt) < v6TillCacheTTL {
+				u.EndTime = cached.endTime
+				u.EndTimeAuthoritative = cached.authoritative
+				continue
+			}
+		}
+		needHTTP = append(needHTTP, i)
+	}
+	r.mu.RUnlock()
+
+	if len(needHTTP) == 0 {
+		return
+	}
+
+	candidates := ros.CandidateUserPortalURLs(pCfg.CustomerPortalURL, cfg.MikrotikHost)
+	if len(candidates) == 0 {
+		return
+	}
+
+	probeCtx, probeCancel := context.WithTimeout(ctx, 3*time.Second)
+	baseURL := ros.ProbeV6PortalURL(probeCtx, candidates)
+	probeCancel()
+	if baseURL == "" {
+		return
+	}
+
+	budget := 25 * time.Second
+	if targetSet != nil {
+		budget = 8 * time.Second
+	}
+	sweepCtx, sweepCancel := context.WithTimeout(ctx, budget)
+	defer sweepCancel()
+
+	jobs := make(chan int, len(needHTTP))
+	for _, idx := range needHTTP {
+		jobs <- idx
+	}
+	close(jobs)
+
+	workers := 4
+	if len(needHTTP) < workers {
+		workers = len(needHTTP)
+	}
+
+	var (
+		wg          sync.WaitGroup
+		abortMu     sync.Mutex
+		aborted     bool
+		cacheUpdate = make(map[string]v6TillCacheEntry)
+	)
+	isAborted := func() bool {
+		abortMu.Lock()
+		defer abortMu.Unlock()
+		return aborted
+	}
+	markAborted := func() {
+		abortMu.Lock()
+		aborted = true
+		abortMu.Unlock()
+	}
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if sweepCtx.Err() != nil || isAborted() {
+					return
+				}
+				u := &snap.Users[idx]
+				et, auth, reachable := ros.FetchV6UserPortalTillTime(sweepCtx, baseURL, u.Name, u.Password)
+				if !reachable {
+					markAborted()
+					return
+				}
+				if auth {
+					u.EndTime = et
+					u.EndTimeAuthoritative = true
+					lowerName := strings.ToLower(strings.TrimSpace(u.Name))
+					abortMu.Lock()
+					cacheUpdate[lowerName] = v6TillCacheEntry{
+						endTime:       et,
+						authoritative: true,
+						fetchedAt:     time.Now(),
+					}
+					abortMu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if len(cacheUpdate) > 0 {
+		r.mu.Lock()
+		for k, v := range cacheUpdate {
+			r.v6TillCache[k] = v
+		}
+		r.mu.Unlock()
+	}
 }
 
 func (r *Runner) recordMikrotikFailure(err error) {
@@ -875,6 +1024,14 @@ func (r *Runner) fulfillRefreshRequests(ctx context.Context, fb *firebase.Client
 	r.updateMikrotikStatusFromSnap(snap)
 
 	pCfg := r.loadPortalConfig(ctx, fb)
+	refreshTargets := make([]string, 0, len(claimable))
+	for _, reqDoc := range claimable {
+		if u := strings.TrimSpace(fmt.Sprintf("%v", reqDoc.Fields["umUsername"])); u != "" {
+			refreshTargets = append(refreshTargets, u)
+		}
+	}
+	r.enrichV6TillTimes(ctx, snap, cfg, pCfg, refreshTargets, true)
+
 	userByLower := make(map[string]ros.UMUser, len(snap.Users))
 	for _, u := range snap.Users {
 		userByLower[strings.ToLower(strings.TrimSpace(u.Name))] = u
@@ -1051,9 +1208,17 @@ func (r *Runner) executePendingCommands(ctx context.Context, fb *firebase.Client
 				if snap, snapErr := sess.FetchUserManSnapshot(cfg.UserManVersion); snapErr == nil && snap != nil {
 					r.updateMikrotikStatusFromSnap(snap)
 					pCfg := r.loadPortalConfig(ctx, fb)
+					r.enrichV6TillTimes(ctx, snap, cfg, pCfg, []string{clientName}, true)
+					// Never carry over a stale pre-renewal EndTime when building the renewed profile
+					var buildExistingPtr *portal.Profile
+					if existingPtr != nil {
+						exClean := *existingPtr
+						exClean.EndTime = ""
+						buildExistingPtr = &exClean
+					}
 					for _, u := range snap.Users {
 						if strings.EqualFold(strings.TrimSpace(u.Name), clientName) {
-							if built, valid := portal.BuildFromUserMan(u, pCfg, existingPtr, nowISO); valid {
+							if built, valid := portal.BuildFromUserMan(u, pCfg, buildExistingPtr, nowISO); valid {
 								refreshed = built
 								hasRefreshed = true
 							}
@@ -1066,6 +1231,7 @@ func (r *Runner) executePendingCommands(ctx context.Context, fb *firebase.Client
 					refreshed.DownloadUsed = 0
 					refreshed.UploadUsed = 0
 					refreshed.UptimeUsed = "0s"
+					refreshed.EndTime = ""
 					if reqProf != "" {
 						refreshed.Profile = reqProf
 					}
@@ -1077,20 +1243,6 @@ func (r *Runner) executePendingCommands(ctx context.Context, fb *firebase.Client
 					refreshed.CustomerPaused = false
 					refreshed.Status = "active"
 					refreshed.LastSyncedAt = nowISO
-					// Always stamp fresh expiry date (or clear stale expired date for unlimited packages)
-					// when RouterOS omits end-time or returns the unchanged pre-renewal end-time
-					if strings.TrimSpace(refreshed.EndTime) == "" ||
-						(existingPtr != nil && strings.TrimSpace(refreshed.EndTime) == strings.TrimSpace(existingPtr.EndTime)) {
-						if strings.EqualFold(strings.TrimSpace(refreshed.Validity), "unlimited") {
-							refreshed.EndTime = ""
-						} else {
-							computed := ros.ComputeEndTimeFromValidity(refreshed.Validity, nowTime)
-							if computed == "" {
-								computed = ros.ComputeEndTimeFromValidity("30d", nowTime)
-							}
-							refreshed.EndTime = computed
-						}
-					}
 					r.updatePortalCache(refreshed)
 					postOps = append(postOps, firebase.CommitOp{
 						Collection:       "portalProfiles",
@@ -1194,6 +1346,13 @@ func (r *Runner) SyncPortalProfilesNow(ctx context.Context, deltaOnly bool) (int
 	r.updateMikrotikStatusFromSnap(snap)
 
 	pCfg := r.loadPortalConfig(ctx, fb)
+	r.enrichV6TillTimes(ctx, snap, cfg, pCfg, nil, !deltaOnly)
+
+	authoritativeByUser := make(map[string]bool, len(snap.Users))
+	for _, u := range snap.Users {
+		authoritativeByUser[strings.ToLower(strings.TrimSpace(u.Name))] = u.EndTimeAuthoritative
+	}
+
 	existingByUser := make(map[string]portal.Profile)
 	existingByKey := make(map[string]portal.Profile)
 
@@ -1307,7 +1466,7 @@ func (r *Runner) SyncPortalProfilesNow(ctx context.Context, deltaOnly bool) (int
 							wp.PortalPasswordHint = liveProf.PortalPasswordHint
 						}
 						wp.Enabled = liveProf.Enabled
-						if wp.EndTime == "" && liveProf.EndTime != "" {
+						if wp.EndTime == "" && liveProf.EndTime != "" && !authoritativeByUser[strings.ToLower(strings.TrimSpace(wp.UMUsername))] {
 							wp.EndTime = liveProf.EndTime
 						}
 					}

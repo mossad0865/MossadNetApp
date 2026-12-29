@@ -4,6 +4,7 @@ import {
   buildPortalProfileFromUserMan,
   computePortalAccessKey,
   DEFAULT_PORTAL_CONFIG,
+  extractMikrotikLoginForm,
   normalizeArabicDigits,
   normalizePortalIdentifier,
   parseHumanBytes,
@@ -108,4 +109,51 @@ test('parseHumanBytes and parseMikrotikUserPortalResponse parse v6 HTML and v7 J
   const loginHtml = `<html><body><form><input name="name"/><input type="password" name="password"/></form></body></html>`;
   const unauth = parseMikrotikUserPortalResponse(loginHtml);
   assert.equal(unauth.authenticated, false);
+});
+
+test('parseMikrotikUserPortalResponse prioritizes Till time, picks furthest stacked date, ignores Not known, and never estimates from Time left', () => {
+  const stackedHtml = `
+    <html><body>
+      <a href="/user?logout=1">Logout</a>
+      <table>
+        <tr><th>Profile</th><td>Home-10M</td></tr>
+        <tr><th>End time</th><td>jan/20/2027 10:00:00</td></tr>
+        <tr><th>Till time</th><td>feb/19/2027 10:00:00</td></tr>
+        <tr><th>Till time</th><td>mar/21/2027 10:00:00</td></tr>
+      </table>
+    </body></html>
+  `;
+  const stacked = parseMikrotikUserPortalResponse(stackedHtml);
+  assert.equal(stacked.authenticated, true);
+  assert.equal(stacked.usage.endTime, '2027-03-21 10:00:00');
+
+  const notKnownHtml = `
+    <html><body>
+      <a href="/user?logout=1">Logout</a>
+      <table>
+        <tr><th>Till time</th><td>Not known</td></tr>
+        <tr><th>Time left</th><td>30d</td></tr>
+      </table>
+    </body></html>
+  `;
+  const notKnown = parseMikrotikUserPortalResponse(notKnownHtml);
+  assert.equal(notKnown.authenticated, true);
+  assert.equal(notKnown.usage.endTime, undefined);
+});
+
+test('extractMikrotikLoginForm discovers action URL, field names, and hidden inputs', () => {
+  const formHtml = `
+    <html><body>
+      <form method="post" action="/user/login">
+        <input type="hidden" name="subs" value="public1" />
+        <input type="text" name="login" />
+        <input type="password" name="password" />
+      </form>
+    </body></html>
+  `;
+  const meta = extractMikrotikLoginForm(formHtml, 'http://7.7.7.7/user');
+  assert.equal(meta.actionUrl, 'http://7.7.7.7/user/login');
+  assert.equal(meta.userField, 'login');
+  assert.equal(meta.passField, 'password');
+  assert.deepEqual(meta.hiddenFields, { subs: 'public1' });
 });
