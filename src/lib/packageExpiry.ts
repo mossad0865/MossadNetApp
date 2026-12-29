@@ -158,6 +158,10 @@ export function parseMikrotikDate(raw: string | undefined | null): Date | null {
     lower === 'null' ||
     lower === 'undefined' ||
     lower === '0' ||
+    lower === 'not known' ||
+    lower === 'unknown' ||
+    lower === 'not set' ||
+    lower === 'n/a' ||
     lower === 'غير محدد' ||
     lower === '—' ||
     lower === '-'
@@ -165,7 +169,7 @@ export function parseMikrotikDate(raw: string | undefined | null): Date | null {
     return null;
   }
 
-  // 1. MikroTik classic: "mmm/dd/yyyy" with optional "HH:MM:SS"
+  // 1. MikroTik classic: "mmm/dd/yyyy" with optional "HH:MM(:SS)"
   const rosClassic = clean.match(
     /^([a-zA-Z]{3})\/(\d{1,2})\/(\d{4})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
   );
@@ -182,9 +186,41 @@ export function parseMikrotikDate(raw: string | undefined | null): Date | null {
     }
   }
 
-  // 2. YYYY-MM-DD or YYYY/MM/DD with optional HH:MM(:SS)
+  // 1b. Month-name with spaces: "mmm dd yyyy HH:MM(:SS)" or "dd mmm yyyy HH:MM(:SS)"
+  const monthSpaceA = clean.match(
+    /^([a-zA-Z]{3})[\s-]+(\d{1,2}),?[\s-]+(\d{4})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
+  );
+  if (monthSpaceA) {
+    const month = MONTH_MAP[monthSpaceA[1].toLowerCase()];
+    const day = Number.parseInt(monthSpaceA[2], 10);
+    const year = Number.parseInt(monthSpaceA[3], 10);
+    const hh = monthSpaceA[4] ? Number.parseInt(monthSpaceA[4], 10) : 23;
+    const mm = monthSpaceA[5] ? Number.parseInt(monthSpaceA[5], 10) : 59;
+    const ss = monthSpaceA[6] ? Number.parseInt(monthSpaceA[6], 10) : 59;
+    if (month !== undefined && day >= 1 && day <= 31 && year >= 2000 && year <= 2100) {
+      const d = new Date(year, month, day, hh, mm, ss);
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+  }
+  const monthSpaceB = clean.match(
+    /^(\d{1,2})[\s-]+([a-zA-Z]{3})[\s-]+(\d{4})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
+  );
+  if (monthSpaceB) {
+    const day = Number.parseInt(monthSpaceB[1], 10);
+    const month = MONTH_MAP[monthSpaceB[2].toLowerCase()];
+    const year = Number.parseInt(monthSpaceB[3], 10);
+    const hh = monthSpaceB[4] ? Number.parseInt(monthSpaceB[4], 10) : 23;
+    const mm = monthSpaceB[5] ? Number.parseInt(monthSpaceB[5], 10) : 59;
+    const ss = monthSpaceB[6] ? Number.parseInt(monthSpaceB[6], 10) : 59;
+    if (month !== undefined && day >= 1 && day <= 31 && year >= 2000 && year <= 2100) {
+      const d = new Date(year, month, day, hh, mm, ss);
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+  }
+
+  // 2. YYYY-MM-DD, YYYY/MM/DD, or YYYY.MM.DD with optional HH:MM(:SS)
   const ymd = clean.match(
-    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
+    /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
   );
   if (ymd) {
     const year = Number.parseInt(ymd[1], 10);
@@ -199,9 +235,9 @@ export function parseMikrotikDate(raw: string | undefined | null): Date | null {
     }
   }
 
-  // 3. DD/MM/YYYY or DD-MM-YYYY with optional HH:MM(:SS)
+  // 3. DD/MM/YYYY, DD-MM-YYYY, or DD.MM.YYYY with optional HH:MM(:SS)
   const dmy = clean.match(
-    /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
+    /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
   );
   if (dmy) {
     const day = Number.parseInt(dmy[1], 10);
@@ -259,12 +295,24 @@ export function computeEndTimeFromDuration(
 
 /**
  * Selects the best RouterOS v7 `/user-manager/user-profile` assignment per username
- * (case-insensitive), prioritizing active/running profiles with a valid end-time
- * over older `used` or `expired` profile history rows.
+ * (case-insensitive) for active profile metadata AND computes the furthest combined
+ * expiry (`endTime` / Till time) across all stacked active/running/waiting packages.
+ *
+ * - If a subscriber has 2–3 stacked packages in User Manager, the returned entry keeps
+ *   the currently active profile name/state while setting `endTime` to the furthest
+ *   expiry across all non-used/non-expired packages (including queued `waiting` packages
+ *   whose profile validity extends an active end-time when `profileValidityByName` is supplied).
+ * - If all rows for a user are `used`/`expired`, keeps the latest historical `endTime`.
  */
 export function selectBestV7UserProfiles<
   T extends { user: string; profile: string; state?: string; endTime?: string }
->(rows: T[]): Map<string, T> {
+>(
+  rows: T[],
+  profileValidityByName?: ReadonlyMap<string, string>
+): Map<string, T> {
+  const isFinishedState = (st: string): boolean =>
+    st.includes('used') || st.includes('expired');
+
   const scoreRow = (row: T): number => {
     const st = String(row.state || '').trim().toLowerCase();
     const hasDate = Boolean(parseMikrotikDate(row.endTime));
@@ -274,7 +322,7 @@ export function selectBestV7UserProfiles<
     if (st === 'running-active') score += 100;
     else if (st === 'running' || st === 'active') score += 80;
     else if (st === 'waiting') score += 50;
-    else if (st.includes('used') || st.includes('expired')) score += 10;
+    else if (isFinishedState(st)) score += 10;
     else score += 30;
 
     if (hasDate) score += 20;
@@ -282,26 +330,82 @@ export function selectBestV7UserProfiles<
     return score;
   };
 
-  const map = new Map<string, T>();
+  const rowsByUser = new Map<string, T[]>();
   for (const row of rows) {
     const key = String(row.user || '').trim().toLowerCase();
     if (!key || !String(row.profile || '').trim()) continue;
-    const prev = map.get(key);
-    if (!prev) {
-      map.set(key, row);
-      continue;
-    }
-    const prevScore = scoreRow(prev);
-    const nextScore = scoreRow(row);
-    if (nextScore > prevScore) {
-      map.set(key, row);
-    } else if (nextScore === prevScore) {
-      const prevDate = parseMikrotikDate(prev.endTime);
-      const nextDate = parseMikrotikDate(row.endTime);
-      if (nextDate && (!prevDate || nextDate.getTime() >= prevDate.getTime())) {
-        map.set(key, row);
+    const list = rowsByUser.get(key);
+    if (list) list.push(row);
+    else rowsByUser.set(key, [row]);
+  }
+
+  const map = new Map<string, T>();
+  for (const [key, userRows] of rowsByUser.entries()) {
+    let best = userRows[0];
+    let bestScore = scoreRow(best);
+    for (let i = 1; i < userRows.length; i++) {
+      const row = userRows[i];
+      const nextScore = scoreRow(row);
+      if (nextScore > bestScore) {
+        best = row;
+        bestScore = nextScore;
+      } else if (nextScore === bestScore) {
+        const prevDate = parseMikrotikDate(best.endTime);
+        const nextDate = parseMikrotikDate(row.endTime);
+        if (nextDate && (!prevDate || nextDate.getTime() >= prevDate.getTime())) {
+          best = row;
+        }
       }
     }
+
+    // Compute furthest Till time across all active/running/waiting stacked packages
+    const liveRows = userRows.filter(
+      (r) => !isFinishedState(String(r.state || '').trim().toLowerCase())
+    );
+    const pool = liveRows.length > 0 ? liveRows : userRows;
+
+    let maxDate: Date | null = null;
+    let sawUnlimited = false;
+    let queuedWaitingExtraMs = 0;
+
+    for (const r of pool) {
+      const rawEnd = String(r.endTime || '').trim();
+      const st = String(r.state || '').trim().toLowerCase();
+      if (isUnlimitedExpiryLiteral(rawEnd)) {
+        sawUnlimited = true;
+        continue;
+      }
+      const parsed = parseMikrotikDate(rawEnd);
+      if (parsed) {
+        if (!maxDate || parsed.getTime() > maxDate.getTime()) {
+          maxDate = parsed;
+        }
+      } else if (st === 'waiting' && profileValidityByName) {
+        const profKey = String(r.profile || '').trim().toLowerCase();
+        const valStr = profileValidityByName.get(profKey);
+        if (isUnlimitedExpiryLiteral(valStr)) {
+          sawUnlimited = true;
+        } else {
+          const ms = parseMikrotikDurationMs(valStr);
+          if (ms && ms > 0) queuedWaitingExtraMs += ms;
+        }
+      }
+    }
+
+    let combinedEndTime = best.endTime;
+    if (sawUnlimited && !maxDate) {
+      combinedEndTime = 'unlimited';
+    } else if (sawUnlimited && liveRows.length > 0) {
+      combinedEndTime = 'unlimited';
+    } else if (maxDate) {
+      const finalDate =
+        queuedWaitingExtraMs > 0
+          ? new Date(maxDate.getTime() + queuedWaitingExtraMs)
+          : maxDate;
+      combinedEndTime = formatExpiryTimestamp(finalDate);
+    }
+
+    map.set(key, { ...best, endTime: combinedEndTime });
   }
   return map;
 }
@@ -333,8 +437,8 @@ export function pickEffectiveValidity(
 
 /**
  * Extracts the latest payment timestamp per username (lowercased) from RouterOS v6
- * `/tool/user-manager/payment/print` rows. Used as a best-effort fallback when v6
- * omits both `end-time` and `left-time` on user rows.
+ * `/tool/user-manager/payment/print` rows (retained for reporting utilities only;
+ * no longer used to estimate package expiry).
  */
 export function extractLatestV6PaymentByUser(
   paymentRows: Array<Record<string, unknown>>
@@ -356,9 +460,10 @@ export function extractLatestV6PaymentByUser(
 }
 
 /**
- * Extracts a normalized expiry timestamp from RouterOS v6/v7 User Manager rows.
- * Supports direct end-time fields, v6 remaining `left-time` durations, `start-time` + `validity`,
- * and RouterOS v6 latest payment timestamp + `validity` fallback.
+ * Extracts a normalized expiry timestamp strictly from direct MikroTik User Manager
+ * date fields (`till-time` first, then RouterOS v7 `user-profile.endTime`, then direct
+ * profile end-time fields). Never estimates expiry from renewal, payment, start-time,
+ * or remaining-time calculations.
  */
 export function resolveMikrotikUserEndTime(input: {
   userRow: Record<string, unknown>;
@@ -367,20 +472,21 @@ export function resolveMikrotikUserEndTime(input: {
   latestV6Payment?: Date | null;
   nowMs?: number;
 }): string {
-  const nowMs = input.nowMs ?? Date.now();
   const u = input.userRow || {};
   const str = (key: string): string => String(u[key] ?? '').trim();
 
-  // 1. Direct expiry date fields across RouterOS v7 and v6
+  // Direct MikroTik User Manager expiry fields only — Till time has top priority
   const directCandidates = [
+    str('till-time'),
+    str('credit-till-time'),
     String(input.v7UserProfile?.endTime ?? '').trim(),
     str('actual-profile-end-time'),
     str('active-profile-end-time'),
     str('profile-end-time'),
-    str('till-time'),
     str('end-time'),
     str('valid-until'),
     str('valid-till'),
+    str('expire-time'),
     str('expires-at'),
   ].filter(Boolean);
 
@@ -393,41 +499,6 @@ export function resolveMikrotikUserEndTime(input: {
     const parsed = parseMikrotikDate(cand);
     if (parsed) {
       return formatExpiryTimestamp(parsed);
-    }
-  }
-
-  // 2. RouterOS v6 remaining-time fields (e.g., actual-profile-left="18d12h30m", left-time="2w4d")
-  const leftCandidates = [
-    str('actual-profile-left'),
-    str('profile-left'),
-    str('left-time'),
-    str('time-left'),
-  ].filter(Boolean);
-
-  for (const left of leftCandidates) {
-    const computed = computeEndTimeFromDuration(left, nowMs);
-    if (computed) return computed;
-  }
-
-  // 3. Start-time + profile validity fallback (works on v6 & v7 when start-time is recorded)
-  const startCandidates = [
-    String(input.v7UserProfile?.startTime ?? '').trim(),
-    str('actual-profile-start-time'),
-    str('start-time'),
-    str('first-login'),
-  ].filter(Boolean);
-
-  const validityMs = parseMikrotikDurationMs(input.profileValidity);
-  if (validityMs && validityMs > 0) {
-    for (const sc of startCandidates) {
-      const startDate = parseMikrotikDate(sc);
-      if (startDate) {
-        return formatExpiryTimestamp(new Date(startDate.getTime() + validityMs));
-      }
-    }
-    // 4. RouterOS v6 payment timestamp + profile validity fallback
-    if (input.latestV6Payment && !Number.isNaN(input.latestV6Payment.getTime())) {
-      return formatExpiryTimestamp(new Date(input.latestV6Payment.getTime() + validityMs));
     }
   }
 
@@ -450,7 +521,7 @@ export interface PackageExpiryInfo {
   daysRemaining: number | null;
   headline: string;
   isEstimated: boolean;
-  source: 'mikrotik' | 'estimated_renewal' | 'unlimited' | 'none';
+  source: 'mikrotik' | 'unlimited' | 'none';
   tone: 'emerald' | 'amber' | 'rose' | 'sky' | 'slate';
 }
 
@@ -472,12 +543,12 @@ export function formatArabicExpiredDays(daysAgo: number): string {
 
 /**
  * Evaluates live remaining days & formatted expiry date for display in Customer & Admin UI.
- * Prefers real `endTime` from MikroTik; falls back to `renewedAt + validity` if `endTime` is blank.
+ * Uses strictly the real `endTime` (Till time / end-time) pulled from MikroTik User Manager;
+ * never fabricates or estimates an expiry date from renewal history.
  */
 export function evaluatePackageExpiry(input: {
   endTime?: string | null;
   validity?: string | null;
-  renewedAt?: string | null;
   nowMs?: number;
 }): PackageExpiryInfo {
   const nowMs = input.nowMs ?? Date.now();
@@ -496,21 +567,9 @@ export function evaluatePackageExpiry(input: {
     };
   }
 
-  let resolvedDate = parseMikrotikDate(rawEnd);
-  let isEstimated = false;
-  let source: PackageExpiryInfo['source'] = resolvedDate ? 'mikrotik' : 'none';
-
-  // Fallback: compute from renewal date + package validity if MikroTik did not provide endTime
-  if (!resolvedDate && input.renewedAt) {
-    const renewedDate = parseMikrotikDate(input.renewedAt) || new Date(input.renewedAt);
-    const validRenew = renewedDate && !Number.isNaN(renewedDate.getTime());
-    const validityMs = parseMikrotikDurationMs(input.validity || '30d');
-    if (validRenew && validityMs && validityMs > 0) {
-      resolvedDate = new Date(renewedDate.getTime() + validityMs);
-      isEstimated = true;
-      source = 'estimated_renewal';
-    }
-  }
+  const resolvedDate = parseMikrotikDate(rawEnd);
+  const isEstimated = false;
+  const source: PackageExpiryInfo['source'] = resolvedDate ? 'mikrotik' : 'none';
 
   if (!resolvedDate) {
     if (isUnlimitedExpiryLiteral(input.validity)) {

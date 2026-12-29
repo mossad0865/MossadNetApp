@@ -97,3 +97,35 @@ func TestBuildFromUserManAndDelta(t *testing.T) {
 		t.Fatal("pause -> resume transition must trigger Firestore delta write")
 	}
 }
+
+func TestBuildFromUserManEndTimeAuthoritative(t *testing.T) {
+	cfg := DefaultConfig()
+	existing := Profile{
+		AccessKey: ComputePortalAccessKey("01012345678", "0000"),
+		Phone:     "01012345678",
+		Profile:   "10M-Monthly",
+		EndTime:   "2027-01-25 10:00:00",
+		Enabled:   true,
+	}
+
+	// Transient v6 /user outage (EndTimeAuthoritative=false) preserves existing EndTime for same profile
+	transientUser := ros.UMUser{
+		Name:                 "ahmed",
+		Phone:                "01012345678",
+		Profile:              "10M-Monthly",
+		EndTime:              "",
+		EndTimeAuthoritative: false,
+	}
+	builtTransient, ok := BuildFromUserMan(transientUser, cfg, &existing, "2026-12-29T00:00:00Z")
+	if !ok || builtTransient.EndTime != "2027-01-25 10:00:00" {
+		t.Fatalf("expected existing EndTime preserved on transient miss, got %q", builtTransient.EndTime)
+	}
+
+	// Authoritative empty read (e.g., User Manager reported "Not known") clears stale fake date
+	authEmptyUser := transientUser
+	authEmptyUser.EndTimeAuthoritative = true
+	builtAuthEmpty, ok := BuildFromUserMan(authEmptyUser, cfg, &existing, "2026-12-29T00:00:00Z")
+	if !ok || builtAuthEmpty.EndTime != "" {
+		t.Fatalf("expected stale EndTime cleared on authoritative empty read, got %q", builtAuthEmpty.EndTime)
+	}
+}

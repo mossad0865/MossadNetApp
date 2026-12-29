@@ -1,6 +1,10 @@
 import type { UserManSnapshot, UserManUser } from '../data/mikrotikDemo';
 import type { PortalConfig, PortalProfile } from '../types/netwatch';
-import { computeEndTimeFromDuration, formatExpiryTimestamp, parseMikrotikDate } from './packageExpiry';
+import {
+  formatExpiryTimestamp,
+  isUnlimitedExpiryLiteral,
+  parseMikrotikDate,
+} from './packageExpiry';
 
 const PORTAL_KEY_PEPPER = 'mousaad-network-portal-v1';
 
@@ -286,7 +290,73 @@ export function parseHumanBytes(raw: string): number | undefined {
 }
 
 /**
- * Extracts live subscriber usage metrics from MikroTik User Manager v6 /user HTML or v7 JSON response.
+ * Inspects a MikroTik User Manager `/user` HTML login page to discover the form action URL,
+ * username/password input names, and any hidden inputs (e.g. `subs` / `public-id`).
+ */
+export function extractMikrotikLoginForm(
+  html: string,
+  baseUrl: string
+): {
+  actionUrl: string;
+  userField: string;
+  passField: string;
+  hiddenFields: Record<string, string>;
+} {
+  const result = {
+    actionUrl: baseUrl,
+    userField: 'login',
+    passField: 'password',
+    hiddenFields: {} as Record<string, string>,
+  };
+  const text = String(html || '');
+  if (!text) return result;
+
+  const formMatch = text.match(/<form\b[^>]*>([\s\S]*?)<\/form>/i);
+  const formTagMatch = text.match(/<form\b([^>]*)>/i);
+  const formBody = formMatch ? formMatch[1] : text;
+
+  if (formTagMatch) {
+    const actionMatch = formTagMatch[1].match(/\baction\s*=\s*["']([^"']+)["']/i);
+    if (actionMatch && actionMatch[1].trim()) {
+      try {
+        result.actionUrl = new URL(actionMatch[1].trim(), baseUrl).toString();
+      } catch {
+        result.actionUrl = baseUrl;
+      }
+    }
+  }
+
+  let foundUserField = false;
+  let foundPassField = false;
+  const inputRegex = /<input\b([^>]*)>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = inputRegex.exec(formBody)) !== null) {
+    const attrs = m[1];
+    const typeM = attrs.match(/\btype\s*=\s*["']?([^"'\s>]+)["']?/i);
+    const nameM = attrs.match(/\bname\s*=\s*["']([^"']+)["']/i);
+    const valM = attrs.match(/\bvalue\s*=\s*["']([^"']*)["']/i);
+    if (!nameM) continue;
+    const type = (typeM?.[1] || 'text').toLowerCase();
+    const name = nameM[1].trim();
+    const value = valM?.[1] ?? '';
+
+    if (type === 'hidden') {
+      result.hiddenFields[name] = value;
+    } else if (type === 'password' && !foundPassField) {
+      result.passField = name;
+      foundPassField = true;
+    } else if ((type === 'text' || type === 'email' || type === '') && !foundUserField) {
+      result.userField = name;
+      foundUserField = true;
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Extracts live subscriber usage metrics & authoritative Till time from MikroTik User Manager
+ * v6 `/user` HTML or v7 `/um` JSON response. Never estimates expiry from remaining duration.
  */
 export function parseMikrotikUserPortalResponse(body: string): {
   authenticated: boolean;
@@ -301,29 +371,56 @@ export function parseMikrotikUserPortalResponse(body: string): {
   if (text.trim().startsWith('{') || text.trim().startsWith('[')) {
     try {
       const json = JSON.parse(text);
-      const obj = Array.isArray(json) ? json[0] : json;
+      const list = Array.isArray(json) ? json : [json];
+      const obj = list[0];
       if (obj && typeof obj === 'object') {
         const usage: LivePortalUsage = {};
         if (obj.profile || obj['actual-profile']) usage.profile = String(obj.profile || obj['actual-profile']);
         if (obj['download-used'] != null) usage.downloadUsed = Number(obj['download-used']) || 0;
         if (obj['upload-used'] != null) usage.uploadUsed = Number(obj['upload-used']) || 0;
         if (obj['uptime-used']) usage.uptimeUsed = String(obj['uptime-used']);
-        const rawEnd =
-          obj['end-time'] ||
-          obj['actual-profile-end-time'] ||
-          obj['till-time'] ||
-          obj['valid-until'];
-        if (rawEnd) {
-          const parsedEnd = parseMikrotikDate(String(rawEnd));
-          usage.endTime = parsedEnd ? formatExpiryTimestamp(parsedEnd) : String(rawEnd);
-        } else if (obj['actual-profile-left'] || obj['left-time']) {
-          const computed = computeEndTimeFromDuration(
-            String(obj['actual-profile-left'] || obj['left-time'])
-          );
-          if (computed) usage.endTime = computed;
+
+        // Direct User Manager date fields — Till time first, picking furthest valid date across array items
+        let maxDate: Date | null = null;
+        let sawUnlimited = false;
+        for (const item of list) {
+          if (!item || typeof item !== 'object') continue;
+          const candidates = [
+            item['till-time'],
+            item['credit-till-time'],
+            item['end-time'],
+            item['actual-profile-end-time'],
+            item['valid-until'],
+            item['valid-till'],
+          ];
+          for (const rawEnd of candidates) {
+            if (rawEnd == null) continue;
+            const s = String(rawEnd).trim();
+            if (!s) continue;
+            if (isUnlimitedExpiryLiteral(s)) {
+              sawUnlimited = true;
+              continue;
+            }
+            const parsedEnd = parseMikrotikDate(s);
+            if (parsedEnd && (!maxDate || parsedEnd.getTime() > maxDate.getTime())) {
+              maxDate = parsedEnd;
+              break;
+            }
+          }
         }
+        if (maxDate) {
+          usage.endTime = formatExpiryTimestamp(maxDate);
+        } else if (sawUnlimited) {
+          usage.endTime = 'unlimited';
+        }
+
         if (obj['transfer-limit'] != null) usage.transferLimit = Number(obj['transfer-limit']) || 0;
-        if (usage.downloadUsed != null || usage.uploadUsed != null || usage.profile) {
+        if (
+          usage.downloadUsed != null ||
+          usage.uploadUsed != null ||
+          usage.profile ||
+          usage.endTime
+        ) {
           return { authenticated: true, usage };
         }
       }
@@ -338,6 +435,7 @@ export function parseMikrotikUserPortalResponse(body: string): {
     (lower.includes('name="password"') || lower.includes("name='password'") || lower.includes('type="password"')) &&
     !lower.includes('logout') &&
     !lower.includes('sign out') &&
+    !lower.includes('till time') &&
     !lower.includes('download used') &&
     !lower.includes('uptime used');
 
@@ -346,14 +444,38 @@ export function parseMikrotikUserPortalResponse(body: string): {
   }
 
   const usage: LivePortalUsage = {};
+  let bestTillDate: Date | null = null;
+  let bestFallbackEndDate: Date | null = null;
+  let sawTillUnlimited = false;
+  let sawFallbackUnlimited = false;
 
-  // Strip HTML tags into clean label -> value pairs for table rows <tr><td>Label</td><td>Value</td></tr>
-  const pairRegex = /<t[hd][^>]*>([^<]{1,80})<\/t[hd]>\s*<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/gi;
+  const considerExpiryValue = (val: string, isTillTime: boolean) => {
+    const clean = val.replace(/\s+/g, ' ').trim();
+    if (!clean) return;
+    if (isUnlimitedExpiryLiteral(clean)) {
+      if (isTillTime) sawTillUnlimited = true;
+      else sawFallbackUnlimited = true;
+      return;
+    }
+    const parsed = parseMikrotikDate(clean);
+    if (!parsed) return;
+    if (isTillTime) {
+      if (!bestTillDate || parsed.getTime() > bestTillDate.getTime()) {
+        bestTillDate = parsed;
+      }
+    } else if (!bestFallbackEndDate || parsed.getTime() > bestFallbackEndDate.getTime()) {
+      bestFallbackEndDate = parsed;
+    }
+  };
+
+  // Parse <tr><td>/<th> pairs AND <dt>/<dd> pairs
+  const pairRegex =
+    /<(?:t[hd]|dt)[^>]*>([\s\S]{1,120}?)<\/(?:t[hd]|dt)>\s*<(?:t[hd]|dd)[^>]*>([\s\S]{1,220}?)<\/(?:t[hd]|dd)>/gi;
   let match: RegExpExecArray | null;
   while ((match = pairRegex.exec(text)) !== null) {
-    const label = match[1].replace(/\s+/g, ' ').trim().toLowerCase();
+    const label = match[1].replace(/<[^>]+>/g, ' ').replace(/[:\s]+/g, ' ').trim().toLowerCase();
     const val = match[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-    if (!val) continue;
+    if (!label || !val) continue;
 
     if ((label.includes('download') && !label.includes('limit')) || label.includes('التحميل')) {
       const b = parseHumanBytes(val);
@@ -371,24 +493,55 @@ export function parseMikrotikUserPortalResponse(body: string): {
       usage.uptimeLeft = val;
     } else if (label.includes('uptime')) {
       usage.uptimeUsed = val;
-    } else if (label.includes('profile') || label.includes('الباقة')) {
-      usage.profile = val;
     } else if (
-      label.includes('expir') ||
-      label.includes('end time') ||
-      label.includes('valid till') ||
+      ((label.includes('actual') || label.includes('active')) && label.includes('profile')) ||
+      label === 'profile' ||
+      label.includes('الباقة')
+    ) {
+      if (!usage.profile) usage.profile = val;
+    } else if (
       label.includes('till time') ||
+      label.includes('till-time') ||
+      label.includes('valid till') ||
+      label.includes('valid until')
+    ) {
+      considerExpiryValue(val, true);
+    } else if (
+      label.includes('end time') ||
+      label.includes('end-time') ||
+      label.includes('expir') ||
       label.includes('الانتهاء')
     ) {
-      const parsedEnd = parseMikrotikDate(val);
-      usage.endTime = parsedEnd ? formatExpiryTimestamp(parsedEnd) : val;
-    } else if (
-      !usage.endTime &&
-      (label.includes('time left') || label.includes('left time') || label.includes('الوقت المتبقي'))
-    ) {
-      const computed = computeEndTimeFromDuration(val);
-      if (computed) usage.endTime = computed;
+      considerExpiryValue(val, false);
     }
+  }
+
+  // Also scan plain/stripped text for inline "Till time: <date>" or "End time: <date>"
+  const plainText = text
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, '\n');
+
+  const inlineTillRe =
+    /(?:till[\s-]*time|valid[\s-]*(?:till|until))\s*[:=]?\s*([a-zA-Z]{3}\/\d{1,2}\/\d{4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?|\d{1,2}[-/.]\d{1,2}[-/.]\d{4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?|unlimited)/gi;
+  while ((match = inlineTillRe.exec(plainText)) !== null) {
+    considerExpiryValue(match[1], true);
+  }
+
+  const inlineEndRe =
+    /(?:end[\s-]*time)\s*[:=]?\s*([a-zA-Z]{3}\/\d{1,2}\/\d{4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?|\d{1,2}[-/.]\d{1,2}[-/.]\d{4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?|unlimited)/gi;
+  while ((match = inlineEndRe.exec(plainText)) !== null) {
+    considerExpiryValue(match[1], false);
+  }
+
+  if (bestTillDate) {
+    usage.endTime = formatExpiryTimestamp(bestTillDate);
+  } else if (sawTillUnlimited) {
+    usage.endTime = 'unlimited';
+  } else if (bestFallbackEndDate) {
+    usage.endTime = formatExpiryTimestamp(bestFallbackEndDate);
+  } else if (sawFallbackUnlimited) {
+    usage.endTime = 'unlimited';
   }
 
   const hasData =
@@ -396,6 +549,9 @@ export function parseMikrotikUserPortalResponse(body: string): {
     usage.uploadUsed !== undefined ||
     usage.uptimeUsed !== undefined ||
     usage.profile !== undefined ||
+    usage.endTime !== undefined ||
+    lower.includes('till time') ||
+    lower.includes('actual profile') ||
     lower.includes('logout') ||
     lower.includes('sessions');
 

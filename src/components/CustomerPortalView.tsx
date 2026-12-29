@@ -207,20 +207,9 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
       evaluatePackageExpiry({
         endTime: customerProfile?.endTime,
         validity: effectiveCurrentValidity || undefined,
-        renewedAt:
-          customerRenewalRequest?.status === 'approved'
-            ? customerRenewalRequest.reviewedAt || customerRenewalRequest.createdAt
-            : undefined,
         nowMs,
       }),
-    [
-      customerProfile?.endTime,
-      effectiveCurrentValidity,
-      customerRenewalRequest?.status,
-      customerRenewalRequest?.reviewedAt,
-      customerRenewalRequest?.createdAt,
-      nowMs,
-    ]
+    [customerProfile?.endTime, effectiveCurrentValidity, nowMs]
   );
 
   const expiryToneText =
@@ -1109,11 +1098,6 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                       <span className="font-mono-num" dir="ltr">
                         {expiryInfo.formattedDate}
                       </span>
-                      {expiryInfo.isEstimated && (
-                        <span className="text-[10px] text-slate-400 dark:text-slate-500">
-                          · محسوب من التجديد
-                        </span>
-                      )}
                     </div>
                   )}
                 </div>
@@ -1302,11 +1286,6 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
                           {expiryInfo.formattedDate}
                         </span>
                       </>
-                    )}
-                    {expiryInfo.isEstimated && (
-                      <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
-                        (محسوب من التجديد)
-                      </span>
                     )}
                   </div>
                 </div>

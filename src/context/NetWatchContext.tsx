@@ -1776,7 +1776,15 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                       online: rebuilt.online,
                       customerPaused:
                         rebuilt.status === 'disabled' && Boolean(existingProfile?.customerPaused),
-                      endTime: rebuilt.endTime || existingProfile?.endTime,
+                      endTime:
+                        rebuilt.endTime ||
+                        (existingProfile &&
+                        (!rebuilt.profile ||
+                          !existingProfile.profile ||
+                          rebuilt.profile.trim().toLowerCase() ===
+                            existingProfile.profile.trim().toLowerCase())
+                          ? existingProfile.endTime
+                          : ''),
                       lastSyncedAt: nowIso,
                     };
                     const cleanPayload = sanitizePortalProfileForCloud(

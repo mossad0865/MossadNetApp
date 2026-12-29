@@ -35,6 +35,17 @@ test('parseMikrotikDate parses RouterOS v6/v7 classic, ISO, SQL, and DMY date fo
   assert.equal(parseMikrotikDate('unlimited'), null);
   assert.equal(parseMikrotikDate('none'), null);
   assert.equal(parseMikrotikDate('غير محدد'), null);
+  assert.equal(parseMikrotikDate('Not known'), null);
+  assert.equal(parseMikrotikDate('unknown'), null);
+  assert.equal(parseMikrotikDate('Not set'), null);
+
+  const dotDate = parseMikrotikDate('2027.04.15 10:20:30');
+  assert.ok(dotDate);
+  assert.equal(formatExpiryDateDisplay(dotDate), '2027/04/15');
+
+  const monthSpace = parseMikrotikDate('mar 28 2027 14:30:00');
+  assert.ok(monthSpace);
+  assert.equal(formatExpiryDateDisplay(monthSpace), '2027/03/28');
 });
 
 test('parseMikrotikDurationMs parses RouterOS durations and Arabic labels accurately', () => {
@@ -50,23 +61,48 @@ test('parseMikrotikDurationMs parses RouterOS durations and Arabic labels accura
   assert.equal(parseMikrotikDurationMs('0s'), null);
 });
 
-test('selectBestV7UserProfiles matches case-insensitively and prefers running-active over expired history', () => {
+test('selectBestV7UserProfiles picks active profile while aggregating furthest expiry across stacked packages', () => {
   const rows = [
     { user: 'Ahmed', profile: 'Old-10M', state: 'used', endTime: '2026-01-01 00:00:00' },
     { user: 'ahmed', profile: 'Home-20M', state: 'running-active', endTime: '2027-01-20 23:59:00' },
+    { user: 'ahmed', profile: 'Home-20M', state: 'waiting', endTime: '2027-02-19 23:59:00' },
+    { user: 'ahmed', profile: 'Home-20M', state: 'waiting', endTime: '2027-03-21 23:59:00' },
     { user: 'SARA', profile: 'Home-10M', state: 'waiting', endTime: '' },
   ];
 
   const map = selectBestV7UserProfiles(rows);
   assert.equal(map.get('ahmed')?.profile, 'Home-20M');
-  assert.equal(map.get('ahmed')?.endTime, '2027-01-20 23:59:00');
+  assert.equal(map.get('ahmed')?.state, 'running-active');
+  assert.equal(map.get('ahmed')?.endTime, '2027-03-21 23:59:00');
   assert.equal(map.get('sara')?.profile, 'Home-10M');
+  assert.equal(map.get('sara')?.endTime, '');
+
+  // Queued waiting profiles without explicit end-time extend an active row's real end-time
+  const queuedRows = [
+    { user: 'omar', profile: 'Home-10M', state: 'running-active', endTime: '2027-01-20 12:00:00' },
+    { user: 'omar', profile: 'Home-10M', state: 'waiting', endTime: '' },
+    { user: 'omar', profile: 'Home-10M', state: 'waiting', endTime: '' },
+  ];
+  const validityMap = new Map<string, string>([['home-10m', '30d']]);
+  const queuedMap = selectBestV7UserProfiles(queuedRows, validityMap);
+  assert.equal(queuedMap.get('omar')?.endTime, '2027-03-21 12:00:00');
 });
 
-test('resolveMikrotikUserEndTime extracts v7 end-time, v6 actual-profile-end-time, v6 left-time, and start+validity', () => {
+test('resolveMikrotikUserEndTime reads only direct User Manager fields (till-time first) and never fabricates from left-time/start/payment', () => {
   const nowMs = new Date(2026, 11, 28, 12, 0, 0).getTime(); // 2026-12-28 12:00:00
 
-  // 1. RouterOS v7 direct end-time
+  // 1. till-time takes top priority over actual-profile-end-time & v7 end-time
+  const tillWins = resolveMikrotikUserEndTime({
+    userRow: {
+      'till-time': 'mar/28/2027 14:30:00',
+      'actual-profile-end-time': 'jan/10/2027 18:00:00',
+    },
+    v7UserProfile: { endTime: 'jan/20/2027 23:59:00', state: 'running-active' },
+    nowMs,
+  });
+  assert.equal(tillWins, '2027-03-28 14:30:00');
+
+  // 2. RouterOS v7 direct end-time
   const v7 = resolveMikrotikUserEndTime({
     userRow: {},
     v7UserProfile: { endTime: 'jan/20/2027 23:59:00', state: 'running-active' },
@@ -74,27 +110,23 @@ test('resolveMikrotikUserEndTime extracts v7 end-time, v6 actual-profile-end-tim
   });
   assert.equal(v7, '2027-01-20 23:59:00');
 
-  // 2. RouterOS v6 actual-profile-end-time
+  // 3. RouterOS v6 actual-profile-end-time
   const v6Direct = resolveMikrotikUserEndTime({
     userRow: { 'actual-profile-end-time': 'jan/10/2027 18:00:00' },
     nowMs,
   });
   assert.equal(v6Direct, '2027-01-10 18:00:00');
 
-  // 3. RouterOS v6 remaining left-time ("10d")
-  const v6Left = resolveMikrotikUserEndTime({
-    userRow: { 'actual-profile-left': '10d' },
-    nowMs,
-  });
-  assert.equal(v6Left, '2027-01-07 12:00:00');
-
-  // 4. start-time + validity fallback
-  const fromStart = resolveMikrotikUserEndTime({
-    userRow: { 'start-time': '2026-12-20 08:00:00' },
-    profileValidity: '30d',
-    nowMs,
-  });
-  assert.equal(fromStart, '2027-01-19 08:00:00');
+  // 4. Must NOT fabricate from left-time, start-time+validity, or payment history
+  assert.equal(
+    resolveMikrotikUserEndTime({
+      userRow: { 'actual-profile-left': '10d', 'start-time': '2026-12-20 08:00:00' },
+      profileValidity: '30d',
+      latestV6Payment: new Date(2026, 11, 20, 14, 30, 0),
+      nowMs,
+    }),
+    ''
+  );
 
   // 5. Unlimited literal
   const unlim = resolveMikrotikUserEndTime({
@@ -104,7 +136,7 @@ test('resolveMikrotikUserEndTime extracts v7 end-time, v6 actual-profile-end-tim
   assert.equal(unlim, 'unlimited');
 });
 
-test('evaluatePackageExpiry calculates accurate live remaining days, Arabic grammar, urgency tones, and renewal fallback', () => {
+test('evaluatePackageExpiry calculates accurate live remaining days, Arabic grammar, urgency tones, and returns unknown when endTime is blank', () => {
   const nowMs = new Date(2026, 11, 28, 10, 0, 0).getTime(); // 2026-12-28 10:00
 
   // Active (18 days left)
@@ -115,6 +147,14 @@ test('evaluatePackageExpiry calculates accurate live remaining days, Arabic gram
   assert.equal(active.formattedDate, '2027/01/15');
   assert.equal(active.tone, 'emerald');
   assert.equal(active.isEstimated, false);
+  assert.equal(active.source, 'mikrotik');
+
+  // Stacked packages (90 days left -> 3 months ahead)
+  const stacked = evaluatePackageExpiry({ endTime: '2027-03-28 23:59:00', nowMs });
+  assert.equal(stacked.status, 'active');
+  assert.equal(stacked.daysRemaining, 90);
+  assert.equal(stacked.formattedDate, '2027/03/28');
+  assert.equal(stacked.isEstimated, false);
 
   // Expiring soon (3 days left)
   const soon = evaluatePackageExpiry({ endTime: '2026-12-31 23:59:00', nowMs });
@@ -140,20 +180,17 @@ test('evaluatePackageExpiry calculates accurate live remaining days, Arabic gram
   assert.equal(expired.headline, 'منتهية منذ يومين');
   assert.equal(expired.tone, 'rose');
 
-  // Renewal + validity fallback when MikroTik endTime is blank
-  const fallback = evaluatePackageExpiry({
+  // Blank endTime must remain unknown (never fabricated from renewal)
+  const unknown = evaluatePackageExpiry({
     endTime: '',
     validity: '30d',
-    renewedAt: '2026-12-20 10:00:00',
     nowMs,
   });
-  assert.equal(fallback.status, 'active');
-  assert.equal(fallback.daysRemaining, 22);
-  assert.equal(fallback.formattedDate, '2027/01/19');
-  assert.equal(fallback.isEstimated, true);
-  assert.equal(fallback.source, 'estimated_renewal');
+  assert.equal(unknown.status, 'unknown');
+  assert.equal(unknown.isEstimated, false);
+  assert.equal(unknown.source, 'none');
 
-  // Helper sanity check
+  // Helper sanity check (used only in demo mode)
   assert.equal(computeEndTimeFromDuration('30d', nowMs), '2027-01-27 10:00:00');
 });
 
@@ -221,7 +258,7 @@ test('pickEffectiveValidity skips unlimited/blank literals when a concrete fallb
   assert.equal(pickEffectiveValidity('', 'none', undefined), '');
 });
 
-test('extractLatestV6PaymentByUser and resolveMikrotikUserEndTime compute RouterOS v6 expiry from latest payment', () => {
+test('extractLatestV6PaymentByUser extracts latest payment date without affecting resolveMikrotikUserEndTime', () => {
   const payments = [
     { user: 'Ahmed', 'trans-end': 'nov/15/2026 10:00:00' },
     { user: 'ahmed', 'trans-end': 'dec/20/2026 14:30:00' },
@@ -230,12 +267,13 @@ test('extractLatestV6PaymentByUser and resolveMikrotikUserEndTime compute Router
   const latestMap = extractLatestV6PaymentByUser(payments);
   assert.equal(latestMap.size, 2);
 
-  const v6FromPayment = resolveMikrotikUserEndTime({
+  // Payment history must NOT fabricate package expiry
+  const endTime = resolveMikrotikUserEndTime({
     userRow: { username: 'ahmed' },
     profileValidity: '4w2d',
     latestV6Payment: latestMap.get('ahmed'),
   });
-  assert.equal(v6FromPayment, '2027-01-19 14:30:00');
+  assert.equal(endTime, '');
 });
 
 test('evaluatePackageExpiry uses consistent calendar days for recently expired packages', () => {

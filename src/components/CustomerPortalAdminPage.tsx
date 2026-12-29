@@ -31,7 +31,6 @@ import {
   X,
 } from 'lucide-react';
 import { useNetWatch } from '../context/NetWatchContext';
-import { useWispOps } from '../context/WispOpsContext';
 import {
   computePortalAccessKey,
   normalizePortalIdentifier,
@@ -88,24 +87,6 @@ export const CustomerPortalAdminPage: React.FC = () => {
     deletePortalProfile,
     pushAllLocalToFirebase,
   } = useNetWatch();
-  const { renewalRequests } = useWispOps();
-
-  const latestApprovedRenewalByKey = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const r of renewalRequests) {
-      if (r.status !== 'approved') continue;
-      const ts = r.reviewedAt || r.createdAt;
-      if (!ts) continue;
-      const keys = [r.accessKey, (r.umUsername || '').trim().toLowerCase()].filter(Boolean);
-      for (const k of keys) {
-        const prev = map.get(k);
-        if (!prev || ts > prev) {
-          map.set(k, ts);
-        }
-      }
-    }
-    return map;
-  }, [renewalRequests]);
 
   // Config form state
   const [cfg, setCfg] = useState<PortalConfig>(portalConfig);
@@ -1218,13 +1199,9 @@ export const CustomerPortalAdminPage: React.FC = () => {
                     p.uptimeLimit
                   );
                   const validityArabic = formatMikrotikValidityArabic(effectiveValidity);
-                  const latestRenewedAt =
-                    latestApprovedRenewalByKey.get(p.accessKey) ||
-                    latestApprovedRenewalByKey.get((p.umUsername || '').trim().toLowerCase());
                   const exp = evaluatePackageExpiry({
                     endTime: p.endTime,
                     validity: effectiveValidity,
-                    renewedAt: latestRenewedAt,
                     nowMs,
                   });
                   return (
