@@ -202,14 +202,26 @@ export const CustomerPortalView: React.FC<Props> = ({ darkMode, onToggleDarkMode
     customerProfile?.uptimeLimit
   );
 
+  const lastApprovedRenewalAt = useMemo(() => {
+    if (
+      customerRenewalRequest &&
+      customerRenewalRequest.status === 'approved' &&
+      customerRenewalRequest.executionStatus !== 'failed'
+    ) {
+      return customerRenewalRequest.reviewedAt || customerRenewalRequest.createdAt || undefined;
+    }
+    return undefined;
+  }, [customerRenewalRequest]);
+
   const expiryInfo = useMemo(
     () =>
       evaluatePackageExpiry({
         endTime: customerProfile?.endTime,
         validity: effectiveCurrentValidity || undefined,
+        renewedAt: lastApprovedRenewalAt,
         nowMs,
       }),
-    [customerProfile?.endTime, effectiveCurrentValidity, nowMs]
+    [customerProfile?.endTime, effectiveCurrentValidity, lastApprovedRenewalAt, nowMs]
   );
 
   const expiryToneText =

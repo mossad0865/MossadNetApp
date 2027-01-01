@@ -155,6 +155,20 @@ func TestExtractV6PortalTillTime(t *testing.T) {
 		t.Fatalf("ExtractV6PortalTillTime Unlimited = (%q, %v), want (unlimited, true)", et3, auth3)
 	}
 
+	// Horizontal multi-column Profiles table (RouterOS v6 /user Profiles tab)
+	multiColHTML := `<html><body>
+		<a href="/user?logout=1">Logout</a>
+		<table>
+			<tr><th>Profile</th><th>State</th><th>Till time</th></tr>
+			<tr><td>10M-Month</td><td>Active</td><td>feb/19/2027 10:00:00</td></tr>
+			<tr><td>10M-Month</td><td>Waiting</td><td>mar/21/2027 10:00:00</td></tr>
+		</table>
+	</body></html>`
+	etMulti, authMulti := ExtractV6PortalTillTime(multiColHTML)
+	if !authMulti || etMulti != "2027-03-21 10:00:00" {
+		t.Fatalf("ExtractV6PortalTillTime multi-col = (%q, %v), want (2027-03-21 10:00:00, true)", etMulti, authMulti)
+	}
+
 	// Login page returns authenticated=false
 	loginHTML := `<html><body><form action="/user"><input name="name"/><input type="password" name="password"/></form></body></html>`
 	et4, auth4 := ExtractV6PortalTillTime(loginHTML)

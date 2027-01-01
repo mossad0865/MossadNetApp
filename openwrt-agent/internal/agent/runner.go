@@ -260,12 +260,15 @@ func (r *Runner) enrichV6TillTimes(ctx context.Context, snap *ros.UMSnapshot, cf
 				}
 				if auth {
 					u.EndTime = et
-					u.EndTimeAuthoritative = true
+					// On v6, only treat non-empty Till time as authoritative so "Not known" on a
+					// freshly renewed first-auth profile does not wipe a valid renewal-calculated date.
+					isAuth := strings.TrimSpace(et) != ""
+					u.EndTimeAuthoritative = isAuth
 					lowerName := strings.ToLower(strings.TrimSpace(u.Name))
 					abortMu.Lock()
 					cacheUpdate[lowerName] = v6TillCacheEntry{
 						endTime:       et,
-						authoritative: true,
+						authoritative: isAuth,
 						fetchedAt:     time.Now(),
 					}
 					abortMu.Unlock()
@@ -1238,6 +1241,22 @@ func (r *Runner) executePendingCommands(ctx context.Context, fb *firebase.Client
 					hasRefreshed = true
 				}
 				if hasRefreshed {
+					if strings.TrimSpace(refreshed.EndTime) == "" {
+						effVal := strings.TrimSpace(refreshed.Validity)
+						if effVal == "" && existingPtr != nil {
+							effVal = strings.TrimSpace(existingPtr.Validity)
+						}
+						if effVal == "" {
+							effVal = "30d"
+						}
+						if !strings.EqualFold(effVal, "unlimited") && !strings.EqualFold(effVal, "infinite") && effVal != "مفتوح" {
+							if calcEnd := ros.ComputeEndTimeFromValidity(effVal, nowTime); calcEnd != "" {
+								refreshed.EndTime = calcEnd
+							} else if fallbackEnd := ros.ComputeEndTimeFromValidity("30d", nowTime); fallbackEnd != "" {
+								refreshed.EndTime = fallbackEnd
+							}
+						}
+					}
 					refreshed.AccessKey = targetKey
 					refreshed.Enabled = true
 					refreshed.CustomerPaused = false

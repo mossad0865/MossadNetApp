@@ -460,10 +460,13 @@ export function extractLatestV6PaymentByUser(
 }
 
 /**
- * Extracts a normalized expiry timestamp strictly from direct MikroTik User Manager
- * date fields (`till-time` first, then RouterOS v7 `user-profile.endTime`, then direct
- * profile end-time fields). Never estimates expiry from renewal, payment, start-time,
- * or remaining-time calculations.
+ * Extracts a normalized expiry timestamp from MikroTik User Manager data.
+ * Priority:
+ *  1. Direct MikroTik User Manager date fields (`till-time`, `credit-till-time`,
+ *     RouterOS v7 `user-profile.endTime`, `actual-profile-end-time`, `end-time`, etc.).
+ *  2. RouterOS v6 fallback: when direct `till-time` is omitted by v6 Binary API,
+ *     if an approved `/tool/user-manager/payment` timestamp + finite profile `validity`
+ *     exist and the user currently holds an active profile, compute `payment + validity`.
  */
 export function resolveMikrotikUserEndTime(input: {
   userRow: Record<string, unknown>;
@@ -475,7 +478,7 @@ export function resolveMikrotikUserEndTime(input: {
   const u = input.userRow || {};
   const str = (key: string): string => String(u[key] ?? '').trim();
 
-  // Direct MikroTik User Manager expiry fields only — Till time has top priority
+  // 1. Direct MikroTik User Manager expiry fields — Till time / v7 end-time have top priority
   const directCandidates = [
     str('till-time'),
     str('credit-till-time'),
@@ -503,6 +506,17 @@ export function resolveMikrotikUserEndTime(input: {
   }
 
   if (sawUnlimited) return 'unlimited';
+
+  // 2. RouterOS v6 Binary API fallback: latest payment timestamp + finite profile validity
+  if (input.latestV6Payment && !input.v7UserProfile) {
+    const actualProf = str('actual-profile') || str('profile');
+    const validity = String(input.profileValidity ?? '').trim();
+    if (actualProf && validity && !isUnlimitedExpiryLiteral(validity)) {
+      const computed = computeEndTimeFromDuration(validity, input.latestV6Payment.getTime());
+      if (computed) return computed;
+    }
+  }
+
   return '';
 }
 
@@ -521,7 +535,7 @@ export interface PackageExpiryInfo {
   daysRemaining: number | null;
   headline: string;
   isEstimated: boolean;
-  source: 'mikrotik' | 'unlimited' | 'none';
+  source: 'mikrotik' | 'renewal' | 'unlimited' | 'none';
   tone: 'emerald' | 'amber' | 'rose' | 'sky' | 'slate';
 }
 
@@ -543,12 +557,14 @@ export function formatArabicExpiredDays(daysAgo: number): string {
 
 /**
  * Evaluates live remaining days & formatted expiry date for display in Customer & Admin UI.
- * Uses strictly the real `endTime` (Till time / end-time) pulled from MikroTik User Manager;
- * never fabricates or estimates an expiry date from renewal history.
+ * Priority:
+ *  1. Direct `endTime` (`Till time` / `end-time`) synced from MikroTik or recorded at renewal.
+ *  2. Fallback when `endTime` is absent (common on RouterOS v6): compute from `renewedAt` + `validity`.
  */
 export function evaluatePackageExpiry(input: {
   endTime?: string | null;
   validity?: string | null;
+  renewedAt?: string | null;
   nowMs?: number;
 }): PackageExpiryInfo {
   const nowMs = input.nowMs ?? Date.now();
@@ -567,9 +583,23 @@ export function evaluatePackageExpiry(input: {
     };
   }
 
-  const resolvedDate = parseMikrotikDate(rawEnd);
-  const isEstimated = false;
-  const source: PackageExpiryInfo['source'] = resolvedDate ? 'mikrotik' : 'none';
+  let resolvedDate = parseMikrotikDate(rawEnd);
+  let isEstimated = false;
+  let source: PackageExpiryInfo['source'] = resolvedDate ? 'mikrotik' : 'none';
+
+  // Fallback for RouterOS v6 when MikroTik did not expose Till time: derive from approved renewal + validity
+  if (!resolvedDate && input.renewedAt) {
+    const rawValidity = String(input.validity ?? '').trim();
+    if (!isUnlimitedExpiryLiteral(rawValidity)) {
+      const renewedDate = parseMikrotikDate(input.renewedAt);
+      const durMs = parseMikrotikDurationMs(rawValidity || '30d');
+      if (renewedDate && durMs && durMs > 0) {
+        resolvedDate = new Date(renewedDate.getTime() + durMs);
+        isEstimated = true;
+        source = 'renewal';
+      }
+    }
+  }
 
   if (!resolvedDate) {
     if (isUnlimitedExpiryLiteral(input.validity)) {

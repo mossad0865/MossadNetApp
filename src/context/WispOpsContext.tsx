@@ -1075,10 +1075,16 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 : null;
             const effectiveValidity =
               pickEffectiveValidity(rebuilt?.validity, catalogOrPrevValidity) || catalogOrPrevValidity;
-            // Always take the real expiry directly from MikroTik User Manager's `Till time` / `end-time`.
-            // Never fabricate an estimated date from renewal time or validity, and never carry over a stale pre-renewal date.
-            const resolvedEndTime =
+            // Prefer real expiry directly from MikroTik User Manager (`Till time` / `end-time`).
+            // On RouterOS v6 when MikroTik does not return `Till time`, compute expiry from renewal time + validity.
+            const mikrotikEnd =
               rebuilt?.endTime && rebuilt.endTime !== 'غير محدد' ? rebuilt.endTime : '';
+            const fallbackRenewalEnd = isUnlimitedExpiryLiteral(effectiveValidity)
+              ? 'unlimited'
+              : computeEndTimeFromDuration(effectiveValidity, Date.now()) ||
+                computeEndTimeFromDuration('30d', Date.now()) ||
+                '';
+            const resolvedEndTime = mikrotikEnd || fallbackRenewalEnd;
             await savePortalProfile({
               ...matchedProfile,
               ...(rebuilt
@@ -1092,7 +1098,7 @@ export const WispOpsProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 : {
                     profile: effectiveProfile,
                     validity: effectiveValidity,
-                    endTime: '',
+                    endTime: fallbackRenewalEnd,
                   }),
               status: 'active',
               customerPaused: false,

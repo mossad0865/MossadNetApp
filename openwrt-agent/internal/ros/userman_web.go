@@ -27,6 +27,9 @@ var (
 	inputTagRe     = regexp.MustCompile(`(?is)<input\b([^>]*)/?>`)
 	attrRe         = regexp.MustCompile(`(?is)([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>` + "`" + `]+))`)
 	htmlPairRe     = regexp.MustCompile(`(?is)<(?:t[hd]|dt)\b[^>]*>([\s\S]{1,140}?)</(?:t[hd]|dt)>\s*<(?:t[hd]|dd)\b[^>]*>([\s\S]{1,240}?)</(?:t[hd]|dd)>`)
+	htmlTableRe    = regexp.MustCompile(`(?is)<table\b[^>]*>([\s\S]*?)</table>`)
+	htmlRowRe      = regexp.MustCompile(`(?is)<tr\b[^>]*>([\s\S]*?)</tr>`)
+	htmlCellRe     = regexp.MustCompile(`(?is)<t[hd]\b[^>]*>([\s\S]*?)</t[hd]>`)
 	scriptStyleRe  = regexp.MustCompile(`(?is)<(?:script|style)\b[^>]*>[\s\S]*?</(?:script|style)>`)
 	htmlTagRe      = regexp.MustCompile(`<[^>]+>`)
 	wsCollapseRe   = regexp.MustCompile(`\s+`)
@@ -305,6 +308,52 @@ func ExtractV6PortalTillTime(body string) (endTime string, authenticated bool) {
 		}
 	}
 
+	// 3b. Parse horizontal multi-column HTML tables (e.g. RouterOS v6 /user Profiles tab)
+	for _, tm := range htmlTableRe.FindAllStringSubmatch(trimmed, -1) {
+		rows := htmlRowRe.FindAllStringSubmatch(tm[1], -1)
+		if len(rows) < 2 {
+			continue
+		}
+		headerMatches := htmlCellRe.FindAllStringSubmatch(rows[0][1], -1)
+		if len(headerMatches) < 2 {
+			continue
+		}
+		var tillCols, endCols []int
+		for idx, hm := range headerMatches {
+			hdr := strings.ToLower(strings.Trim(stripTagsClean(hm[1]), ": "))
+			switch {
+			case strings.Contains(hdr, "till time") ||
+				strings.Contains(hdr, "till-time") ||
+				strings.Contains(hdr, "valid till") ||
+				strings.Contains(hdr, "valid until"):
+				tillCols = append(tillCols, idx)
+				sawStatusSignal = true
+			case strings.Contains(hdr, "end time") ||
+				strings.Contains(hdr, "end-time") ||
+				strings.Contains(hdr, "expir") ||
+				strings.Contains(hdr, "الانتهاء"):
+				endCols = append(endCols, idx)
+				sawStatusSignal = true
+			}
+		}
+		if len(tillCols) == 0 && len(endCols) == 0 {
+			continue
+		}
+		for _, rm := range rows[1:] {
+			cells := htmlCellRe.FindAllStringSubmatch(rm[1], -1)
+			for _, col := range tillCols {
+				if col < len(cells) {
+					considerVal(stripTagsClean(cells[col][1]), true)
+				}
+			}
+			for _, col := range endCols {
+				if col < len(cells) {
+					considerVal(stripTagsClean(cells[col][1]), false)
+				}
+			}
+		}
+	}
+
 	// 4. Scan stripped plain text for inline "Till time: <date>" / "End time: <date>"
 	plain := scriptStyleRe.ReplaceAllString(trimmed, " ")
 	plain = htmlTagRe.ReplaceAllString(plain, "\n")
@@ -421,7 +470,7 @@ func ProbeV6PortalURL(ctx context.Context, candidates []string) string {
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
-		if resp.StatusCode >= 200 && resp.StatusCode < 500 {
+		if resp.StatusCode >= 200 && resp.StatusCode < 400 {
 			return cand
 		}
 	}
@@ -493,6 +542,10 @@ func FetchV6UserPortalTillTime(ctx context.Context, baseURL, username, password 
 	et, auth := ExtractV6PortalTillTime(postBody)
 	if et != "" {
 		return et, true, true
+	}
+	postLower := strings.ToLower(postBody)
+	if auth && strings.Contains(postLower, "till time") && strings.Contains(postLower, "not known") {
+		return "", true, true
 	}
 	anyAuth := auth
 

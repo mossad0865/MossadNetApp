@@ -50,6 +50,11 @@ import { formatBytes } from '../utils/metrics';
 import { useNetWatch } from '../context/NetWatchContext';
 import { isAdminVaultConfigured } from '../lib/adminVault';
 import { buildPortalProfileFromUserMan } from '../lib/customerPortal';
+import {
+  computeEndTimeFromDuration,
+  isUnlimitedExpiryLiteral,
+  pickEffectiveValidity,
+} from '../lib/packageExpiry';
 import { UserManSubscriberModal } from './UserManSubscriberModal';
 import { CpeAccessModal } from './CpeAccessModal';
 
@@ -664,9 +669,28 @@ export const UserManagerPage: React.FC = () => {
             action === 'toggle_user' ||
             (action === 'update_user' && params.disabled !== undefined) ||
             action === 'renew_package';
+          const effectiveValidity =
+            pickEffectiveValidity(rebuilt.validity, existing?.validity, '30d') || '30d';
+          const sameProfile =
+            !rebuilt.profile ||
+            !existing?.profile ||
+            rebuilt.profile.trim().toLowerCase() === existing.profile.trim().toLowerCase();
+          let resolvedEndTime =
+            rebuilt.endTime && rebuilt.endTime !== 'غير محدد' ? rebuilt.endTime : '';
+          if (!resolvedEndTime && action === 'renew_package') {
+            resolvedEndTime = isUnlimitedExpiryLiteral(effectiveValidity)
+              ? 'unlimited'
+              : computeEndTimeFromDuration(effectiveValidity, Date.now()) ||
+                computeEndTimeFromDuration('30d', Date.now()) ||
+                '';
+          } else if (!resolvedEndTime && sameProfile && existing?.endTime) {
+            resolvedEndTime = existing.endTime;
+          }
           const merged = {
             ...(existing || rebuilt),
             ...rebuilt,
+            validity: effectiveValidity,
+            endTime: resolvedEndTime,
             accessKey: existing?.accessKey || rebuilt.accessKey,
             phone: rebuilt.phone || existing?.phone || '',
             location: rebuilt.location || existing?.location || '',

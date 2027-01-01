@@ -139,6 +139,22 @@ test('parseMikrotikUserPortalResponse prioritizes Till time, picks furthest stac
   const notKnown = parseMikrotikUserPortalResponse(notKnownHtml);
   assert.equal(notKnown.authenticated, true);
   assert.equal(notKnown.usage.endTime, undefined);
+
+  const multiColTableHtml = `
+    <html><body>
+      <a href="/user?logout=1">Logout</a>
+      <table>
+        <thead><tr><th>Profile</th><th>State</th><th>Till time</th><th>Price</th></tr></thead>
+        <tbody>
+          <tr><td>10M-Month</td><td>Active</td><td>feb/19/2027 10:00:00</td><td>150</td></tr>
+          <tr><td>10M-Month</td><td>Waiting</td><td>mar/21/2027 10:00:00</td><td>150</td></tr>
+        </tbody>
+      </table>
+    </body></html>
+  `;
+  const multiCol = parseMikrotikUserPortalResponse(multiColTableHtml);
+  assert.equal(multiCol.authenticated, true);
+  assert.equal(multiCol.usage.endTime, '2027-03-21 10:00:00');
 });
 
 test('extractMikrotikLoginForm discovers action URL, field names, and hidden inputs', () => {

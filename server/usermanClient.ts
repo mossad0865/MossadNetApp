@@ -18,6 +18,7 @@ import {
   parseMikrotikUserPortalResponse,
 } from '../src/lib/customerPortal.ts';
 import {
+  extractLatestV6PaymentByUser,
   pickEffectiveValidity,
   resolveMikrotikUserEndTime,
   selectBestV7UserProfiles,
@@ -381,6 +382,10 @@ async function fetchV6UserPortalTillTime(
   if (parsed.authenticated && parsed.usage.endTime) {
     return { endTime: parsed.usage.endTime, reachable: true };
   }
+  const postLower = postRes.body.toLowerCase();
+  if (parsed.authenticated && postLower.includes('till time') && postLower.includes('not known')) {
+    return { reachable: true };
+  }
 
   if (cookieJar.size > 0) {
     for (const nextUrl of [`${baseUrl}?page=status`, `${baseUrl}/status`]) {
@@ -416,7 +421,7 @@ async function enrichV6UsersWithPortalTillTime(
   for (const cand of candidates) {
     const probeJar = new Map<string, string>();
     const probe = await fetchWithCookies(cand, { method: 'GET' }, probeJar, 2000);
-    if (probe.ok && probe.status >= 200 && probe.status < 500) {
+    if (probe.ok && probe.status >= 200 && probe.status < 400) {
       activeBaseUrl = cand;
       break;
     }
@@ -470,6 +475,7 @@ export async function fetchUserManagerSnapshot(
   let routerRows: Record<string, unknown>[] = [];
   let limitRows: Record<string, unknown>[] = [];
   let profLimRows: Record<string, unknown>[] = [];
+  let paymentRows: Record<string, unknown>[] = [];
 
   if (isRest) {
     const safeRest = async (restPath: string, timeoutMs = 12000) => {
@@ -522,6 +528,7 @@ export async function fetchUserManagerSnapshot(
           routerRows = await safeCmd(['/tool/user-manager/router/print'], 10000);
           limitRows = await safeCmd(['/tool/user-manager/profile/limitation/print'], 10000);
           profLimRows = await safeCmd(['/tool/user-manager/profile/profile-limitation/print'], 10000);
+          paymentRows = await safeCmd(['/tool/user-manager/payment/print'], 5000);
         }
       },
       18000
@@ -606,11 +613,14 @@ export async function fetchUserManagerSnapshot(
   );
 
   const v7ProfileByUser = selectBestV7UserProfiles(userProfiles, profileValidityByName);
+  const latestV6PaymentByUser =
+    detectedVersion === 'v6' ? extractLatestV6PaymentByUser(paymentRows) : new Map<string, Date>();
 
   const users: UserManUser[] = userRows.map((u, idx) => {
     const name = String(u.name ?? u.username ?? '');
     const disabled = parseRosBool(u.disabled);
-    const v7Up = v7ProfileByUser.get(name.trim().toLowerCase());
+    const lowerName = name.trim().toLowerCase();
+    const v7Up = v7ProfileByUser.get(lowerName);
     const assignedProfile =
       v7Up?.profile ||
       String(u['actual-profile'] ?? u.profile ?? u.group ?? 'default');
@@ -638,6 +648,8 @@ export async function fetchUserManagerSnapshot(
     const endTime = resolveMikrotikUserEndTime({
       userRow: u,
       v7UserProfile: v7Up,
+      profileValidity: profObj?.validity || profObj?.uptimeLimit,
+      latestV6Payment: latestV6PaymentByUser.get(lowerName) || null,
     });
     const stateRaw = (v7Up?.state || '').toLowerCase();
     const state: 'active' | 'disabled' | 'expired' = disabled
@@ -737,6 +749,149 @@ async function runV6UserNumbersCommand(
       throw err;
     }
   }
+}
+
+/**
+ * Builds an ordered, deduplicated list of real RouterOS v6 User Manager customer/owner names,
+ * filtering out synthetic `'default'` placeholders that RouterOS v6 rejects on activation.
+ */
+function buildV6CustomerCandidates(rawCandidates: Array<string | undefined>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawCandidates) {
+    const clean = sanitizeText(raw || '', 64);
+    if (!clean) continue;
+    const lower = clean.toLowerCase();
+    if (lower === 'default') continue;
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      out.push(clean);
+    }
+  }
+  if (out.length === 0) out.push('admin');
+  return out;
+}
+
+/**
+ * Activates a RouterOS v6 User Manager profile reliably:
+ *  - Targets `.id` first for all-digit usernames (e.g. phone numbers like `01012345678`) so
+ *    RouterOS v6 never misinterprets numeric `=numbers=` as a CLI row index.
+ *  - Verifies `actual-profile` after activation so silent v6 `!done` no-ops are caught immediately.
+ *  - Automatically discovers real `/tool/user-manager/customer/print` logins and retries alternate
+ *    `(numbers, customer)` pairs if the initial attempt fails or leaves `actual-profile` blank.
+ */
+async function activateV6ProfileWithVerification(
+  mkCfg: MikrotikConnectionConfig,
+  opts: {
+    effectiveId: string;
+    username: string;
+    profile: string;
+    customerCandidates: string[];
+  }
+): Promise<void> {
+  const cleanId = sanitizeText(opts.effectiveId || '', 64);
+  const cleanUser = sanitizeText(opts.username || '', 64);
+  const cleanProfile = sanitizeText(opts.profile || '', 64);
+  if (!cleanId && !cleanUser) throw new Error('معرّف أو اسم المشترك مطلوب لتفعيل الباقة.');
+  if (!cleanProfile) throw new Error('اسم الباقة مطلوب لتفعيلها.');
+
+  const isNumericUser = /^\d+$/.test(cleanUser);
+  const numbersTargets: string[] = [];
+  const addNum = (val: string) => {
+    if (val && !numbersTargets.includes(val)) numbersTargets.push(val);
+  };
+  if (isNumericUser) {
+    addNum(cleanId);
+    addNum(cleanUser);
+  } else {
+    addNum(cleanUser);
+    addNum(cleanId);
+  }
+
+  const verifyActiveProfile = async (): Promise<'verified' | 'empty' | 'unknown'> => {
+    try {
+      const uRows = await runMikrotikCommand(mkCfg, '/tool/user-manager/user/print');
+      const found = uRows.find((u) => {
+        const uId = String(u['.id'] ?? '').trim();
+        const uName = String(u.username ?? u.name ?? '').trim();
+        return (
+          (cleanId && uId === cleanId) ||
+          (cleanUser && uName.toLowerCase() === cleanUser.toLowerCase())
+        );
+      });
+      if (!found) return 'unknown';
+      const activeProf = String(found['actual-profile'] ?? found.profile ?? '').trim();
+      if (activeProf) return 'verified';
+      return 'empty';
+    } catch {
+      return 'unknown';
+    }
+  };
+
+  const customers = [...opts.customerCandidates];
+  let fetchedCustomers = false;
+  const expandCustomersFromRouter = async () => {
+    if (fetchedCustomers) return;
+    fetchedCustomers = true;
+    const custRows = await runMikrotikCommand(mkCfg, '/tool/user-manager/customer/print').catch(() => []);
+    for (const r of custRows) {
+      const login = sanitizeText(r.login || r.name || '', 64);
+      if (login && !customers.some((c) => c.toLowerCase() === login.toLowerCase())) {
+        customers.push(login);
+      }
+    }
+  };
+
+  const tried = new Set<string>();
+  let lastError: unknown = null;
+
+  const tryPair = async (numTarget: string, cust: string): Promise<boolean> => {
+    const key = `${numTarget}::${cust.toLowerCase()}`;
+    if (tried.has(key)) return false;
+    tried.add(key);
+    try {
+      await runMikrotikCommand(mkCfg, '/tool/user-manager/user/create-and-activate-profile', {
+        customer: cust,
+        numbers: numTarget,
+        profile: cleanProfile,
+      });
+      const check = await verifyActiveProfile();
+      if (check === 'verified' || check === 'unknown') {
+        return true;
+      }
+      lastError = new Error(
+        `لم يتم ربط الباقة (${cleanProfile}) بحساب المشترك على الميكروتيك (actual-profile فارغ).`
+      );
+      return false;
+    } catch (err) {
+      lastError = err;
+      return false;
+    }
+  };
+
+  // Primary attempt (fast path: 1 command + 1 verification check)
+  if (await tryPair(numbersTargets[0], customers[0])) {
+    return;
+  }
+
+  // Fallback: expand real customer logins from router and try all remaining (numbers, customer) pairs
+  await expandCustomersFromRouter();
+  for (const cust of customers) {
+    for (const numTarget of numbersTargets) {
+      if (await tryPair(numTarget, cust)) {
+        return;
+      }
+    }
+  }
+
+  if (lastError instanceof Error) {
+    throw new Error(
+      `فشل تفعيل الباقة الجديدة (${cleanProfile}) على الميكروتيك بعد تصفير العدادات: ${lastError.message}`
+    );
+  }
+  throw new Error(
+    `فشل تفعيل الباقة الجديدة (${cleanProfile}) على الميكروتيك — تحقق من مالك الباقة (customer/owner) في اليوزر مانجر.`
+  );
 }
 
 /**
@@ -1114,17 +1269,23 @@ export async function executeUserManagerAction(
           }
         }
         if (params.profile && params.name) {
-          const customer = sanitizeText(params.group || cfg.username || 'admin', 64);
+          const rawGroup = sanitizeText(params.group || '', 64);
+          const customerCandidates = buildV6CustomerCandidates([
+            rawGroup,
+            cfg.username,
+            'admin',
+          ]);
           const targetUser = sanitizeText(params.name, 64);
           const targetProfile = sanitizeText(params.profile, 64);
           if (params.renewOnProfileChange) {
             await runV6UserNumbersCommand(mkCfg, '/tool/user-manager/user/clear-profiles', id, targetUser).catch(() => undefined);
             await runV6UserNumbersCommand(mkCfg, '/tool/user-manager/user/reset-counters', id, targetUser).catch(() => undefined);
           }
-          await runMikrotikCommand(mkCfg, '/tool/user-manager/user/create-and-activate-profile', {
-            customer,
-            numbers: targetUser,
+          await activateV6ProfileWithVerification(mkCfg, {
+            effectiveId: id,
+            username: targetUser,
             profile: targetProfile,
+            customerCandidates,
           });
           if (params.renewOnProfileChange) {
             await disconnectActiveSubscriberSessions(mkCfg, 'v6', targetUser);
@@ -1195,11 +1356,11 @@ export async function executeUserManagerAction(
     }
 
     case 'renew_package': {
-      const username = sanitizeText(params.name || params.username || '', 64);
+      const requestedUsername = sanitizeText(params.name || params.username || '', 64);
       const requestedProfile = sanitizeText(params.profile || '', 64);
-      const customer = sanitizeText(params.group || cfg.username || 'admin', 64);
+      const rawGroup = sanitizeText(params.group || '', 64);
       const shouldDisconnect = params.disconnectSession !== false;
-      if (!id && !username) throw new Error('معرّف أو اسم المشترك مطلوب للتجديد.');
+      if (!id && !requestedUsername) throw new Error('معرّف أو اسم المشترك مطلوب للتجديد.');
       if (!requestedProfile) throw new Error('يرجى اختيار الباقة المطلوب تفعيلها.');
 
       // 0. Pre-flight: verify target profile exists BEFORE touching subscriber profiles or counters
@@ -1239,10 +1400,14 @@ export async function executeUserManagerAction(
         );
       }
       const profile = String(matchedProf.name ?? requestedProfile).trim() || requestedProfile;
+      const profileOwner = sanitizeText(matchedProf.owner || '', 64);
 
-      // Resolve missing user ID on v7/v6 if caller only provided username
+      // Always inspect the target user row on v6 (or when id is missing) so we know the exact
+      // .id, exact username, and exact v6 User Manager customer owner before mutating anything.
       let effectiveId = id;
-      if (!effectiveId && username) {
+      let username = requestedUsername;
+      let userCustomer = '';
+      if (version === 'v6' || (!effectiveId && username)) {
         const userPath =
           version === 'v7'
             ? isRest
@@ -1255,11 +1420,19 @@ export async function executeUserManagerAction(
           undefined,
           version === 'v7' && isRest ? 'GET' : 'POST'
         ).catch(() => []);
-        const foundU = uRows.find(
-          (u) => String(u.name ?? u.username ?? '').trim().toLowerCase() === username.toLowerCase()
-        );
-        if (foundU && foundU['.id']) {
-          effectiveId = String(foundU['.id']);
+        const foundU = uRows.find((u) => {
+          const uId = String(u['.id'] ?? '').trim();
+          const uName = String(u.username ?? u.name ?? '').trim();
+          return (
+            (effectiveId && uId === effectiveId) ||
+            (username && uName.toLowerCase() === username.toLowerCase())
+          );
+        });
+        if (foundU) {
+          if (foundU['.id']) effectiveId = String(foundU['.id']);
+          const exactName = String(foundU.username ?? foundU.name ?? '').trim();
+          if (exactName) username = exactName;
+          userCustomer = sanitizeText(foundU.customer || '', 64);
         }
       }
 
@@ -1325,11 +1498,19 @@ export async function executeUserManagerAction(
             disabled: 'no',
           }).catch(() => undefined);
         }
-        // 4. Create & activate the selected package immediately
-        await runMikrotikCommand(mkCfg, '/tool/user-manager/user/create-and-activate-profile', {
-          customer,
-          numbers: username || effectiveId,
+        // 4. Create & activate the selected package with real customer owner + numbers fallback + actual-profile verification
+        const customerCandidates = buildV6CustomerCandidates([
+          userCustomer,
+          profileOwner,
+          rawGroup,
+          cfg.username,
+          'admin',
+        ]);
+        await activateV6ProfileWithVerification(mkCfg, {
+          effectiveId,
+          username,
           profile,
+          customerCandidates,
         });
       }
 

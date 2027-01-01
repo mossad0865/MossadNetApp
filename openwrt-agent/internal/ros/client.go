@@ -357,7 +357,7 @@ func (s *Session) FetchUserManSnapshot(preferredVersion string) (*UMSnapshot, er
 		return rows
 	}
 
-	var userRows, profileRows, userProfileRows, sessionRows, limitRows, profLimRows []map[string]string
+	var userRows, profileRows, userProfileRows, sessionRows, limitRows, profLimRows, paymentRows []map[string]string
 	if ver == "v7" {
 		userRows = safeCmd([]string{"/user-manager/user/print"}, 18*time.Second)
 		profileRows = safeCmd([]string{"/user-manager/profile/print"}, 12*time.Second)
@@ -374,6 +374,7 @@ func (s *Session) FetchUserManSnapshot(preferredVersion string) (*UMSnapshot, er
 		}
 		limitRows = safeCmd([]string{"/tool/user-manager/profile/limitation/print"}, 10*time.Second)
 		profLimRows = safeCmd([]string{"/tool/user-manager/profile/profile-limitation/print"}, 10*time.Second)
+		paymentRows = safeCmd([]string{"/tool/user-manager/payment/print"}, 5*time.Second)
 	}
 
 	type limInfo struct {
@@ -439,6 +440,24 @@ func (s *Session) FetchUserManSnapshot(preferredVersion string) (*UMSnapshot, er
 	}
 
 	v7ByUser := selectBestV7UserProfiles(userProfileRows, profilesLower)
+	latestV6PayByUser := make(map[string]time.Time)
+	if ver == "v6" {
+		for _, pr := range paymentRows {
+			uKey := strings.ToLower(strings.TrimSpace(firstNonEmpty(pr["user"], pr["username"])))
+			if uKey == "" {
+				continue
+			}
+			rawTs := strings.TrimSpace(firstNonEmpty(pr["trans-end"], pr["trans-start"], pr["time"]))
+			if rawTs == "" {
+				continue
+			}
+			if ts, ok := ParseRouterOSTime(rawTs); ok {
+				if prev, exists := latestV6PayByUser[uKey]; !exists || ts.After(prev) {
+					latestV6PayByUser[uKey] = ts
+				}
+			}
+		}
+	}
 
 	activeIPByUser := make(map[string]string)
 	activeUserSet := make(map[string]bool)
@@ -490,6 +509,17 @@ func (s *Session) FetchUserManSnapshot(preferredVersion string) (*UMSnapshot, er
 		}
 
 		endTime := resolveRosEndTime(u, v7p.endTime)
+		if endTime == "" && ver == "v6" {
+			if payTs, hasPay := latestV6PayByUser[lowerName]; hasPay {
+				actualProf := strings.TrimSpace(firstNonEmpty(u["actual-profile"], u["profile"]))
+				effVal := strings.TrimSpace(firstNonEmpty(profObj.Validity, profObj.UptimeLimit))
+				if actualProf != "" && effVal != "" && !isUnlimitedLiteral(effVal) {
+					if d := ParseValidityDuration(effVal); d > 0 {
+						endTime = inCairo(payTs.Add(d)).Format("2006-01-02 15:04:05")
+					}
+				}
+			}
+		}
 		stateRaw := strings.ToLower(v7p.state)
 		state := "active"
 		if disabled {
@@ -1229,10 +1259,12 @@ func (s *Session) RenewSubscriberPackage(preferredVersion, username, newProfile 
 		return 0, fmt.Errorf("لا توجد باقات معرّفة في اليوزر مانجر بالميكروتيك (تعذر التحقق من «%s») — تم إيقاف التجديد للحفاظ على باقة المشترك", cleanProf)
 	}
 	resolvedProf := ""
+	profOwner := ""
 	for _, pr := range profRows {
 		pName := strings.TrimSpace(pr["name"])
 		if pName != "" && strings.EqualFold(pName, cleanProf) {
 			resolvedProf = pName
+			profOwner = strings.TrimSpace(pr["owner"])
 			break
 		}
 	}
@@ -1242,6 +1274,7 @@ func (s *Session) RenewSubscriberPackage(preferredVersion, username, newProfile 
 			pDisp := strings.TrimSpace(pr["name-for-users"])
 			if pName != "" && pDisp != "" && strings.EqualFold(pDisp, cleanProf) {
 				resolvedProf = pName
+				profOwner = strings.TrimSpace(pr["owner"])
 				break
 			}
 		}
@@ -1290,12 +1323,14 @@ func (s *Session) RenewSubscriberPackage(preferredVersion, username, newProfile 
 	} else {
 		userID := ""
 		actualName := cleanUser
+		userCustomer := ""
 		if rows, cmdErr := s.Command([]string{"/tool/user-manager/user/print"}, 14*time.Second); cmdErr == nil {
 			for _, r := range rows {
 				uName := strings.TrimSpace(firstNonEmpty(r["username"], r["name"]))
 				if strings.EqualFold(uName, cleanUser) {
 					userID = r[".id"]
 					actualName = uName
+					userCustomer = strings.TrimSpace(r["customer"])
 					break
 				}
 			}
@@ -1321,22 +1356,124 @@ func (s *Session) RenewSubscriberPackage(preferredVersion, username, newProfile 
 		if _, setErr := s.Command([]string{"/tool/user-manager/user/set", "=.id=" + userID, "=disabled=no"}, 8*time.Second); setErr != nil {
 			_, _ = s.Command([]string{"/tool/user-manager/user/set", "=numbers=" + actualName, "=disabled=no"}, 8*time.Second)
 		}
-		// 4. Create & activate new profile
-		cust := s.detectV6Customer()
-		if _, actErr := s.Command([]string{
-			"/tool/user-manager/user/create-and-activate-profile",
-			"=customer=" + cust,
-			"=numbers=" + actualName,
-			"=profile=" + cleanProf,
-		}, 10*time.Second); actErr != nil {
-			if _, actErr2 := s.Command([]string{
-				"/tool/user-manager/user/create-and-activate-profile",
-				"=customer=" + cust,
-				"=numbers=" + userID,
-				"=profile=" + cleanProf,
-			}, 10*time.Second); actErr2 != nil {
-				return 0, fmt.Errorf("فشل تفعيل الباقة (%s) للمشترك (%s): %w", cleanProf, actualName, actErr2)
+		// 4. Create & activate new profile with real customer owner + numbers fallback + actual-profile verification
+		var custCandidates []string
+		addCust := func(c string) {
+			c = strings.TrimSpace(c)
+			if c == "" || strings.EqualFold(c, "default") {
+				return
 			}
+			for _, ex := range custCandidates {
+				if strings.EqualFold(ex, c) {
+					return
+				}
+			}
+			custCandidates = append(custCandidates, c)
+		}
+		addCust(userCustomer)
+		addCust(profOwner)
+		addCust(s.username)
+		addCust("admin")
+
+		isAllDigits := actualName != ""
+		for _, ch := range actualName {
+			if ch < '0' || ch > '9' {
+				isAllDigits = false
+				break
+			}
+		}
+		var numbersTargets []string
+		addNum := func(n string) {
+			n = strings.TrimSpace(n)
+			if n == "" {
+				return
+			}
+			for _, ex := range numbersTargets {
+				if ex == n {
+					return
+				}
+			}
+			numbersTargets = append(numbersTargets, n)
+		}
+		if isAllDigits {
+			addNum(userID)
+			addNum(actualName)
+		} else {
+			addNum(actualName)
+			addNum(userID)
+		}
+
+		verifyActive := func() string {
+			rows, err := s.Command([]string{"/tool/user-manager/user/print"}, 10*time.Second)
+			if err != nil {
+				return "unknown"
+			}
+			for _, r := range rows {
+				rID := strings.TrimSpace(r[".id"])
+				rName := strings.TrimSpace(firstNonEmpty(r["username"], r["name"]))
+				if (userID != "" && rID == userID) || strings.EqualFold(rName, actualName) {
+					if strings.TrimSpace(firstNonEmpty(r["actual-profile"], r["profile"])) != "" {
+						return "verified"
+					}
+					return "empty"
+				}
+			}
+			return "unknown"
+		}
+
+		tried := make(map[string]bool)
+		var lastActErr error
+		tryActivate := func(numVal, custVal string) bool {
+			key := numVal + "::" + strings.ToLower(custVal)
+			if tried[key] {
+				return false
+			}
+			tried[key] = true
+			if _, err := s.Command([]string{
+				"/tool/user-manager/user/create-and-activate-profile",
+				"=customer=" + custVal,
+				"=numbers=" + numVal,
+				"=profile=" + cleanProf,
+			}, 10*time.Second); err != nil {
+				lastActErr = err
+				return false
+			}
+			st := verifyActive()
+			if st == "verified" || st == "unknown" {
+				return true
+			}
+			lastActErr = fmt.Errorf("لم يتم ربط الباقة (%s) بحساب المشترك على الميكروتيك (actual-profile فارغ)", cleanProf)
+			return false
+		}
+
+		activated := false
+		if len(numbersTargets) > 0 && len(custCandidates) > 0 {
+			activated = tryActivate(numbersTargets[0], custCandidates[0])
+		}
+		if !activated {
+			addCust(s.detectV6Customer())
+			if rows, cErr := s.Command([]string{"/tool/user-manager/customer/print"}, 6*time.Second); cErr == nil {
+				for _, r := range rows {
+					addCust(firstNonEmpty(r["login"], r["name"]))
+				}
+			}
+			for _, custVal := range custCandidates {
+				if activated {
+					break
+				}
+				for _, numVal := range numbersTargets {
+					if tryActivate(numVal, custVal) {
+						activated = true
+						break
+					}
+				}
+			}
+		}
+		if !activated {
+			if lastActErr != nil {
+				return 0, fmt.Errorf("فشل تفعيل الباقة (%s) للمشترك (%s): %w", cleanProf, actualName, lastActErr)
+			}
+			return 0, fmt.Errorf("فشل تفعيل الباقة (%s) للمشترك (%s) — تحقق من مالك الباقة (customer)", cleanProf, actualName)
 		}
 	}
 

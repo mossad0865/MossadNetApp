@@ -23,6 +23,7 @@ import {
   sanitizePortalUrl,
 } from './customerPortal';
 import {
+  extractLatestV6PaymentByUser,
   pickEffectiveValidity,
   resolveMikrotikUserEndTime,
   selectBestV7UserProfiles,
@@ -820,6 +821,7 @@ export async function nativeFetchUserManagerSnapshot(
           { path: '/tool/user-manager/router/print' },
           { path: '/tool/user-manager/profile/limitation/print' },
           { path: '/tool/user-manager/profile/profile-limitation/print' },
+          { path: '/tool/user-manager/payment/print' },
         ];
 
   const results = await runNativeBatch(mkCfg, cmds, 18000);
@@ -845,6 +847,7 @@ export async function nativeFetchUserManagerSnapshot(
   const routerRows = version === 'v7' ? rowsAt(4) : rowsAt(3);
   const limitRows = version === 'v7' ? rowsAt(5) : rowsAt(4);
   const profLimRows = version === 'v7' ? rowsAt(6) : rowsAt(5);
+  const paymentRows = version === 'v6' ? rowsAt(6) : [];
 
   const limitations: UserManLimitation[] = limitRows.map((lim, idx) => ({
     id: lim['.id'] || `uml-${idx}`,
@@ -922,11 +925,14 @@ export async function nativeFetchUserManagerSnapshot(
   );
 
   const userProfileMap = selectBestV7UserProfiles(userProfiles, profileValidityByName);
+  const latestV6PaymentByUser =
+    version === 'v6' ? extractLatestV6PaymentByUser(paymentRows) : new Map<string, Date>();
 
   const users: UserManUser[] = userRows.map((u, idx) => {
     const name = u.name || u.username || '';
     const disabled = parseBool(u.disabled);
-    const up = userProfileMap.get(name.trim().toLowerCase());
+    const lowerName = name.trim().toLowerCase();
+    const up = userProfileMap.get(lowerName);
     const assignedProfile = up?.profile || u['actual-profile'] || u.profile || '';
     const profObj =
       profileByName.get(assignedProfile) ||
@@ -952,6 +958,8 @@ export async function nativeFetchUserManagerSnapshot(
     const endTime = resolveMikrotikUserEndTime({
       userRow: u,
       v7UserProfile: up,
+      profileValidity: profObj?.validity || profObj?.uptimeLimit,
+      latestV6Payment: latestV6PaymentByUser.get(lowerName) || null,
     });
     const stateRaw = (up?.state || '').toLowerCase();
     const state: 'active' | 'disabled' | 'expired' = disabled
@@ -989,20 +997,49 @@ export async function nativeFetchUserManagerSnapshot(
   });
 
   // RouterOS v6 Binary API omits `till-time` from `/tool/user-manager/user/print`.
-  // When the router's web portal is reachable on LAN, read `Till time` directly from `/user`.
-  if (version === 'v6' && webReachable) {
+  // Probe candidate `/user` URLs directly (independent of `/userman` webReachable) and read `Till time`.
+  if (version === 'v6') {
     const missingEnd = users.filter((u) => !u.endTime && u.name.trim() !== '');
     if (missingEnd.length > 0) {
-      let portalBase = '';
+      const candidateUrls: string[] = [];
+      const addCand = (raw: string) => {
+        const clean = raw.trim().replace(/\/+$/, '');
+        if (clean && !candidateUrls.includes(clean)) candidateUrls.push(clean);
+      };
       try {
         const parsedUrl = new URL(sanitizePortalUrl(cfg.url));
         const pathNoSlash = parsedUrl.pathname.replace(/\/+$/, '');
-        portalBase = /\/userman$/i.test(pathNoSlash)
-          ? `${parsedUrl.origin}${pathNoSlash.replace(/\/userman$/i, '/user')}`
-          : `${parsedUrl.origin}/user`;
+        if (/\/userman$/i.test(pathNoSlash)) {
+          addCand(`${parsedUrl.origin}${pathNoSlash.replace(/\/userman$/i, '/user')}`);
+        }
+        addCand(`${parsedUrl.origin}/user`);
       } catch {
-        portalBase = '';
+        // ignore URL parse error and fall back to host below
       }
+      const cleanHost = String(cfg.host || '').trim();
+      if (cleanHost) {
+        const proto = cfg.useHttps ? 'https' : 'http';
+        const defaultPort = cfg.useHttps ? 443 : 80;
+        if (cfg.webPort && cfg.webPort !== defaultPort) {
+          addCand(`${proto}://${cleanHost}:${cfg.webPort}/user`);
+        }
+        addCand(`http://${cleanHost}/user`);
+      }
+
+      let portalBase = '';
+      for (const cand of candidateUrls) {
+        const probe = await MousaadNetwork.httpRequest({
+          url: cand,
+          method: 'GET',
+          followRedirects: true,
+          timeoutMs: 2000,
+        }).catch(() => null);
+        if (probe && probe.status >= 200 && probe.status < 400) {
+          portalBase = cand;
+          break;
+        }
+      }
+
       if (portalBase) {
         const deadline = Date.now() + 8000;
         let nextIdx = 0;
@@ -1132,12 +1169,14 @@ export async function nativeExecuteUserManagerAction(
         cmds.push({ path: '/user-manager/user-profile/add', args: [`=user=${name}`, `=profile=${profile}`] });
       }
     } else {
+      const effectiveV6Cust =
+        !group || group.toLowerCase() === 'default' ? cfg.username || 'admin' : group;
       cmds.push({
         path: '/tool/user-manager/user/add',
         args: [
           `=username=${name}`,
           `=password=${password}`,
-          `=customer=${group || cfg.username}`,
+          `=customer=${effectiveV6Cust}`,
           `=shared-users=${shared}`,
           ...(firstName ? [`=first-name=${firstName}`] : []),
           ...(lastName ? [`=last-name=${lastName}`] : []),
@@ -1149,7 +1188,7 @@ export async function nativeExecuteUserManagerAction(
       if (profile) {
         cmds.push({
           path: '/tool/user-manager/user/create-and-activate-profile',
-          args: [`=numbers=${name}`, `=customer=${group || cfg.username}`, `=profile=${profile}`],
+          args: [`=numbers=${name}`, `=customer=${effectiveV6Cust}`, `=profile=${profile}`],
         });
       }
     }
@@ -1206,9 +1245,12 @@ export async function nativeExecuteUserManagerAction(
             args: [`=numbers=${id || name}`],
           });
         }
+        const effectiveV6Cust =
+          !group || group.toLowerCase() === 'default' ? cfg.username || 'admin' : group;
+        const v6TargetNum = /^\d+$/.test(name) && id ? id : name;
         cmds.push({
           path: '/tool/user-manager/user/create-and-activate-profile',
-          args: [`=numbers=${name}`, `=customer=${group || cfg.username}`, `=profile=${profile}`],
+          args: [`=numbers=${v6TargetNum}`, `=customer=${effectiveV6Cust}`, `=profile=${profile}`],
         });
       }
     }
@@ -1242,10 +1284,10 @@ export async function nativeExecuteUserManagerAction(
     }
     message = 'تم تصفير عدادات التحميل والرفع والوقت بنجاح.';
   } else if (action === 'renew_package') {
-    const username = sanitizeParam(params.name || params.username, 64);
+    const requestedUsername = sanitizeParam(params.name || params.username, 64);
     const requestedProfile = sanitizeParam(params.profile, 64);
-    const group = sanitizeParam(params.group || (version === 'v6' ? cfg.username : 'default'), 64);
-    if (!id && !username) throw new Error('معرّف أو اسم المشترك مطلوب للتجديد.');
+    const rawGroup = sanitizeParam(params.group || '', 64);
+    if (!id && !requestedUsername) throw new Error('معرّف أو اسم المشترك مطلوب للتجديد.');
     if (!requestedProfile) throw new Error('يرجى اختيار الباقة المطلوب تفعيلها.');
 
     // Pre-flight: verify the target profile exists in User Manager BEFORE touching subscriber profiles or counters
@@ -1281,17 +1323,30 @@ export async function nativeExecuteUserManagerAction(
       );
     }
     const profile = String(matchedProf.name || requestedProfile).trim() || requestedProfile;
+    const profileOwner = sanitizeParam(matchedProf.owner || '', 64);
 
+    // Always inspect the user row on v6 (or when id is missing) so we know the exact .id,
+    // exact username, and exact v6 customer owner before mutating anything.
     let effectiveId = id;
-    if (!effectiveId && username) {
+    let username = requestedUsername;
+    let userCustomer = '';
+    if (version === 'v6' || (!effectiveId && username)) {
       const uRes = await runNativeBatch(mkCfg, [
         { path: version === 'v7' ? '/user-manager/user/print' : '/tool/user-manager/user/print' },
       ]).catch(() => []);
-      const foundU = (uRes[0]?.rows ?? []).find(
-        (u) => String(u.name || u.username || '').trim().toLowerCase() === username.toLowerCase()
-      );
-      if (foundU && foundU['.id']) {
-        effectiveId = foundU['.id'];
+      const foundU = (uRes[0]?.rows ?? []).find((u) => {
+        const uId = String(u['.id'] || '').trim();
+        const uName = String(u.username || u.name || '').trim();
+        return (
+          (effectiveId && uId === effectiveId) ||
+          (username && uName.toLowerCase() === username.toLowerCase())
+        );
+      });
+      if (foundU) {
+        if (foundU['.id']) effectiveId = foundU['.id'];
+        const exactName = String(foundU.username || foundU.name || '').trim();
+        if (exactName) username = exactName;
+        userCustomer = sanitizeParam(foundU.customer || '', 64);
       }
     }
 
@@ -1318,33 +1373,118 @@ export async function nativeExecuteUserManagerAction(
         args: [`=user=${username || effectiveId}`, `=profile=${profile}`],
       });
     } else {
-      // RouterOS v6 User Manager atomic renewal:
-      // 1. Clear old/expired profiles
-      cmds.push({
-        path: '/tool/user-manager/user/clear-profiles',
-        args: [`=numbers=${effectiveId || username}`],
-      });
-      // 2. Reset real consumption counters (download-used, upload-used, uptime-used -> 0)
-      cmds.push({
-        path: '/tool/user-manager/user/reset-counters',
-        args: [`=numbers=${effectiveId || username}`],
-      });
-      // 3. Ensure account is enabled
+      // RouterOS v6 User Manager renewal:
+      // 1. Clear old/expired profiles, reset counters, and ensure account is enabled
+      const prepCmds: NativeCommandSpec[] = [
+        {
+          path: '/tool/user-manager/user/clear-profiles',
+          args: [`=numbers=${effectiveId || username}`],
+        },
+        {
+          path: '/tool/user-manager/user/reset-counters',
+          args: [`=numbers=${effectiveId || username}`],
+        },
+      ];
       if (effectiveId) {
-        cmds.push({
+        prepCmds.push({
           path: '/tool/user-manager/user/set',
           args: [`=.id=${effectiveId}`, '=disabled=no'],
         });
       }
-      // 4. Create & activate new/renewed profile immediately
-      cmds.push({
-        path: '/tool/user-manager/user/create-and-activate-profile',
-        args: [
-          `=customer=${group || cfg.username}`,
-          `=numbers=${username || effectiveId}`,
-          `=profile=${profile}`,
-        ],
-      });
+      await runNativeBatch(mkCfg, prepCmds).catch(() => undefined);
+
+      // 2. Activate new profile with real customer owner + numbers fallback + actual-profile verification
+      const customerCandidates: string[] = [];
+      const addCust = (val: string) => {
+        const clean = sanitizeParam(val, 64);
+        if (!clean || clean.toLowerCase() === 'default') return;
+        if (!customerCandidates.some((c) => c.toLowerCase() === clean.toLowerCase())) {
+          customerCandidates.push(clean);
+        }
+      };
+      addCust(userCustomer);
+      addCust(profileOwner);
+      addCust(rawGroup);
+      addCust(cfg.username);
+      addCust('admin');
+
+      const isNumericUser = /^\d+$/.test(username);
+      const numbersTargets: string[] = [];
+      const addNum = (val: string) => {
+        if (val && !numbersTargets.includes(val)) numbersTargets.push(val);
+      };
+      if (isNumericUser) {
+        addNum(effectiveId);
+        addNum(username);
+      } else {
+        addNum(username);
+        addNum(effectiveId);
+      }
+
+      const verifyV6Active = async (): Promise<'verified' | 'empty' | 'unknown'> => {
+        const checkRes = await runNativeBatch(mkCfg, [{ path: '/tool/user-manager/user/print' }]).catch(() => []);
+        if (!checkRes[0]?.ok) return 'unknown';
+        const row = (checkRes[0].rows ?? []).find((u) => {
+          const uId = String(u['.id'] || '').trim();
+          const uName = String(u.username || u.name || '').trim();
+          return (
+            (effectiveId && uId === effectiveId) ||
+            (username && uName.toLowerCase() === username.toLowerCase())
+          );
+        });
+        if (!row) return 'unknown';
+        return String(row['actual-profile'] || row.profile || '').trim() ? 'verified' : 'empty';
+      };
+
+      const tried = new Set<string>();
+      let activated = false;
+      let lastActErr = '';
+      const attemptActivate = async (numTarget: string, cust: string): Promise<boolean> => {
+        const key = `${numTarget}::${cust.toLowerCase()}`;
+        if (tried.has(key)) return false;
+        tried.add(key);
+        const res = await runNativeBatch(mkCfg, [
+          {
+            path: '/tool/user-manager/user/create-and-activate-profile',
+            args: [`=customer=${cust}`, `=numbers=${numTarget}`, `=profile=${profile}`],
+          },
+        ]).catch((e) => [{ ok: false, error: e instanceof Error ? e.message : String(e) }]);
+        if (!res[0]?.ok) {
+          lastActErr = res[0]?.error || 'رفض الميكروتيك تفعيل الباقة.';
+          return false;
+        }
+        const check = await verifyV6Active();
+        if (check === 'verified' || check === 'unknown') {
+          return true;
+        }
+        lastActErr = `لم يتم ربط الباقة (${profile}) بحساب المشترك على الميكروتيك.`;
+        return false;
+      };
+
+      if (await attemptActivate(numbersTargets[0], customerCandidates[0])) {
+        activated = true;
+      } else {
+        // Lazily read real customer logins from MikroTik v6 and retry alternate (numbers, customer) pairs
+        const custRes = await runNativeBatch(mkCfg, [{ path: '/tool/user-manager/customer/print' }]).catch(() => []);
+        for (const r of custRes[0]?.rows ?? []) {
+          addCust(r.login || r.name || '');
+        }
+        for (const cust of customerCandidates) {
+          if (activated) break;
+          for (const numTarget of numbersTargets) {
+            if (await attemptActivate(numTarget, cust)) {
+              activated = true;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!activated) {
+        throw new Error(
+          `فشل تفعيل الباقة الجديدة (${profile}) على الميكروتيك بعد تصفير العدادات: ${lastActErr || 'تحقق من مالك الباقة (customer)'}`
+        );
+      }
     }
     message = `تم تجديد الباقة (${profile}) وتصفير العدادات وتفعيلها بنجاح.`;
   } else if (action === 'generate_vouchers') {
@@ -1352,7 +1492,13 @@ export async function nativeExecuteUserManagerAction(
     const prefix = sanitizeParam(params.prefix || 'MNA-', 12);
     const length = Math.max(4, Math.min(12, Number(params.length || 6)));
     const profile = sanitizeParam(params.profile, 64);
-    const group = sanitizeParam(params.group || (version === 'v6' ? cfg.username : 'default'), 64);
+    const rawGroup = sanitizeParam(params.group || '', 64);
+    const group =
+      version === 'v6'
+        ? !rawGroup || rawGroup.toLowerCase() === 'default'
+          ? cfg.username || 'admin'
+          : rawGroup
+        : rawGroup || 'default';
     const comment = sanitizeParam(params.comment || 'Batch Vouchers', 100);
     generated = generateClientVouchers(count, prefix, length);
     for (const v of generated) {
@@ -1370,14 +1516,14 @@ export async function nativeExecuteUserManagerAction(
           args: [
             `=username=${v.username}`,
             `=password=${v.password}`,
-            `=customer=${group || cfg.username}`,
+            `=customer=${group}`,
             `=comment=${comment}`,
           ],
         });
         if (profile) {
           cmds.push({
             path: '/tool/user-manager/user/create-and-activate-profile',
-            args: [`=numbers=${v.username}`, `=customer=${group || cfg.username}`, `=profile=${profile}`],
+            args: [`=numbers=${v.username}`, `=customer=${group}`, `=profile=${profile}`],
           });
         }
       }
@@ -1416,23 +1562,23 @@ export async function nativeExecuteUserManagerAction(
     throw new Error('إجراء غير مدعوم في اليوزر مانجر.');
   }
 
-  const results = await runNativeBatch(mkCfg, cmds);
-  // For renew_package on v6, clear-profiles (index 0) is non-fatal if user had no previous profile;
-  // check the critical activation/reset step instead.
-  const criticalResult =
-    action === 'renew_package' ? results[results.length - 1] : results[0];
-  if (!criticalResult?.ok) {
-    // Fallback for v6 reset_counters using username if .id was rejected
-    const fallbackUser = sanitizeParam(params.name || params.username, 64);
-    if (version === 'v6' && action === 'reset_counters' && fallbackUser && fallbackUser !== id) {
-      const retry = await runNativeBatch(mkCfg, [
-        { path: '/tool/user-manager/user/reset-counters', args: [`=numbers=${fallbackUser}`] },
-      ]);
-      if (!retry[0]?.ok) {
-        throw new Error(retry[0]?.error || criticalResult?.error || 'رفض اليوزر مانجر تصفير العدادات.');
+  if (cmds.length > 0) {
+    const results = await runNativeBatch(mkCfg, cmds);
+    const criticalResult =
+      action === 'renew_package' ? results[results.length - 1] : results[0];
+    if (!criticalResult?.ok) {
+      // Fallback for v6 reset_counters using username if .id was rejected
+      const fallbackUser = sanitizeParam(params.name || params.username, 64);
+      if (version === 'v6' && action === 'reset_counters' && fallbackUser && fallbackUser !== id) {
+        const retry = await runNativeBatch(mkCfg, [
+          { path: '/tool/user-manager/user/reset-counters', args: [`=numbers=${fallbackUser}`] },
+        ]);
+        if (!retry[0]?.ok) {
+          throw new Error(retry[0]?.error || criticalResult?.error || 'رفض اليوزر مانجر تصفير العدادات.');
+        }
+      } else {
+        throw new Error(criticalResult?.error || 'رفض اليوزر مانجر تنفيذ التعديل.');
       }
-    } else {
-      throw new Error(criticalResult?.error || 'رفض اليوزر مانجر تنفيذ التعديل.');
     }
   }
 
@@ -2358,9 +2504,13 @@ export async function nativeFetchCustomerPortalUsage(
 
     cookieHeader = mergeCookies(cookieHeader, loginRes.cookies);
     let parsed = parseMikrotikUserPortalResponse(loginRes.body || '');
+    const loginBodyLower = (loginRes.body || '').toLowerCase();
+    const explicitlyNotKnown =
+      parsed.authenticated && loginBodyLower.includes('till time') && loginBodyLower.includes('not known');
 
     // 3. If redirected or requires follow-up GET with session cookie, fetch status page (needed for v6 Till time)
     if (
+      !explicitlyNotKnown &&
       (!parsed.authenticated || !parsed.usage.endTime || (!parsed.usage.downloadUsed && !parsed.usage.profile)) &&
       cookieHeader
     ) {

@@ -516,6 +516,52 @@ export function parseMikrotikUserPortalResponse(body: string): {
     }
   }
 
+  // Parse horizontal multi-column HTML tables (e.g. RouterOS v6 /user Profiles tab:
+  // <tr><th>Profile</th><th>State</th><th>Start time</th><th>Till time</th></tr>
+  // <tr><td>10M</td><td>Active</td><td>...</td><td>feb/01/2027 12:00:00</td></tr>)
+  const tableRegex = /<table\b[^>]*>([\s\S]*?)<\/table>/gi;
+  let tableMatch: RegExpExecArray | null;
+  while ((tableMatch = tableRegex.exec(text)) !== null) {
+    const tableHtml = tableMatch[1];
+    const rowMatches = Array.from(tableHtml.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi));
+    if (rowMatches.length < 2) continue;
+    const headerCells = Array.from(rowMatches[0][1].matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)).map((c) =>
+      c[1].replace(/<[^>]+>/g, ' ').replace(/[:\s]+/g, ' ').trim().toLowerCase()
+    );
+    if (headerCells.length < 2) continue;
+    const tillCols: number[] = [];
+    const endCols: number[] = [];
+    headerCells.forEach((hdr, idx) => {
+      if (
+        hdr.includes('till time') ||
+        hdr.includes('till-time') ||
+        hdr.includes('valid till') ||
+        hdr.includes('valid until')
+      ) {
+        tillCols.push(idx);
+      } else if (
+        hdr.includes('end time') ||
+        hdr.includes('end-time') ||
+        hdr.includes('expir') ||
+        hdr.includes('الانتهاء')
+      ) {
+        endCols.push(idx);
+      }
+    });
+    if (tillCols.length === 0 && endCols.length === 0) continue;
+    for (let rIdx = 1; rIdx < rowMatches.length; rIdx++) {
+      const cells = Array.from(rowMatches[rIdx][1].matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)).map((c) =>
+        c[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+      );
+      for (const col of tillCols) {
+        if (cells[col]) considerExpiryValue(cells[col], true);
+      }
+      for (const col of endCols) {
+        if (cells[col]) considerExpiryValue(cells[col], false);
+      }
+    }
+  }
+
   // Also scan plain/stripped text for inline "Till time: <date>" or "End time: <date>"
   const plainText = text
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')

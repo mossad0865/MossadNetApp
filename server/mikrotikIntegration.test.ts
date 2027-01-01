@@ -25,6 +25,13 @@ interface MockRouterOptions {
   legacyTrapOnInlineLogin?: boolean;
   trapLegacyWireless?: boolean;
   usermanVersion?: 'v7' | 'v6';
+  v6ProfileOwner?: string;
+  v6StrictCustomer?: string;
+  v6SilentNoOpOnWrongCustomer?: boolean;
+  v6RejectNumericUsernameNumbers?: boolean;
+  v6Customers?: Array<Record<string, string>>;
+  v6Payments?: Array<Record<string, string>>;
+  extraUsers?: Array<Record<string, string>>;
 }
 
 /**
@@ -63,10 +70,23 @@ async function startMockRouterOSServer(opts: MockRouterOptions = {}) {
       'download-used': '500000',
       'upload-used': '100000',
     },
+    ...(opts.extraUsers || []),
   ];
   const umProfiles: Array<Record<string, string>> = [
-    { '.id': '*P1', name: '10M-Month', 'name-for-users': '10 ميجا', validity: '30d', price: '150', 'starts-when': 'assigned' },
+    {
+      '.id': '*P1',
+      name: '10M-Month',
+      'name-for-users': '10 ميجا',
+      validity: '30d',
+      price: '150',
+      'starts-when': 'assigned',
+      owner: opts.v6ProfileOwner || 'admin',
+    },
   ];
+  const umCustomers: Array<Record<string, string>> = opts.v6Customers || [
+    { '.id': '*C1', login: opts.v6StrictCustomer || opts.v6ProfileOwner || 'admin', permissions: 'owner' },
+  ];
+  const umPayments: Array<Record<string, string>> = opts.v6Payments || [];
 
   const writeRows = (sock: net.Socket, rows: Array<Record<string, string>>) => {
     for (const r of rows) {
@@ -251,7 +271,24 @@ async function startMockRouterOSServer(opts: MockRouterOptions = {}) {
           }
           sock.write(encodeSentence(['!done']));
         } else if (cmd === '/user-manager/user-profile/add' || cmd === '/tool/user-manager/user/create-and-activate-profile') {
-          commandLog.push(`${cmd}:${s.attrs.numbers || s.attrs.user}:${s.attrs.profile}`);
+          commandLog.push(`${cmd}:${s.attrs.numbers || s.attrs.user}:${s.attrs.profile}${s.attrs.customer ? `:${s.attrs.customer}` : ''}`);
+          if (cmd === '/tool/user-manager/user/create-and-activate-profile') {
+            if (opts.v6RejectNumericUsernameNumbers && /^\d+$/.test(s.attrs.numbers || '')) {
+              sock.write(encodeSentence(['!trap', '=message=no such item']));
+              sock.write(encodeSentence(['!done']));
+              return;
+            }
+            if (opts.v6StrictCustomer && s.attrs.customer !== opts.v6StrictCustomer) {
+              if (opts.v6SilentNoOpOnWrongCustomer) {
+                // Real RouterOS v6 quirk: returns !done without !trap while leaving actual-profile empty!
+                sock.write(encodeSentence(['!done']));
+                return;
+              }
+              sock.write(encodeSentence(['!trap', '=message=input does not match any value of customer']));
+              sock.write(encodeSentence(['!done']));
+              return;
+            }
+          }
           const target = umUsers.find(
             (u) => u.username === s.attrs.numbers || u['.id'] === s.attrs.numbers || u.name === s.attrs.user
           );
@@ -261,6 +298,10 @@ async function startMockRouterOSServer(opts: MockRouterOptions = {}) {
           sock.write(encodeSentence(['!done']));
         } else if (cmd === '/tool/user-manager/user/print') {
           writeRows(sock, umUsers);
+        } else if (cmd === '/tool/user-manager/customer/print') {
+          writeRows(sock, umCustomers);
+        } else if (cmd === '/tool/user-manager/payment/print') {
+          writeRows(sock, umPayments);
         } else {
           writeRows(sock, []);
         }
@@ -423,7 +464,7 @@ test('RouterOS v6 User Manager renew_package clears old profiles, resets real co
       '/tool/user-manager/user/clear-profiles:*U1',
       '/tool/user-manager/user/reset-counters:*U1',
       '/tool/user-manager/user/set:*U1',
-      '/tool/user-manager/user/create-and-activate-profile:card101:10M-Month',
+      '/tool/user-manager/user/create-and-activate-profile:card101:10M-Month:admin',
       '/ppp/active/remove:*A_U101',
     ]);
 
@@ -534,5 +575,113 @@ test('BinaryApiSession stays synchronized after RouterOS !trap + !done and suppo
     server.close();
   }
 });
+
+test('RouterOS v6 renew_package never passes "default" customer, prefers .id for phone usernames, and retries on silent no-op via customer/print', async () => {
+  const { server, port, commandLog } = await startMockRouterOSServer({
+    legacyMd5: true,
+    usermanVersion: 'v6',
+    v6ProfileOwner: 'wisp_owner',
+    v6StrictCustomer: 'real_boss',
+    v6SilentNoOpOnWrongCustomer: true,
+    v6RejectNumericUsernameNumbers: true,
+    v6Customers: [
+      { '.id': '*C1', login: 'real_boss', permissions: 'owner' },
+    ],
+    extraUsers: [
+      {
+        '.id': '*U2',
+        name: '01099112233',
+        username: '01099112233',
+        password: 'pw2',
+        'first-name': 'محمود',
+        'last-name': 'سيد',
+        phone: '01099112233',
+        customer: 'admin',
+        'actual-profile': '10M-Month',
+        disabled: 'false',
+        'uptime-used': '10h',
+        'download-used': '900000',
+        'upload-used': '200000',
+      },
+    ],
+  });
+  try {
+    const umCfg: UserManConnectionConfig = {
+      url: `http://127.0.0.1:${port}/userman`,
+      host: '127.0.0.1',
+      resolvedIp: '127.0.0.1',
+      webPort: port,
+      apiPort: port,
+      basePath: '/userman',
+      useHttps: false,
+      useApiTls: false,
+      username: 'admin',
+      password: 'routerpass123',
+      preferredVersion: 'v6',
+      transport: 'api',
+    };
+
+    const renewRes = await executeUserManagerAction(umCfg, 'v6', 'renew_package', {
+      name: '01099112233',
+      profile: '10M-Month',
+      // Frontend often passes 'default' placeholder group — must NEVER be sent as =customer=default!
+      group: 'default',
+      disconnectSession: false,
+    });
+    assert.match(renewRes.message, /تجديد الباقة/);
+
+    // Ensure 'default' was never passed as customer, and numeric username targeted '*U2' first
+    assert.equal(
+      commandLog.some((c) => c.endsWith(':default')),
+      false,
+      `Expected no command with customer=default, got: ${commandLog.join(', ')}`
+    );
+    assert.ok(
+      commandLog.includes('/tool/user-manager/user/create-and-activate-profile:*U2:10M-Month:real_boss'),
+      `Expected lazy customer/print discovery to activate *U2 with real_boss, got: ${commandLog.join(', ')}`
+    );
+
+    const after = await fetchUserManagerSnapshot(umCfg, 'v6');
+    const renewedUser = after.users.find((u) => u.name === '01099112233');
+    assert.ok(renewedUser);
+    assert.equal(renewedUser.profile, '10M-Month');
+    assert.equal(renewedUser.downloadUsed, 0);
+  } finally {
+    server.close();
+  }
+});
+
+test('RouterOS v6 fetchUserManagerSnapshot derives endTime from payment/print + profile validity when direct till-time is absent on Port 8728', async () => {
+  const { server, port } = await startMockRouterOSServer({
+    legacyMd5: true,
+    usermanVersion: 'v6',
+    v6Payments: [
+      { user: 'card101', 'trans-end': 'dec/20/2026 14:30:00', method: 'cash' },
+    ],
+  });
+  try {
+    const umCfg: UserManConnectionConfig = {
+      url: `http://127.0.0.1:${port}/userman`,
+      host: '127.0.0.1',
+      resolvedIp: '127.0.0.1',
+      webPort: port,
+      apiPort: port,
+      basePath: '/userman',
+      useHttps: false,
+      useApiTls: false,
+      username: 'admin',
+      password: 'routerpass123',
+      preferredVersion: 'v6',
+      transport: 'api',
+    };
+
+    const snap = await fetchUserManagerSnapshot(umCfg, 'v6');
+    assert.equal(snap.users[0].name, 'card101');
+    assert.equal(snap.users[0].endTime, '2027-01-19 14:30:00');
+  } finally {
+    server.close();
+  }
+});
+
 
 

@@ -88,16 +88,19 @@ test('selectBestV7UserProfiles picks active profile while aggregating furthest e
   assert.equal(queuedMap.get('omar')?.endTime, '2027-03-21 12:00:00');
 });
 
-test('resolveMikrotikUserEndTime reads only direct User Manager fields (till-time first) and never fabricates from left-time/start/payment', () => {
+test('resolveMikrotikUserEndTime prioritizes direct MikroTik fields and uses v6 payment+validity fallback only when profile is active', () => {
   const nowMs = new Date(2026, 11, 28, 12, 0, 0).getTime(); // 2026-12-28 12:00:00
 
-  // 1. till-time takes top priority over actual-profile-end-time & v7 end-time
+  // 1. till-time takes top priority over actual-profile-end-time, v7 end-time, and payment fallback
   const tillWins = resolveMikrotikUserEndTime({
     userRow: {
       'till-time': 'mar/28/2027 14:30:00',
       'actual-profile-end-time': 'jan/10/2027 18:00:00',
+      'actual-profile': '10M-Month',
     },
     v7UserProfile: { endTime: 'jan/20/2027 23:59:00', state: 'running-active' },
+    profileValidity: '30d',
+    latestV6Payment: new Date(2026, 11, 20, 14, 30, 0),
     nowMs,
   });
   assert.equal(tillWins, '2027-03-28 14:30:00');
@@ -117,7 +120,7 @@ test('resolveMikrotikUserEndTime reads only direct User Manager fields (till-tim
   });
   assert.equal(v6Direct, '2027-01-10 18:00:00');
 
-  // 4. Must NOT fabricate from left-time, start-time+validity, or payment history
+  // 4. Must NOT fabricate from left-time or start-time alone, nor from payment when user has no active profile
   assert.equal(
     resolveMikrotikUserEndTime({
       userRow: { 'actual-profile-left': '10d', 'start-time': '2026-12-20 08:00:00' },
@@ -128,7 +131,16 @@ test('resolveMikrotikUserEndTime reads only direct User Manager fields (till-tim
     ''
   );
 
-  // 5. Unlimited literal
+  // 5. RouterOS v6 Port 8728 fallback: active actual-profile + latestV6Payment + finite validity
+  const v6PaymentFallback = resolveMikrotikUserEndTime({
+    userRow: { username: 'ahmed', 'actual-profile': '10M-Month' },
+    profileValidity: '30d',
+    latestV6Payment: new Date(2026, 11, 20, 14, 30, 0),
+    nowMs,
+  });
+  assert.equal(v6PaymentFallback, '2027-01-19 14:30:00');
+
+  // 6. Unlimited literal
   const unlim = resolveMikrotikUserEndTime({
     userRow: { 'till-time': 'unlimited' },
     nowMs,
@@ -136,7 +148,7 @@ test('resolveMikrotikUserEndTime reads only direct User Manager fields (till-tim
   assert.equal(unlim, 'unlimited');
 });
 
-test('evaluatePackageExpiry calculates accurate live remaining days, Arabic grammar, urgency tones, and returns unknown when endTime is blank', () => {
+test('evaluatePackageExpiry calculates live remaining days, Arabic grammar, urgency tones, and renewal fallback when MikroTik endTime is blank', () => {
   const nowMs = new Date(2026, 11, 28, 10, 0, 0).getTime(); // 2026-12-28 10:00
 
   // Active (18 days left)
@@ -180,7 +192,7 @@ test('evaluatePackageExpiry calculates accurate live remaining days, Arabic gram
   assert.equal(expired.headline, 'منتهية منذ يومين');
   assert.equal(expired.tone, 'rose');
 
-  // Blank endTime must remain unknown (never fabricated from renewal)
+  // Blank endTime + no renewedAt remains unknown
   const unknown = evaluatePackageExpiry({
     endTime: '',
     validity: '30d',
@@ -190,7 +202,31 @@ test('evaluatePackageExpiry calculates accurate live remaining days, Arabic gram
   assert.equal(unknown.isEstimated, false);
   assert.equal(unknown.source, 'none');
 
-  // Helper sanity check (used only in demo mode)
+  // Blank endTime + approved renewal timestamp computes expiry from renewal + validity
+  const fromRenewal = evaluatePackageExpiry({
+    endTime: '',
+    validity: '30d',
+    renewedAt: '2026-12-20 10:00:00',
+    nowMs,
+  });
+  assert.equal(fromRenewal.status, 'active');
+  assert.equal(fromRenewal.daysRemaining, 22);
+  assert.equal(fromRenewal.formattedDate, '2027/01/19');
+  assert.equal(fromRenewal.isEstimated, true);
+  assert.equal(fromRenewal.source, 'renewal');
+
+  // Direct MikroTik endTime always wins over renewedAt
+  const directWins = evaluatePackageExpiry({
+    endTime: '2027-02-10 23:59:00',
+    validity: '30d',
+    renewedAt: '2026-12-20 10:00:00',
+    nowMs,
+  });
+  assert.equal(directWins.formattedDate, '2027/02/10');
+  assert.equal(directWins.source, 'mikrotik');
+  assert.equal(directWins.isEstimated, false);
+
+  // Helper sanity check
   assert.equal(computeEndTimeFromDuration('30d', nowMs), '2027-01-27 10:00:00');
 });
 
