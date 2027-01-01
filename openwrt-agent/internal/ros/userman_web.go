@@ -579,3 +579,347 @@ func FetchV6UserPortalTillTime(ctx context.Context, baseURL, username, password 
 
 	return "", anyAuth, true
 }
+
+// CandidateAdminUsermanURLs builds a deduplicated ordered list of MikroTik `/userman` admin panel URLs
+// from an optional configured URL (such as `/userman` or `/user`) and the MikroTik host IP/hostname.
+func CandidateAdminUsermanURLs(usermanURL, mikrotikHost string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	add := func(raw string) {
+		clean := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if clean == "" {
+			return
+		}
+		if !strings.HasPrefix(strings.ToLower(clean), "http://") && !strings.HasPrefix(strings.ToLower(clean), "https://") {
+			clean = "http://" + clean
+		}
+		u, err := url.Parse(clean)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return
+		}
+		norm := strings.TrimRight(u.String(), "/")
+		if !seen[norm] {
+			seen[norm] = true
+			out = append(out, norm)
+		}
+	}
+
+	if strings.TrimSpace(usermanURL) != "" {
+		raw := strings.TrimSpace(usermanURL)
+		if !strings.HasPrefix(strings.ToLower(raw), "http://") && !strings.HasPrefix(strings.ToLower(raw), "https://") {
+			raw = "http://" + raw
+		}
+		if u, err := url.Parse(raw); err == nil && u.Host != "" {
+			p := strings.TrimRight(u.Path, "/")
+			lp := strings.ToLower(p)
+			if strings.HasSuffix(lp, "/user") {
+				add(u.Scheme + "://" + u.Host + p[:len(p)-len("/user")] + "/userman")
+			} else if p == "" || p == "/" {
+				add(u.Scheme + "://" + u.Host + "/userman")
+			} else {
+				add(u.Scheme + "://" + u.Host + p)
+			}
+			add(u.Scheme + "://" + u.Host + "/userman")
+		}
+	}
+
+	host := strings.TrimSpace(mikrotikHost)
+	if host != "" {
+		host = strings.TrimPrefix(strings.TrimPrefix(host, "http://"), "https://")
+		if slash := strings.Index(host, "/"); slash >= 0 {
+			host = host[:slash]
+		}
+		if colon := strings.LastIndex(host, ":"); colon > 0 && !strings.Contains(host, "]") {
+			host = host[:colon]
+		}
+		if host != "" {
+			add("http://" + host + "/userman")
+		}
+	}
+
+	return out
+}
+
+// ExtractV6AdminUsermanTillTimes parses a MikroTik `/userman` admin user-list response (HTML table
+// or JSON array/object) and returns a map of lowercased username -> canonical expiry date
+// ("YYYY-MM-DD HH:mm:ss" or "unlimited"), prioritizing `till-time` over `end-time`.
+func ExtractV6AdminUsermanTillTimes(body string) (map[string]string, bool) {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return nil, false
+	}
+
+	type accEntry struct {
+		bestTill      time.Time
+		hasTill       bool
+		tillUnlim     bool
+		bestFallback  time.Time
+		hasFallback   bool
+		fallbackUnlim bool
+	}
+	acc := make(map[string]*accEntry)
+	consider := func(user, val string, isTill bool) {
+		lu := strings.ToLower(strings.TrimSpace(user))
+		v := strings.TrimSpace(val)
+		if lu == "" || v == "" {
+			return
+		}
+		entry := acc[lu]
+		if entry == nil {
+			entry = &accEntry{}
+			acc[lu] = entry
+		}
+		if isUnlimitedLiteral(v) {
+			if isTill {
+				entry.tillUnlim = true
+			} else {
+				entry.fallbackUnlim = true
+			}
+			return
+		}
+		if ts, ok := ParseRouterOSTime(v); ok {
+			if isTill {
+				if !entry.hasTill || ts.After(entry.bestTill) {
+					entry.bestTill = ts
+					entry.hasTill = true
+				}
+			} else if !entry.hasFallback || ts.After(entry.bestFallback) {
+				entry.bestFallback = ts
+				entry.hasFallback = true
+			}
+		}
+	}
+
+	// 1. JSON arrays / objects (e.g. MikroTik UserMan AJAX endpoints)
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		var raw any
+		if err := json.Unmarshal([]byte(trimmed), &raw); err == nil {
+			var walk func(node any)
+			walk = func(node any) {
+				switch v := node.(type) {
+				case []any:
+					for _, item := range v {
+						walk(item)
+					}
+				case map[string]any:
+					var userVal string
+					for _, uk := range []string{"username", "name", "login", "user"} {
+						for k, val := range v {
+							if strings.EqualFold(strings.TrimSpace(k), uk) {
+								if s, ok := val.(string); ok && strings.TrimSpace(s) != "" {
+									userVal = strings.TrimSpace(s)
+									break
+								}
+							}
+						}
+						if userVal != "" {
+							break
+						}
+					}
+					if userVal != "" {
+						for k, val := range v {
+							s, ok := val.(string)
+							if !ok {
+								continue
+							}
+							switch strings.ToLower(strings.TrimSpace(k)) {
+							case "till-time", "till_time", "tilltime", "credit-till-time", "valid-till", "valid-until":
+								consider(userVal, s, true)
+							case "end-time", "end_time", "endtime", "actual-profile-end-time", "expire-time", "expires-at":
+								consider(userVal, s, false)
+							}
+						}
+					}
+					for _, val := range v {
+						walk(val)
+					}
+				}
+			}
+			walk(raw)
+		}
+	}
+
+	// 2. HTML multi-column user tables rendered by `/userman`
+	for _, tm := range htmlTableRe.FindAllStringSubmatch(trimmed, -1) {
+		rows := htmlRowRe.FindAllStringSubmatch(tm[1], -1)
+		if len(rows) < 2 {
+			continue
+		}
+		headerMatches := htmlCellRe.FindAllStringSubmatch(rows[0][1], -1)
+		if len(headerMatches) < 2 {
+			continue
+		}
+		userCol := -1
+		var tillCols, endCols []int
+		for idx, hm := range headerMatches {
+			hdr := strings.ToLower(strings.Trim(stripTagsClean(hm[1]), ": "))
+			switch {
+			case userCol == -1 && (hdr == "username" || hdr == "user" || hdr == "name" || hdr == "login" ||
+				strings.Contains(hdr, "username") || strings.Contains(hdr, "اسم المستخدم")):
+				userCol = idx
+			case strings.Contains(hdr, "till time") ||
+				strings.Contains(hdr, "till-time") ||
+				strings.Contains(hdr, "valid till") ||
+				strings.Contains(hdr, "valid until"):
+				tillCols = append(tillCols, idx)
+			case strings.Contains(hdr, "end time") ||
+				strings.Contains(hdr, "end-time") ||
+				strings.Contains(hdr, "expir") ||
+				strings.Contains(hdr, "الانتهاء"):
+				endCols = append(endCols, idx)
+			}
+		}
+		if userCol < 0 || (len(tillCols) == 0 && len(endCols) == 0) {
+			continue
+		}
+		for _, rm := range rows[1:] {
+			cells := htmlCellRe.FindAllStringSubmatch(rm[1], -1)
+			if userCol >= len(cells) {
+				continue
+			}
+			userVal := stripTagsClean(cells[userCol][1])
+			if userVal == "" {
+				continue
+			}
+			for _, col := range tillCols {
+				if col < len(cells) {
+					consider(userVal, stripTagsClean(cells[col][1]), true)
+				}
+			}
+			for _, col := range endCols {
+				if col < len(cells) {
+					consider(userVal, stripTagsClean(cells[col][1]), false)
+				}
+			}
+		}
+	}
+
+	out := make(map[string]string, len(acc))
+	for lu, e := range acc {
+		switch {
+		case e.hasTill:
+			out[lu] = inCairo(e.bestTill).Format("2006-01-02 15:04:05")
+		case e.tillUnlim:
+			out[lu] = "unlimited"
+		case e.hasFallback:
+			out[lu] = inCairo(e.bestFallback).Format("2006-01-02 15:04:05")
+		case e.fallbackUnlim:
+			out[lu] = "unlimited"
+		}
+	}
+	return out, len(out) > 0
+}
+
+// FetchV6AdminUsermanTillTimes logs in ONCE to MikroTik RouterOS v6 `/userman` web admin using
+// MikroTik's own admin username & password, then extracts the exact `till-time` for all subscribers
+// in a single fast session (avoiding dozens of individual `/user` logins).
+func FetchV6AdminUsermanTillTimes(ctx context.Context, candidates []string, adminUser, adminPass string) (map[string]string, bool) {
+	if len(candidates) == 0 || strings.TrimSpace(adminUser) == "" {
+		return nil, false
+	}
+
+	probeCtx, probeCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	baseURL := ProbeV6PortalURL(probeCtx, candidates)
+	probeCancel()
+	if baseURL == "" {
+		return nil, false
+	}
+
+	client := newPortalHTTPClient(6 * time.Second)
+	readBody := func(r *http.Response) string {
+		if r == nil || r.Body == nil {
+			return ""
+		}
+		defer r.Body.Close()
+		b, _ := io.ReadAll(io.LimitReader(r.Body, 1024*1024))
+		return string(b)
+	}
+
+	// 1. GET `/userman` login page
+	getReq, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL, nil)
+	if err != nil {
+		return nil, false
+	}
+	getResp, err := client.Do(getReq)
+	if err != nil {
+		return nil, false
+	}
+	finalGetURL := baseURL
+	if getResp.Request != nil && getResp.Request.URL != nil {
+		finalGetURL = getResp.Request.URL.String()
+	}
+	getBody := readBody(getResp)
+
+	form := ExtractLoginFormMeta(getBody, finalGetURL)
+	vals := url.Values{}
+	for k, v := range form.HiddenFields {
+		vals.Set(k, v)
+	}
+	vals.Set(form.UsernameField, adminUser)
+	vals.Set(form.PasswordField, adminPass)
+	if form.UsernameField != "login" && !vals.Has("login") {
+		vals.Set("login", adminUser)
+	}
+	if form.UsernameField != "name" && !vals.Has("name") {
+		vals.Set("name", adminUser)
+	}
+
+	// 2. POST admin credentials
+	postReq, err := http.NewRequestWithContext(ctx, http.MethodPost, form.ActionURL, strings.NewReader(vals.Encode()))
+	if err != nil {
+		return nil, false
+	}
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq.Header.Set("Referer", baseURL)
+	postResp, err := client.Do(postReq)
+	if err != nil {
+		return nil, false
+	}
+	postBody := readBody(postResp)
+
+	merged := make(map[string]string)
+	mergeInto := func(src map[string]string) {
+		for k, v := range src {
+			if strings.TrimSpace(v) != "" {
+				merged[k] = v
+			}
+		}
+	}
+
+	if found, ok := ExtractV6AdminUsermanTillTimes(postBody); ok {
+		mergeInto(found)
+		return merged, true
+	}
+
+	// 3. Probe common `/userman` admin user-list views using the authenticated session cookies
+	followUps := []string{
+		baseURL + "?page=users",
+		baseURL + "/users",
+		baseURL + "/user",
+		baseURL + "/um/users",
+	}
+	for _, nextURL := range followUps {
+		if ctx.Err() != nil {
+			break
+		}
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, nextURL, nil)
+		if reqErr != nil {
+			continue
+		}
+		req.Header.Set("Referer", baseURL)
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			continue
+		}
+		body := readBody(resp)
+		if found, ok := ExtractV6AdminUsermanTillTimes(body); ok {
+			mergeInto(found)
+			if len(merged) > 0 {
+				return merged, true
+			}
+		}
+	}
+
+	return merged, len(merged) > 0
+}
+

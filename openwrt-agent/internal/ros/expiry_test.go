@@ -229,3 +229,86 @@ func TestFetchV6UserPortalTillTimeHTTP(t *testing.T) {
 		t.Fatalf("FetchV6UserPortalTillTime wrong pass = (%q, auth=%v, reach=%v), want (\"\", false, true)", etBad, authBad, reachBad)
 	}
 }
+
+func TestCandidateAndExtractV6AdminUsermanTillTimes(t *testing.T) {
+	cands := CandidateAdminUsermanURLs("http://192.168.88.1/user", "192.168.88.1")
+	if len(cands) == 0 || cands[0] != "http://192.168.88.1/userman" {
+		t.Fatalf("CandidateAdminUsermanURLs unexpected = %v", cands)
+	}
+
+	// HTML user table parsing
+	adminHTML := `<html><body>
+		<table>
+			<tr><th>Username</th><th>Actual profile</th><th>Till time</th></tr>
+			<tr><td>01012345678</td><td>Home-20M</td><td>mar/28/2027 14:30:00</td></tr>
+			<tr><td>01099998888</td><td>VIP-Open</td><td>Unlimited</td></tr>
+			<tr><td>01000001111</td><td>New-10M</td><td>Not known</td></tr>
+		</table>
+	</body></html>`
+	got, ok := ExtractV6AdminUsermanTillTimes(adminHTML)
+	if !ok {
+		t.Fatalf("expected ExtractV6AdminUsermanTillTimes HTML to succeed")
+	}
+	if got["01012345678"] != "2027-03-28 14:30:00" {
+		t.Fatalf("got 01012345678 = %q, want 2027-03-28 14:30:00", got["01012345678"])
+	}
+	if got["01099998888"] != "unlimited" {
+		t.Fatalf("got 01099998888 = %q, want unlimited", got["01099998888"])
+	}
+	if _, exists := got["01000001111"]; exists {
+		t.Fatalf("expected Not known user to be omitted, got %q", got["01000001111"])
+	}
+
+	// JSON array parsing
+	adminJSON := `[{"username":"Ahmed","till-time":"apr/15/2027 10:00:00"},{"name":"Sara","end-time":"2027-05-01 09:00:00"}]`
+	gotJSON, okJSON := ExtractV6AdminUsermanTillTimes(adminJSON)
+	if !okJSON || gotJSON["ahmed"] != "2027-04-15 10:00:00" || gotJSON["sara"] != "2027-05-01 09:00:00" {
+		t.Fatalf("ExtractV6AdminUsermanTillTimes JSON unexpected: %v (ok=%v)", gotJSON, okJSON)
+	}
+}
+
+func TestFetchV6AdminUsermanTillTimesHTTP(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/userman" && r.URL.RawQuery == "":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><body>
+				<form method="post" action="/userman/login">
+					<input type="text" name="login" />
+					<input type="password" name="password" />
+				</form>
+			</body></html>`))
+		case r.Method == http.MethodPost && r.URL.Path == "/userman/login":
+			_ = r.ParseForm()
+			if r.FormValue("login") == "admin" && r.FormValue("password") == "secret" {
+				http.SetCookie(w, &http.Cookie{Name: "umadmin", Value: "ok", Path: "/"})
+				http.Redirect(w, r, "/userman?page=users", http.StatusFound)
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		case r.Method == http.MethodGet && r.URL.Path == "/userman" && r.URL.RawQuery == "page=users":
+			c, err := r.Cookie("umadmin")
+			if err != nil || c.Value != "ok" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><body>
+				<table>
+					<tr><th>Username</th><th>Till time</th></tr>
+					<tr><td>01012345678</td><td>mar/28/2027 14:30:00</td></tr>
+					<tr><td>01022223333</td><td>apr/02/2027 08:00:00</td></tr>
+				</table>
+			</body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	res, ok := FetchV6AdminUsermanTillTimes(context.Background(), []string{srv.URL + "/userman"}, "admin", "secret")
+	if !ok || res["01012345678"] != "2027-03-28 14:30:00" || res["01022223333"] != "2027-04-02 08:00:00" {
+		t.Fatalf("FetchV6AdminUsermanTillTimes unexpected: %v (ok=%v)", res, ok)
+	}
+}
+

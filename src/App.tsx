@@ -4,14 +4,10 @@ import {
   Bell,
   CornerUpLeft,
   CreditCard,
-  HardDrive,
   Headphones,
-  LayoutDashboard,
   LogOut,
-  MapPin,
   Menu,
   Moon,
-  Network,
   Radio,
   RefreshCw,
   Router,
@@ -21,7 +17,6 @@ import {
   Sliders,
   Sun,
   UserCheck,
-  Users,
   Wallet,
   X,
 } from 'lucide-react';
@@ -60,14 +55,8 @@ const AlertsPage = lazy(() =>
 const AppUpdatesPage = lazy(() =>
   import('./components/AppUpdatesPage').then((m) => ({ default: m.AppUpdatesPage }))
 );
-const BackupsPage = lazy(() =>
-  import('./components/BackupsPage').then((m) => ({ default: m.BackupsPage }))
-);
 const BillingPage = lazy(() =>
   import('./components/BillingPage').then((m) => ({ default: m.BillingPage }))
-);
-const ClientsPage = lazy(() =>
-  import('./components/ClientsPage').then((m) => ({ default: m.ClientsPage }))
 );
 const CustomerPortalAdminPage = lazy(() =>
   import('./components/CustomerPortalAdminPage').then((m) => ({ default: m.CustomerPortalAdminPage }))
@@ -75,17 +64,8 @@ const CustomerPortalAdminPage = lazy(() =>
 const CustomerPortalView = lazy(() =>
   import('./components/CustomerPortalView').then((m) => ({ default: m.CustomerPortalView }))
 );
-const DeviceDetailView = lazy(() =>
-  import('./components/DeviceDetailView').then((m) => ({ default: m.DeviceDetailView }))
-);
-const GeoMapPage = lazy(() =>
-  import('./components/GeoMapPage').then((m) => ({ default: m.GeoMapPage }))
-);
 const MikrotikExplorerPage = lazy(() =>
   import('./components/MikrotikExplorerPage').then((m) => ({ default: m.MikrotikExplorerPage }))
-);
-const OverviewPage = lazy(() =>
-  import('./components/OverviewPage').then((m) => ({ default: m.OverviewPage }))
 );
 const ReportsPage = lazy(() =>
   import('./components/ReportsPage').then((m) => ({ default: m.ReportsPage }))
@@ -95,9 +75,6 @@ const SettingsPage = lazy(() =>
 );
 const TicketsRenewalsPage = lazy(() =>
   import('./components/TicketsRenewalsPage').then((m) => ({ default: m.TicketsRenewalsPage }))
-);
-const TopologyPage = lazy(() =>
-  import('./components/TopologyPage').then((m) => ({ default: m.TopologyPage }))
 );
 const UserManagerPage = lazy(() =>
   import('./components/UserManagerPage').then((m) => ({ default: m.UserManagerPage }))
@@ -116,27 +93,23 @@ const NAV_ITEMS: Array<{
   id: ActiveTab;
   label: string;
   shortLabel?: string;
+  section: 'core' | 'side';
   icon: React.ComponentType<{ className?: string }>;
 }> = [
-  { id: 'setup', label: 'الإعداد والربط', shortLabel: 'الإعداد', icon: Sliders },
-  { id: 'overview', label: 'نظرة عامة', shortLabel: 'الأجهزة', icon: LayoutDashboard },
-  { id: 'billing', label: 'الفواتير والتحصيل', shortLabel: 'التحصيل', icon: Wallet },
-  { id: 'tickets', label: 'الطلبات والدعم', shortLabel: 'الطلبات', icon: Headphones },
-  { id: 'mikrotik', label: 'اتصال الميكروتيك', shortLabel: 'الميكروتيك', icon: Router },
-  { id: 'userman', label: 'اليوزر مانجر', shortLabel: 'اليوزر مانجر', icon: CreditCard },
-  { id: 'portal', label: 'بوابة العملاء', shortLabel: 'البوابة', icon: UserCheck },
-  { id: 'reports', label: 'التقارير الذكية', shortLabel: 'التقارير', icon: BarChart3 },
-  { id: 'geomap', label: 'الخريطة الجغرافية', shortLabel: 'GPS', icon: MapPin },
-  { id: 'alerts', label: 'التنبيهات', icon: Bell },
-  { id: 'clients', label: 'العملاء', icon: Users },
-  { id: 'topology', label: 'خريطة الشبكة', icon: Network },
-  { id: 'backups', label: 'النسخ الاحتياطي', icon: HardDrive },
-  { id: 'updates', label: 'تحديث التطبيق', shortLabel: 'التحديثات', icon: RefreshCw },
-  { id: 'users', label: 'المستخدمين والصلاحيات', shortLabel: 'المستخدمين', icon: ShieldCheck },
-  { id: 'settings', label: 'الإعدادات', icon: Settings },
+  { id: 'portal', label: 'بوابة العملاء', shortLabel: 'العملاء', section: 'core', icon: UserCheck },
+  { id: 'setup', label: 'الإعداد والربط', shortLabel: 'الإعداد', section: 'core', icon: Sliders },
+  { id: 'mikrotik', label: 'اتصال الميكروتيك', shortLabel: 'الميكروتيك', section: 'core', icon: Router },
+  { id: 'userman', label: 'اليوزر مانجر', shortLabel: 'اليوزر مانجر', section: 'core', icon: CreditCard },
+  { id: 'tickets', label: 'الطلبات والدعم', shortLabel: 'الطلبات', section: 'core', icon: Headphones },
+  { id: 'billing', label: 'الفواتير والتحصيل', shortLabel: 'التحصيل', section: 'core', icon: Wallet },
+  { id: 'reports', label: 'التقارير الذكية', shortLabel: 'التقارير', section: 'side', icon: BarChart3 },
+  { id: 'alerts', label: 'التنبيهات', section: 'side', icon: Bell },
+  { id: 'updates', label: 'تحديث التطبيق', shortLabel: 'التحديثات', section: 'side', icon: RefreshCw },
+  { id: 'users', label: 'المستخدمين والصلاحيات', shortLabel: 'المستخدمين', section: 'side', icon: ShieldCheck },
+  { id: 'settings', label: 'الإعدادات', section: 'side', icon: Settings },
 ];
 
-const MOBILE_BOTTOM_TABS: ActiveTab[] = ['overview', 'billing', 'tickets', 'portal'];
+const MOBILE_BOTTOM_TABS: ActiveTab[] = ['portal', 'tickets', 'userman', 'setup'];
 
 interface ExitGuardToastProps {
   visible: boolean;
@@ -240,9 +213,8 @@ const DashboardShell: React.FC = () => {
     return [...preferred, ...extras];
   }, [user, visibleNavItems]);
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('portal');
   const [tabHistory, setTabHistory] = useState<ActiveTab[]>([]);
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   // Double-swipe / double-back exit guard state
@@ -270,7 +242,6 @@ const DashboardShell: React.FC = () => {
     if (mode !== 'firebase' || !user) return;
     if (!canUserViewTab(user, activeTab)) {
       setActiveTab(getFirstAllowedTab(user));
-      setSelectedDeviceId(null);
     }
   }, [mode, user, activeTab]);
 
@@ -302,7 +273,6 @@ const DashboardShell: React.FC = () => {
   const navSnapshotRef = useRef({
     mode,
     mobileMenuOpen,
-    selectedDeviceId,
     activeTab,
     tabHistory,
   });
@@ -311,11 +281,10 @@ const DashboardShell: React.FC = () => {
     navSnapshotRef.current = {
       mode,
       mobileMenuOpen,
-      selectedDeviceId,
       activeTab,
       tabHistory,
     };
-  }, [mode, mobileMenuOpen, selectedDeviceId, activeTab, tabHistory]);
+  }, [mode, mobileMenuOpen, activeTab, tabHistory]);
 
   const handleAndroidBack = useCallback(() => {
     const snap = navSnapshotRef.current;
@@ -327,7 +296,7 @@ const DashboardShell: React.FC = () => {
       isAdminDashboard
         ? {
             mobileMenuOpen: snap.mobileMenuOpen,
-            selectedDeviceId: snap.selectedDeviceId,
+            selectedDeviceId: null,
             activeTab: snap.activeTab,
             tabHistory: snap.tabHistory,
             rootTab,
@@ -336,9 +305,9 @@ const DashboardShell: React.FC = () => {
         : {
             mobileMenuOpen: false,
             selectedDeviceId: null,
-            activeTab: 'overview',
+            activeTab: 'portal',
             tabHistory: [],
-            rootTab: 'overview',
+            rootTab: 'portal',
             lastExitPromptAt: lastExitPromptAtRef.current,
           },
       now,
@@ -347,11 +316,6 @@ const DashboardShell: React.FC = () => {
 
     if (decision.action === 'close_menu') {
       setMobileMenuOpen(false);
-      dismissExitToast();
-      return;
-    }
-    if (decision.action === 'close_device_detail') {
-      setSelectedDeviceId(null);
       dismissExitToast();
       return;
     }
@@ -500,13 +464,7 @@ const DashboardShell: React.FC = () => {
       });
     }
     setActiveTab(tab);
-    setSelectedDeviceId(null);
     setMobileMenuOpen(false);
-    dismissExitToast();
-  };
-
-  const handleOpenDevice = (deviceId: string) => {
-    setSelectedDeviceId(deviceId);
     dismissExitToast();
   };
 
@@ -516,25 +474,71 @@ const DashboardShell: React.FC = () => {
       return;
     }
     const adminTabs: ActiveTab[] = [
-      'overview',
-      'alerts',
+      'portal',
+      'setup',
+      'mikrotik',
+      'userman',
       'tickets',
       'billing',
-      'portal',
-      'userman',
+      'reports',
+      'alerts',
+      'updates',
       'users',
       'settings',
     ];
     if (adminTabs.includes(tab as ActiveTab) && canUserViewTab(user, tab as ActiveTab)) {
       handleNavClick(tab as ActiveTab);
-    } else if (tab === 'devices' && canUserViewTab(user, 'overview')) {
-      handleNavClick('overview');
+    } else if (canUserViewTab(user, 'portal')) {
+      handleNavClick('portal');
     }
   };
 
-  const currentTitle = selectedDeviceId
-    ? 'تفاصيل الجهاز'
-    : NAV_ITEMS.find((i) => i.id === activeTab)?.label ?? 'نظرة عامة';
+  const currentTitle =
+    NAV_ITEMS.find((i) => i.id === activeTab)?.label ?? 'بوابة العملاء';
+
+  const coreNavItems = visibleNavItems.filter((i) => i.section === 'core');
+  const sideNavItems = visibleNavItems.filter((i) => i.section === 'side');
+
+  const renderSidebarButton = (item: (typeof NAV_ITEMS)[number], isMobile = false) => {
+    const Icon = item.icon;
+    const active = activeTab === item.id;
+    return (
+      <button
+        key={item.id}
+        type="button"
+        data-testid={isMobile ? `mobile-drawer-${item.id}` : `nav-${item.id}`}
+        onClick={() => handleNavClick(item.id)}
+        className={`w-full ${isMobile ? 'min-h-[44px]' : ''} flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
+          active
+            ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 font-semibold'
+            : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70'
+        }`}
+      >
+        <span className="flex items-center gap-3 whitespace-nowrap">
+          <Icon className="w-4 h-4 shrink-0" />
+          {item.label}
+        </span>
+        {item.id === 'setup' && (
+          <span
+            className={`w-2 h-2 rounded-full shrink-0 ${
+              vaultReady ? 'bg-emerald-500' : 'bg-amber-500'
+            }`}
+            title={vaultReady ? 'بيانات الربط محفوظة' : 'بانتظار الإعداد'}
+          />
+        )}
+        {item.id === 'alerts' && activeAlertsCount > 0 && (
+          <span className="font-mono-num text-xs font-bold text-rose-600 dark:text-rose-400">
+            {activeAlertsCount}
+          </span>
+        )}
+        {item.id === 'tickets' && pendingTicketsBadge > 0 && (
+          <span className="font-mono-num text-xs font-bold text-emerald-600 dark:text-emerald-400">
+            {pendingTicketsBadge}
+          </span>
+        )}
+      </button>
+    );
+  };
 
   return (
     <div
@@ -553,46 +557,15 @@ const DashboardShell: React.FC = () => {
         </div>
 
         <nav className="flex-1 p-3 space-y-1 overflow-y-auto" aria-label="التنقل الرئيسي">
-          {visibleNavItems.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id && !selectedDeviceId;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                data-testid={`nav-${item.id}`}
-                onClick={() => handleNavClick(item.id)}
-                className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
-                  active
-                    ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 font-semibold'
-                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70'
-                }`}
-              >
-                <span className="flex items-center gap-3 whitespace-nowrap">
-                  <Icon className="w-4 h-4 shrink-0" />
-                  {item.label}
-                </span>
-                {item.id === 'setup' && (
-                  <span
-                    className={`w-2 h-2 rounded-full shrink-0 ${
-                      vaultReady ? 'bg-emerald-500' : 'bg-amber-500'
-                    }`}
-                    title={vaultReady ? 'بيانات الربط محفوظة' : 'بانتظار الإعداد'}
-                  />
-                )}
-                {item.id === 'alerts' && activeAlertsCount > 0 && (
-                  <span className="font-mono-num text-xs font-bold text-rose-600 dark:text-rose-400">
-                    {activeAlertsCount}
-                  </span>
-                )}
-                {item.id === 'tickets' && pendingTicketsBadge > 0 && (
-                  <span className="font-mono-num text-xs font-bold text-emerald-600 dark:text-emerald-400">
-                    {pendingTicketsBadge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
+          {coreNavItems.map((item) => renderSidebarButton(item, false))}
+          {sideNavItems.length > 0 && (
+            <div className="pt-3 mt-3 border-t border-slate-200 dark:border-slate-800 space-y-1">
+              <div className="px-3.5 pb-1 text-[11px] font-semibold text-slate-400 dark:text-slate-500">
+                التقارير والإدارة
+              </div>
+              {sideNavItems.map((item) => renderSidebarButton(item, false))}
+            </div>
+          )}
         </nav>
 
         <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3 text-xs">
@@ -638,44 +611,15 @@ const DashboardShell: React.FC = () => {
               </button>
             </div>
             <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
-              {visibleNavItems.map((item) => {
-                const Icon = item.icon;
-                const active = activeTab === item.id && !selectedDeviceId;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => handleNavClick(item.id)}
-                    className={`w-full min-h-[44px] flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium ${
-                      active
-                        ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 font-semibold'
-                        : 'text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    <span className="flex items-center gap-3">
-                      <Icon className="w-4 h-4" />
-                      {item.label}
-                    </span>
-                    {item.id === 'setup' && (
-                      <span
-                        className={`w-2 h-2 rounded-full shrink-0 ${
-                          vaultReady ? 'bg-emerald-500' : 'bg-amber-500'
-                        }`}
-                      />
-                    )}
-                    {item.id === 'alerts' && activeAlertsCount > 0 && (
-                      <span className="font-mono-num text-xs font-bold text-rose-600 dark:text-rose-400">
-                        {activeAlertsCount}
-                      </span>
-                    )}
-                    {item.id === 'tickets' && pendingTicketsBadge > 0 && (
-                      <span className="font-mono-num text-xs font-bold text-emerald-600 dark:text-emerald-400">
-                        {pendingTicketsBadge}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
+              {coreNavItems.map((item) => renderSidebarButton(item, true))}
+              {sideNavItems.length > 0 && (
+                <div className="pt-3 mt-3 border-t border-slate-200 dark:border-slate-800 space-y-1">
+                  <div className="px-3.5 pb-1 text-[11px] font-semibold text-slate-400 dark:text-slate-500">
+                    التقارير والإدارة
+                  </div>
+                  {sideNavItems.map((item) => renderSidebarButton(item, true))}
+                </div>
+              )}
             </nav>
             <div className="p-4 border-t border-slate-200 dark:border-slate-800">
               <button
@@ -729,37 +673,22 @@ const DashboardShell: React.FC = () => {
         {/* Viewport Content */}
         <main className="flex-1 p-4 pb-20 lg:p-6 max-w-[1440px] w-full mx-auto">
           <Suspense fallback={<PageLoadingFallback />}>
-            {selectedDeviceId ? (
-              <DeviceDetailView
-                deviceId={selectedDeviceId}
-                onBack={() => setSelectedDeviceId(null)}
-              />
+            {activeTab === 'portal' ? (
+              <CustomerPortalAdminPage />
             ) : activeTab === 'setup' ? (
               <AdminSetupHubPage onNavigateTab={handleNavClick} />
-            ) : activeTab === 'overview' ? (
-              <OverviewPage onSelectDevice={handleOpenDevice} />
-            ) : activeTab === 'billing' ? (
-              <BillingPage />
-            ) : activeTab === 'tickets' ? (
-              <TicketsRenewalsPage />
             ) : activeTab === 'mikrotik' ? (
               <MikrotikExplorerPage />
             ) : activeTab === 'userman' ? (
               <UserManagerPage />
-            ) : activeTab === 'portal' ? (
-              <CustomerPortalAdminPage />
+            ) : activeTab === 'tickets' ? (
+              <TicketsRenewalsPage />
+            ) : activeTab === 'billing' ? (
+              <BillingPage />
             ) : activeTab === 'reports' ? (
               <ReportsPage />
-            ) : activeTab === 'geomap' ? (
-              <GeoMapPage />
             ) : activeTab === 'alerts' ? (
-              <AlertsPage onSelectDevice={handleOpenDevice} />
-            ) : activeTab === 'clients' ? (
-              <ClientsPage />
-            ) : activeTab === 'topology' ? (
-              <TopologyPage onSelectDevice={handleOpenDevice} />
-            ) : activeTab === 'backups' ? (
-              <BackupsPage />
+              <AlertsPage onSelectDevice={() => handleNavClick('alerts')} />
             ) : activeTab === 'updates' && canUserViewTab(user, 'updates') ? (
               <AppUpdatesPage />
             ) : activeTab === 'users' && canUserViewTab(user, 'users') ? (
@@ -767,7 +696,7 @@ const DashboardShell: React.FC = () => {
             ) : canUserViewTab(user, 'settings') ? (
               <SettingsPage onNavigateTab={handleNavClick} />
             ) : (
-              <OverviewPage onSelectDevice={handleOpenDevice} />
+              <CustomerPortalAdminPage />
             )}
           </Suspense>
         </main>
@@ -790,7 +719,7 @@ const DashboardShell: React.FC = () => {
         {visibleMobileBottomTabs.map((tabId) => {
           const item = NAV_ITEMS.find((n) => n.id === tabId)!;
           const Icon = item.icon;
-          const active = activeTab === tabId && !selectedDeviceId;
+          const active = activeTab === tabId;
           return (
             <button
               key={tabId}

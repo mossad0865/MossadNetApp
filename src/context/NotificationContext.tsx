@@ -276,7 +276,7 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
         ? rawIncoming.filter((item) => {
             if (!item.targetTab) return true;
             const mappedTab: ActiveTab =
-              item.targetTab === 'devices' ? 'overview' : (item.targetTab as ActiveTab);
+              item.targetTab === 'devices' ? 'setup' : (item.targetTab as ActiveTab);
             return canUserViewTab(user, mappedTab);
           })
         : rawIncoming;

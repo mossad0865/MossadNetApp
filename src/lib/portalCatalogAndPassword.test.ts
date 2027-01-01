@@ -7,6 +7,7 @@ import {
   DEFAULT_DEMO_PACKAGES,
   buildAdminPasswordResetProfile,
   buildCustomerPasswordMigratedProfile,
+  buildFirestorePasswordMigrationPayload,
   buildPublicPortalCatalogPayload,
   extractPackagesFromPortalProfiles,
   mergeMikrotikProfilesIntoCatalog,
@@ -396,4 +397,45 @@ test('extractPackagesFromPortalProfiles derives unique packages from subscribers
   assert.equal(extracted.quotaLabel, '300 GB');
   assert.equal(extracted.enabled, true);
 });
+
+test('buildFirestorePasswordMigrationPayload strips disallowed/legacy fields and matches firestore.rules allowlist', () => {
+  const oldKey = computePortalAccessKey('01012345678', '0000');
+  const newKey = computePortalAccessKey('01012345678', '9876');
+  const sentinel = { _methodName: 'serverTimestamp' };
+
+  const rawPrev: Record<string, unknown> = {
+    accessKey: oldKey,
+    customerId: 'cust-01012345678',
+    phone: '01012345678',
+    fullName: 'أحمد ناصر',
+    umUsername: '01012345678',
+    umPassword: 'secret-legacy-router-pass',
+    portalUrl: 'http://10.10.10.1/user',
+    profile: 'Home-10M',
+    downloadUsed: 1024,
+    uploadUsed: 512,
+    transferLimit: 100000,
+    uptimeUsed: '1h',
+    status: 'active',
+    online: true,
+    enabled: true,
+    lastSyncedAt: '2026-06-10T10:00:00.000Z',
+    migratedToKey: 'should-be-stripped',
+    unknownLegacyField: 'bad',
+  };
+
+  const payload = buildFirestorePasswordMigrationPayload(rawPrev, oldKey, newKey, '9876', sentinel);
+  assert.equal(payload.accessKey, newKey);
+  assert.equal(payload.previousAccessKey, oldKey);
+  assert.equal(payload.portalPassword, '9876');
+  assert.equal(payload.portalPasswordHint, 'مخصص');
+  assert.equal(payload.enabled, true);
+  assert.equal(payload.updatedAt, sentinel);
+  assert.equal(payload.umUsername, '01012345678');
+  assert.equal(payload.downloadUsed, 1024);
+  assert.equal('umPassword' in payload, false);
+  assert.equal('migratedToKey' in payload, false);
+  assert.equal('unknownLegacyField' in payload, false);
+});
+
 

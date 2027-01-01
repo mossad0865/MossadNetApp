@@ -304,7 +304,7 @@ service cloud.firestore {
     function isValidCommand(data) {
       return data.keys().hasAll(['type', 'deviceId', 'params', 'status', 'requestedBy', 'createdAt'])
         && data.keys().hasOnly(['type', 'deviceId', 'params', 'status', 'requestedBy', 'createdAt'])
-        && data.type is string && data.type in ['disconnect_client', 'disable_client', 'enable_client', 'change_profile', 'renew_package', 'backup_now', 'reboot_device']
+        && data.type is string && data.type in ['disconnect_client', 'disable_client', 'enable_client', 'change_profile', 'renew_package', 'sync_portal_now', 'backup_now', 'reboot_device']
         && data.deviceId is string && isValidId(data.deviceId)
         && isValidCommandParams(data.params)
         && data.status is string && data.status == 'pending'
@@ -421,6 +421,38 @@ service cloud.firestore {
         && (!('updatedAt' in data) || data.updatedAt == request.time);
     }
 
+    function matchesMigratedSourceProfile(data, prev) {
+      return prev.enabled == true
+        && !('migratedToKey' in prev)
+        && data.customerId == prev.customerId
+        && data.fullName == prev.fullName
+        && data.umUsername == prev.umUsername
+        && data.portalUrl == prev.portalUrl
+        && data.status == prev.status
+        && data.online == prev.online
+        && data.enabled == true
+        && data.downloadUsed == prev.downloadUsed
+        && data.uploadUsed == prev.uploadUsed
+        && data.transferLimit == prev.transferLimit
+        && data.uptimeUsed == prev.uptimeUsed
+        && data.lastSyncedAt == prev.lastSyncedAt
+        && sameOptionalField(data, prev, 'phone')
+        && sameOptionalField(data, prev, 'location')
+        && sameOptionalField(data, prev, 'comment')
+        && sameOptionalField(data, prev, 'wispName')
+        && sameOptionalField(data, prev, 'supportPhone')
+        && sameOptionalField(data, prev, 'profile')
+        && sameOptionalField(data, prev, 'rateLimit')
+        && sameOptionalField(data, prev, 'price')
+        && sameOptionalField(data, prev, 'validity')
+        && sameOptionalField(data, prev, 'endTime')
+        && sameOptionalField(data, prev, 'uptimeLimit')
+        && sameOptionalField(data, prev, 'framedIp')
+        && sameOptionalField(data, prev, 'customerPaused')
+        && sameOptionalField(data, prev, 'lat')
+        && sameOptionalField(data, prev, 'lng');
+    }
+
     function isValidCustomerPasswordMigrationCreate(data, accessKey) {
       return isValidPortalKey(accessKey)
         && isValidPortalProfile(data, accessKey)
@@ -435,50 +467,41 @@ service cloud.firestore {
         && 'portalPasswordHint' in data
         && data.portalPasswordHint == 'مخصص'
         && exists(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey))
-        && get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.enabled == true
-        && !('migratedToKey' in get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data)
-        && data.customerId == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.customerId
-        && data.fullName == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.fullName
-        && data.umUsername == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.umUsername
-        && data.portalUrl == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.portalUrl
-        && data.status == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.status
-        && data.online == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.online
-        && data.enabled == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.enabled
-        && data.downloadUsed == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.downloadUsed
-        && data.uploadUsed == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.uploadUsed
-        && data.transferLimit == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.transferLimit
-        && data.uptimeUsed == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.uptimeUsed
-        && data.lastSyncedAt == get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data.lastSyncedAt
-        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'phone')
-        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'location')
-        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'comment')
-        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'wispName')
-        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'supportPhone')
-        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'profile')
-        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'rateLimit')
-        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'price')
-        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'validity')
-        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'endTime')
-        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'uptimeLimit')
-        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'framedIp')
-        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'customerPaused')
-        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'lat')
-        && sameOptionalField(data, get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data, 'lng');
+        && matchesMigratedSourceProfile(
+          data,
+          get(/databases/$(database)/documents/portalProfiles/$(data.previousAccessKey)).data
+        );
+    }
+
+    function isValidCustomerPasswordMigrationReactivate(data, targetPrev, accessKey) {
+      return targetPrev.enabled == false
+        && 'migratedToKey' in targetPrev
+        && targetPrev.umUsername == data.umUsername
+        && isValidCustomerPasswordMigrationCreate(data, accessKey);
+    }
+
+    function matchesMigratedTargetAfter(next, oldKey, oldUsername) {
+      return next.previousAccessKey == oldKey
+        && next.umUsername == oldUsername
+        && next.enabled == true;
     }
 
     function isValidCustomerPasswordMigrationDisableOld(data, prev, accessKey) {
       return isValidPortalKey(accessKey)
-        && isValidPortalProfile(data, accessKey)
         && prev.enabled == true
         && !('migratedToKey' in prev)
         && data.enabled == false
         && 'migratedToKey' in data
         && isValidPortalKey(data.migratedToKey)
         && data.migratedToKey != accessKey
+        && data.updatedAt == request.time
         && data.diff(prev).affectedKeys().hasOnly(['enabled', 'migratedToKey', 'updatedAt'])
         && existsAfter(/databases/$(database)/documents/portalProfiles/$(data.migratedToKey))
-        && getAfter(/databases/$(database)/documents/portalProfiles/$(data.migratedToKey)).data.previousAccessKey == accessKey
-        && getAfter(/databases/$(database)/documents/portalProfiles/$(data.migratedToKey)).data.umUsername == prev.umUsername;
+        && matchesMigratedTargetAfter(
+          getAfter(/databases/$(database)/documents/portalProfiles/$(data.migratedToKey)).data,
+          accessKey,
+          prev.umUsername
+        );
     }
 
     function isValidPortalRefreshRequest(data, accessKey) {
@@ -999,15 +1022,18 @@ service cloud.firestore {
         (isSignedIn() && isAdmin()) ||
         isValidCustomerPasswordMigrationCreate(incoming(), accessKey)
       );
-      allow update: if isValidPortalKey(accessKey) && isValidPortalProfile(incoming(), accessKey)
-        && !('umPassword' in incoming())
+      allow update: if isValidPortalKey(accessKey)
         && incoming().accessKey == existing().accessKey
         && (
           (
             isSignedIn() && isAdmin()
+            && isValidPortalProfile(incoming(), accessKey)
+            && !('umPassword' in incoming())
             && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'phone', 'fullName', 'location', 'comment', 'umUsername', 'umPassword', 'portalUrl', 'wispName', 'supportPhone', 'profile', 'rateLimit', 'price', 'validity', 'endTime', 'downloadUsed', 'uploadUsed', 'transferLimit', 'uptimeUsed', 'uptimeLimit', 'status', 'online', 'framedIp', 'portalPassword', 'portalPasswordHint', 'previousAccessKey', 'migratedToKey', 'enabled', 'customerPaused', 'lat', 'lng', 'lastSyncedAt', 'updatedAt'])
           ) || (
             isValidCustomerPasswordMigrationDisableOld(incoming(), existing(), accessKey)
+          ) || (
+            isValidCustomerPasswordMigrationReactivate(incoming(), existing(), accessKey)
           )
         );
       allow delete: if isValidPortalKey(accessKey) && isAdmin();

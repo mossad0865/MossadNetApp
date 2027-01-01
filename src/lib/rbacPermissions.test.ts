@@ -51,8 +51,8 @@ test('role default presets separate admin, technician, collector, viewer, and pe
   assert.ok(!techTabs.includes('users'));
   assert.ok(!techTabs.includes('settings'));
 
-  assert.deepEqual(collectorTabs, ['billing', 'tickets', 'portal']);
-  assert.deepEqual(viewerTabs, ['overview', 'alerts', 'reports']);
+  assert.deepEqual(collectorTabs, ['portal', 'billing', 'tickets']);
+  assert.deepEqual(viewerTabs, ['portal', 'alerts', 'reports']);
   assert.deepEqual(pendingTabs, []);
 
   assert.equal(getDefaultPermissionsForRole('technician').canControlMikrotik, true);
@@ -97,7 +97,7 @@ test('disabled and pending users have zero tabs and zero permissions', () => {
     email: 'partner@mossad.net',
     role: 'admin',
     disabled: true,
-    allowedTabs: ['overview', 'users'],
+    allowedTabs: ['portal', 'users'],
   };
   const pendingUser: UserProfile = {
     uid: 'pend-1',
@@ -111,7 +111,7 @@ test('disabled and pending users have zero tabs and zero permissions', () => {
 
   assert.equal(isUserAccountActive(pendingUser), false);
   assert.deepEqual(resolveUserAllowedTabs(pendingUser), []);
-  assert.equal(canUserViewTab(pendingUser, 'overview'), false);
+  assert.equal(canUserViewTab(pendingUser, 'portal'), false);
 });
 
 test('canModifyTargetUser protects primary admin and prevents self-lockout', () => {
@@ -128,14 +128,14 @@ test('canModifyTargetUser protects primary admin and prevents self-lockout', () 
 
 test('sanitizeAllowedTabs removes unknown/duplicate entries and normalizeStaffAccessUpdate cleans payload', () => {
   assert.deepEqual(
-    sanitizeAllowedTabs(['overview', 'invalid_tab', 'overview', 'billing', 123]),
-    ['overview', 'billing']
+    sanitizeAllowedTabs(['portal', 'invalid_tab', 'overview', 'portal', 'billing', 123]),
+    ['portal', 'billing']
   );
 
   const normalized = normalizeStaffAccessUpdate({
     role: 'technician',
     collectorZone: '  برج الشمال  ',
-    allowedTabs: ['overview', 'mikrotik', 'users'],
+    allowedTabs: ['portal', 'mikrotik', 'users'],
     permissions: {
       canControlMikrotik: true,
       canApproveRenewals: true,
@@ -147,7 +147,7 @@ test('sanitizeAllowedTabs removes unknown/duplicate entries and normalizeStaffAc
 
   assert.equal(normalized.role, 'technician');
   assert.equal(normalized.collectorZone, 'برج الشمال');
-  assert.deepEqual(normalized.allowedTabs, ['overview', 'mikrotik']);
+  assert.deepEqual(normalized.allowedTabs, ['portal', 'mikrotik']);
   assert.equal(normalized.permissions.canControlMikrotik, true);
   assert.equal(normalized.permissions.canApproveRenewals, false);
   assert.equal(normalized.permissions.canManageUsers, false);

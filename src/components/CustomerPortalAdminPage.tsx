@@ -1,1760 +1,1818 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  AlertTriangle,
-  Calendar,
+  AlertCircle,
   Check,
-  CloudUpload,
+  CheckCircle2,
   Copy,
-  Download,
-  Edit3,
   Eye,
   EyeOff,
-  ExternalLink,
-  Globe,
   KeyRound,
-  Layers,
+  Loader2,
   MessageCircle,
-  Phone,
+  Package,
+  PauseCircle,
+  PlayCircle,
   Plus,
-  Power,
+  PowerOff,
   RefreshCw,
   RotateCcw,
-  Router,
   Save,
   Search,
-  ShieldCheck,
-  Sparkles,
+  Server,
   Trash2,
-  Upload,
-  UserCheck,
-  Users,
+  UserPlus,
+  Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { useNetWatch } from '../context/NetWatchContext';
+import { useWispOps } from '../context/WispOpsContext';
 import {
   computePortalAccessKey,
   normalizePortalIdentifier,
   resolveCustomerPortalPassword,
   sanitizePortalUrl,
 } from '../lib/customerPortal';
-import {
-  extractPackagesFromPortalProfiles,
-  mergeMikrotikProfilesIntoCatalog,
-  resolveVisiblePortalPassword,
-} from '../lib/portalCatalogAndPassword';
-import { createDemoUserManSnapshot } from '../data/mikrotikDemo';
-import {
-  pullUserManagerSnapshot,
-  pushSubscribersToMikrotikUserManager,
-} from '../lib/usermanSync';
-import {
-  evaluatePackageExpiry,
-  formatMikrotikValidityArabic,
-  pickEffectiveValidity,
-} from '../lib/packageExpiry';
-import { buildExpiryReminderMessage, buildWhatsAppUrl } from '../lib/whatsappTemplates';
-import { parsePriceEgp } from '../lib/wispBilling';
-import type {
-  PortalConfig,
-  PortalPackageOption,
-  PortalPasswordMode,
-  PortalProfile,
-} from '../types/netwatch';
+import { evaluatePackageExpiry } from '../lib/packageExpiry';
+import { PAYMENT_METHOD_LABELS, type PaymentMethod, type PortalProfile } from '../types/netwatch';
 import { formatBytes } from '../utils/metrics';
-import { AutoSyncControlCard } from './AutoSyncControlCard';
 
-function safeCustomerId(seed: string): string {
-  const clean = seed.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
-  return clean || `cust_${Date.now().toString(36)}`;
+type CustomerFilter = 'all' | 'online' | 'expiring' | 'expired' | 'disabled';
+type ModalTab = 'details' | 'actions';
+
+function formatWhatsAppPhone(phone?: string): string | null {
+  const digits = (phone || '').replace(/[^0-9]/g, '');
+  if (!digits) return null;
+  if (digits.startsWith('20') && digits.length >= 12) return digits;
+  if (digits.startsWith('0') && digits.length === 11) return `2${digits}`;
+  if (digits.length >= 10) return digits;
+  return null;
 }
 
 export const CustomerPortalAdminPage: React.FC = () => {
   const {
     mode,
-    adminVault,
+    isAdmin,
+    userPermissions,
     portalConfig,
     portalPackages,
-    portalCatalogCloudSynced,
     portalProfiles,
-    cloudPortalSyncedCount,
-    lastCloudSyncError,
-    duplicatePortalCount,
-    savePortalConfig,
-    savePortalPackages,
+    agentHeartbeat,
+    autoSyncStatus,
+    runAutoSyncNow,
     savePortalProfile,
-    resetCustomerPortalPassword,
-    cleanupDuplicatePortalProfiles,
     deletePortalProfile,
-    pushAllLocalToFirebase,
+    resetCustomerPortalPassword,
+    requestSubscriberRefresh,
+    dispatchCommand,
   } = useNetWatch();
 
-  // Config form state
-  const [cfg, setCfg] = useState<PortalConfig>(portalConfig);
-  const [savingCfg, setSavingCfg] = useState(false);
-  const [cleaningDups, setCleaningDups] = useState(false);
-  const [pushingAll, setPushingAll] = useState(false);
-  const [pushingCloud, setPushingCloud] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [revealedPassKeys, setRevealedPassKeys] = useState<Record<string, boolean>>({});
-  const [resettingKey, setResettingKey] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const { renewalRequests, executeAdminCustomerPackageOrder } = useWispOps();
 
-  useEffect(() => {
-    const syncClock = () => setNowMs(Date.now());
-    const id = window.setInterval(syncClock, 60_000);
-    window.addEventListener('focus', syncClock);
-    return () => {
-      window.clearInterval(id);
-      window.removeEventListener('focus', syncClock);
-    };
-  }, []);
+  const canControl = isAdmin || userPermissions.canControlMikrotik;
+  const canRenew = isAdmin && userPermissions.canApproveRenewals;
 
-  // Package Catalog state
-  const [catalogDraft, setCatalogDraft] = useState<PortalPackageOption[]>(portalPackages);
-  const [savingCatalog, setSavingCatalog] = useState(false);
-  const [importingCatalog, setImportingCatalog] = useState(false);
-  const [pkgModalOpen, setPkgModalOpen] = useState(false);
-  const [editingPkgId, setEditingPkgId] = useState<string | null>(null);
-  const [pkgDisplayName, setPkgDisplayName] = useState('');
-  const [pkgProfileName, setPkgProfileName] = useState('');
-  const [pkgPriceEgp, setPkgPriceEgp] = useState('200');
-  const [pkgSpeedLabel, setPkgSpeedLabel] = useState('');
-  const [pkgQuotaLabel, setPkgQuotaLabel] = useState('');
-  const [pkgValidityLabel, setPkgValidityLabel] = useState('30 يوم');
-  const [pkgDescription, setPkgDescription] = useState('');
-  const [pkgEnabled, setPkgEnabled] = useState(true);
-
-  // Profiles search & modal
+  // Directory filters & search
   const [search, setSearch] = useState('');
-  const [modalOpen, setModalOpen] = useState(false);
-  const [editing, setEditing] = useState<PortalProfile | null>(null);
-  const [savingProfile, setSavingProfile] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
+  const [filter, setFilter] = useState<CustomerFilter>('all');
+  const [syncingOpenWrt, setSyncingOpenWrt] = useState(false);
+  const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  // Modal fields
-  const [fFullName, setFFullName] = useState('');
-  const [fPhone, setFPhone] = useState('');
-  const [fLocation, setFLocation] = useState('');
-  const [fComment, setFComment] = useState('');
-  const [fPortalPassword, setFPortalPassword] = useState('');
-  const [fUmUsername, setFUmUsername] = useState('');
-  const [fUmPassword, setFUmPassword] = useState('');
-  const [fProfileName, setFProfileName] = useState('');
-  const [fRateLimit, setFRateLimit] = useState('');
-  const [fEndTime, setFEndTime] = useState('');
-  const [fEnabled, setFEnabled] = useState(true);
-  const [fWriteBackToMikrotik, setFWriteBackToMikrotik] = useState(true);
+  // Selected customer modal state (tracked by accessKey so live Firestore updates reflect instantly)
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [modalTab, setModalTab] = useState<ModalTab>('details');
 
-  useEffect(() => {
-    setCfg(portalConfig);
-  }, [portalConfig]);
+  // Tab 1: Edit basic info state
+  const [editName, setEditName] = useState('');
+  const [editPhone, setEditPhone] = useState('');
+  const [editUmUser, setEditUmUser] = useState('');
+  const [editLocation, setEditLocation] = useState('');
+  const [editComment, setEditComment] = useState('');
+  const [savingInfo, setSavingInfo] = useState(false);
+  const [refreshingOne, setRefreshingOne] = useState(false);
+  const [copiedLogin, setCopiedLogin] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
-  useEffect(() => {
-    setCatalogDraft(portalPackages);
-  }, [portalPackages]);
+  // Tab 2: Package Order (Renew / Upgrade / Change) state
+  const [targetPackage, setTargetPackage] = useState('');
+  const [customPackageName, setCustomPackageName] = useState('');
+  const [orderAmount, setOrderAmount] = useState('');
+  const [orderPaymentMethod, setOrderPaymentMethod] = useState<PaymentMethod>('cash');
+  const [orderNote, setOrderNote] = useState('');
+  const [recordInvoice, setRecordInvoice] = useState(true);
+  const [executingOrder, setExecutingOrder] = useState(false);
+  const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
+  const [orderFeedback, setOrderFeedback] = useState<{ kind: 'ok' | 'err' | 'info'; text: string } | null>(
+    null
+  );
 
-  const showToast = (msg: string) => {
-    setToast(msg);
+  // Tab 2: Password reset & account control state
+  const [showPortalPass, setShowPortalPass] = useState(false);
+  const [customPassword, setCustomPassword] = useState('');
+  const [resettingPass, setResettingPass] = useState(false);
+  const [controllingAccount, setControllingAccount] = useState(false);
+
+  // Add Subscriber Modal state
+  const [addOpen, setAddOpen] = useState(false);
+  const [addName, setAddName] = useState('');
+  const [addPhone, setAddPhone] = useState('');
+  const [addUmUser, setAddUmUser] = useState('');
+  const [addUmPass, setAddUmPass] = useState('');
+  const [addProfile, setAddProfile] = useState('');
+  const [addLocation, setAddLocation] = useState('');
+  const [addPortalPass, setAddPortalPass] = useState('');
+  const [addingCustomer, setAddingCustomer] = useState(false);
+
+  const showToast = (kind: 'ok' | 'err', text: string) => {
+    setToast({ kind, text });
     window.setTimeout(() => setToast(null), 5000);
   };
 
-  const openAddPkgModal = () => {
-    setEditingPkgId(null);
-    setPkgDisplayName('');
-    setPkgProfileName('');
-    setPkgPriceEgp('200');
-    setPkgSpeedLabel('');
-    setPkgQuotaLabel('');
-    setPkgValidityLabel('30 يوم');
-    setPkgDescription('');
-    setPkgEnabled(true);
-    setPkgModalOpen(true);
-  };
+  const openWrtOnline = useMemo(() => {
+    if (mode === 'demo') return true;
+    if (!agentHeartbeat?.lastHeartbeat) return false;
+    const ms = Date.parse(agentHeartbeat.lastHeartbeat);
+    return Number.isFinite(ms) && Date.now() - ms < 120_000;
+  }, [mode, agentHeartbeat]);
 
-  const openEditPkgModal = (pkg: PortalPackageOption) => {
-    setEditingPkgId(pkg.id);
-    setPkgDisplayName(pkg.displayName);
-    setPkgProfileName(pkg.profileName);
-    setPkgPriceEgp(String(pkg.priceEgp));
-    setPkgSpeedLabel(pkg.speedLabel || '');
-    setPkgQuotaLabel(pkg.quotaLabel || '');
-    setPkgValidityLabel(pkg.validityLabel || '');
-    setPkgDescription(pkg.description || '');
-    setPkgEnabled(pkg.enabled);
-    setPkgModalOpen(true);
-  };
+  // All selectable packages (catalog + any unique profile names already assigned to subscribers)
+  const selectablePackages = useMemo(() => {
+    const map = new Map<
+      string,
+      { profileName: string; displayName: string; priceEgp: number; speedLabel: string; validityLabel: string }
+    >();
+    for (const pkg of portalPackages) {
+      const key = pkg.profileName.trim().toLowerCase();
+      if (!key) continue;
+      map.set(key, {
+        profileName: pkg.profileName.trim(),
+        displayName: pkg.displayName.trim() || pkg.profileName.trim(),
+        priceEgp: pkg.priceEgp,
+        speedLabel: pkg.speedLabel,
+        validityLabel: pkg.validityLabel,
+      });
+    }
+    for (const p of portalProfiles) {
+      const prof = (p.profile || '').trim();
+      const key = prof.toLowerCase();
+      if (!key || map.has(key)) continue;
+      const numericPrice = Number(String(p.price || '').replace(/[^0-9.]/g, '')) || 0;
+      map.set(key, {
+        profileName: prof,
+        displayName: prof,
+        priceEgp: numericPrice,
+        speedLabel: p.rateLimit || '',
+        validityLabel: p.validity || '30 يوم',
+      });
+    }
+    return Array.from(map.values());
+  }, [portalPackages, portalProfiles]);
 
-  const handleSavePkgModal = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const profName = pkgProfileName.trim() || pkgDisplayName.trim();
-    const dispName = pkgDisplayName.trim() || profName;
-    if (!profName) return;
+  // Enrich each subscriber once with evaluated expiry info
+  const enrichedProfiles = useMemo(() => {
+    const nowMs = Date.now();
+    return portalProfiles.map((p) => {
+      const expiry = evaluatePackageExpiry({
+        endTime: p.endTime,
+        validity: p.validity,
+        nowMs,
+      });
+      const totalUsed = (p.downloadUsed || 0) + (p.uploadUsed || 0);
+      const usagePct =
+        p.transferLimit > 0 ? Math.min(100, Math.round((totalUsed / p.transferLimit) * 100)) : 0;
+      const isDisabled = !p.enabled || p.status === 'disabled';
+      const isExpired = !isDisabled && (p.status === 'expired' || expiry.status === 'expired');
+      const isExpiringSoon =
+        !isDisabled &&
+        !isExpired &&
+        (expiry.status === 'expiring_soon' || expiry.status === 'expires_today');
+      return {
+        profile: p,
+        expiry,
+        totalUsed,
+        usagePct,
+        isDisabled,
+        isExpired,
+        isExpiringSoon,
+      };
+    });
+  }, [portalProfiles]);
 
-    const newItem: PortalPackageOption = {
-      id: editingPkgId || `pkg_${Date.now().toString(36)}`,
-      profileName: profName,
-      displayName: dispName,
-      priceEgp: Math.max(0, Math.round(Number(pkgPriceEgp) || 0)),
-      speedLabel: pkgSpeedLabel.trim(),
-      quotaLabel: pkgQuotaLabel.trim(),
-      validityLabel: pkgValidityLabel.trim(),
-      description: pkgDescription.trim() || undefined,
-      enabled: pkgEnabled,
-      sortOrder: editingPkgId
-        ? catalogDraft.find((x) => x.id === editingPkgId)?.sortOrder ?? catalogDraft.length
-        : catalogDraft.length,
+  // Compact summary metrics
+  const stats = useMemo(() => {
+    let online = 0;
+    let expiring = 0;
+    let expired = 0;
+    let disabled = 0;
+    for (const item of enrichedProfiles) {
+      if (item.profile.online && !item.isDisabled) online++;
+      if (item.isDisabled) disabled++;
+      else if (item.isExpired) expired++;
+      else if (item.isExpiringSoon) expiring++;
+    }
+    return {
+      total: enrichedProfiles.length,
+      online,
+      expiring,
+      expired,
+      disabled,
     };
+  }, [enrichedProfiles]);
 
-    const nextList = editingPkgId
-      ? catalogDraft.map((item) => (item.id === editingPkgId ? newItem : item))
-      : [...catalogDraft, newItem];
-
-    setCatalogDraft(nextList);
-    setPkgModalOpen(false);
-    setSavingCatalog(true);
-    try {
-      const res = await savePortalPackages(nextList);
-      showToast(
-        res.cloudSynced
-          ? `تم حفظ ونشر باقة «${dispName}» في كتالوج بوابة العملاء بنجاح.`
-          : res.cloudError || `تم حفظ باقة «${dispName}» محلياً بنجاح.`
-      );
-    } finally {
-      setSavingCatalog(false);
-    }
-  };
-
-  const handleTogglePkgEnabled = async (pkgId: string) => {
-    const nextList = catalogDraft.map((item) =>
-      item.id === pkgId ? { ...item, enabled: !item.enabled } : item
-    );
-    setCatalogDraft(nextList);
-    const res = await savePortalPackages(nextList);
-    showToast(
-      res.cloudSynced
-        ? 'تم تحديث ظهور الباقة في بوابة العملاء سحابياً.'
-        : res.cloudError
-          ? `تم التحديث محلياً فقط — تعذر النشر في Firebase: ${res.cloudError}`
-          : 'تم تحديث ظهور الباقة محلياً.'
-    );
-  };
-
-  const handleDeletePkg = async (pkgId: string) => {
-    const nextList = catalogDraft.filter((item) => item.id !== pkgId);
-    setCatalogDraft(nextList);
-    const res = await savePortalPackages(nextList);
-    showToast(
-      res.cloudSynced
-        ? 'تم حذف الباقة وتحديث بوابة العملاء سحابياً.'
-        : res.cloudError
-          ? `تم الحذف محلياً فقط — تعذر التحديث في Firebase: ${res.cloudError}`
-          : 'تم حذف الباقة من الكتالوج.'
-    );
-  };
-
-  const handlePublishCatalogNow = async () => {
-    setSavingCatalog(true);
-    try {
-      const res = await savePortalPackages(catalogDraft);
-      showToast(
-        res.cloudSynced
-          ? `تم نشر كتالوج الباقات (${catalogDraft.length} باقة) في Firebase بنجاح — يظهر الآن للعملاء.`
-          : res.cloudError || 'تعذر نشر الباقات في Firebase — تأكد من الاتصال بالإنترنت.'
-      );
-    } finally {
-      setSavingCatalog(false);
-    }
-  };
-
-  const handleExtractPackagesFromProfiles = async () => {
-    const { packages: extracted, added } = extractPackagesFromPortalProfiles(
-      portalProfiles,
-      catalogDraft
-    );
-    if (added === 0 && extracted.length === 0) {
-      showToast('لم يتم العثور على أسماء باقات في ملفات المشتركين الحالية.');
-      return;
-    }
-    setCatalogDraft(extracted);
-    setSavingCatalog(true);
-    try {
-      const res = await savePortalPackages(extracted);
-      showToast(
-        res.cloudSynced
-          ? `تم استخراج ${added} باقة من المشتركين ونشر الكتالوج (${extracted.length} باقة) في Firebase — يمكنك الآن تعديل أسعارها.`
-          : res.cloudError
-            ? `تم استخراج ${added} باقة محلياً لكن تعذر النشر في Firebase: ${res.cloudError}`
-            : `تم استخراج ${added} باقة محلياً بنجاح.`
-      );
-    } finally {
-      setSavingCatalog(false);
-    }
-  };
-
-  const handleImportPackagesFromUserMan = async () => {
-    setImportingCatalog(true);
-    try {
-      let umProfiles = mode === 'demo' ? createDemoUserManSnapshot().profiles : [];
-      if (mode !== 'demo') {
-        const pull = await pullUserManagerSnapshot(adminVault, cfg, { timeoutMs: 14_000 });
-        if (!pull.ok || !pull.snapshot) {
-          showToast(pull.error || 'تعذر الاتصال باليوزر مانجر لسحب الباقات — يمكنك استخراجها من المشتركين أو إضافتها يدوياً.');
-          return;
-        }
-        umProfiles = pull.snapshot.profiles;
-      }
-      if (umProfiles.length === 0) {
-        showToast('لم يتم العثور على باقات داخل اليوزر مانجر.');
-        return;
-      }
-      const { packages: merged, added } = mergeMikrotikProfilesIntoCatalog(umProfiles, catalogDraft);
-      setCatalogDraft(merged);
-      const res = await savePortalPackages(merged);
-      showToast(
-        res.cloudSynced
-          ? `تم استيراد ومزامنة ${merged.length} باقة (${added} جديدة) من اليوزر مانجر ونشرها للعملاء في Firebase.`
-          : res.cloudError
-            ? `تم استيراد ${merged.length} باقة محلياً فقط — تعذر النشر في Firebase: ${res.cloudError}`
-            : `تم استيراد ${merged.length} باقة (${added} جديدة) من اليوزر مانجر.`
-      );
-    } finally {
-      setImportingCatalog(false);
-    }
-  };
-
-  const handleResetCustomerPassword = async (p: PortalProfile) => {
-    setResettingKey(p.accessKey);
-    try {
-      const res = await resetCustomerPortalPassword(p);
-      showToast(res.message);
-    } finally {
-      setResettingKey(null);
-    }
-  };
-
-  const handleSaveConfig = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSavingCfg(true);
-    try {
-      const res = await savePortalConfig(cfg);
-      showToast(
-        res.cloudSynced
-          ? 'تم حفظ إعدادات بوابة العملاء ورابط الميكروتيك في Firebase سحابياً بنجاح.'
-          : res.cloudError || 'تم حفظ إعدادات بوابة العملاء بنجاح.'
-      );
-    } finally {
-      setSavingCfg(false);
-    }
-  };
-
-  const handlePushAllToFirebase = async () => {
-    setPushingCloud(true);
-    try {
-      const res = await pushAllLocalToFirebase();
-      if (res.cloudSynced) {
-        showToast(
-          `تم رفع ${res.profilesSynced} عميل وإعدادات الشبكة إلى Firebase بنجاح! يمكن للعملاء الدخول الآن من أي موبايل.`
-        );
-      } else {
-        showToast(res.cloudError || 'تعذر الرفع إلى Firebase — تأكد من الاتصال بالإنترنت.');
-      }
-    } finally {
-      setPushingCloud(false);
-    }
-  };
-
-  const openAddModal = () => {
-    setEditing(null);
-    setFormError(null);
-    setFFullName('');
-    setFPhone('');
-    setFLocation('');
-    setFComment('');
-    setFPortalPassword(
-      cfg.defaultPasswordMode === 'fixed' ? cfg.defaultFixedPassword || '0000' : ''
-    );
-    setFUmUsername('');
-    setFUmPassword('');
-    setFProfileName('');
-    setFRateLimit('');
-    setFEndTime('');
-    setFEnabled(true);
-    setFWriteBackToMikrotik(true);
-    setModalOpen(true);
-  };
-
-  const openEditModal = (p: PortalProfile) => {
-    setEditing(p);
-    setFormError(null);
-    setFFullName(p.fullName);
-    setFPhone(p.phone || p.umUsername);
-    setFLocation(p.location || '');
-    setFComment(p.comment || '');
-    setFPortalPassword(resolveVisiblePortalPassword(p, cfg).password);
-    setFUmUsername(p.umUsername);
-    setFUmPassword(p.umPassword);
-    setFProfileName(p.profile);
-    setFRateLimit(p.rateLimit);
-    setFEndTime(p.endTime || '');
-    setFEnabled(p.enabled);
-    setFWriteBackToMikrotik(true);
-    setModalOpen(true);
-  };
-
-  const handleSaveProfile = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setFormError(null);
-
-    const rawId = fPhone.trim() || fUmUsername.trim();
-    const cleanId = normalizePortalIdentifier(rawId);
-    if (!cleanId) {
-      setFormError('يرجى إدخال رقم هاتف العميل أو اسم المستخدم.');
-      return;
-    }
-
-    const umUser = fUmUsername.trim() || cleanId;
-    const resolvedPass = fPortalPassword.trim()
-      ? fPortalPassword.trim()
-      : resolveCustomerPortalPassword(umUser, cfg).password;
-
-    if (!resolvedPass) {
-      setFormError('يرجى تحديد كلمة مرور دخول العميل (مثال: 0000).');
-      return;
-    }
-
-    const nextKey = computePortalAccessKey(cleanId, resolvedPass);
-    const hint =
-      cfg.defaultPasswordMode === 'fixed' && resolvedPass === cfg.defaultFixedPassword
-        ? `موحّدة (${resolvedPass})`
-        : resolvedPass === umUser
-          ? 'نفس اسم المستخدم'
-          : 'كلمة مرور مخصّصة';
-
-    const profile: PortalProfile = {
-      accessKey: nextKey,
-      customerId: editing?.customerId || safeCustomerId(umUser),
-      phone: fPhone.trim(),
-      fullName: fFullName.trim() || umUser,
-      location: fLocation.trim() || undefined,
-      comment: fComment.trim() || undefined,
-      umUsername: umUser,
-      umPassword: fUmPassword.trim() || umUser,
-      portalUrl: sanitizePortalUrl(cfg.customerPortalUrl),
-      wispName: cfg.wispName,
-      supportPhone: cfg.supportPhone || undefined,
-      profile: fProfileName.trim() || editing?.profile || 'باقة نشطة',
-      rateLimit: fRateLimit.trim() || editing?.rateLimit || '',
-      price: editing?.price,
-      validity: editing?.validity,
-      endTime: fEndTime.trim() || undefined,
-      downloadUsed: editing?.downloadUsed ?? 0,
-      uploadUsed: editing?.uploadUsed ?? 0,
-      transferLimit: editing?.transferLimit ?? 0,
-      uptimeUsed: editing?.uptimeUsed ?? '00:00:00',
-      uptimeLimit: editing?.uptimeLimit,
-      status: fEnabled
-        ? editing?.status === 'expired'
-          ? 'expired'
-          : editing?.status === 'disabled' && editing?.customerPaused
-            ? 'disabled'
-            : 'active'
-        : 'disabled',
-      online: editing?.online ?? false,
-      framedIp: editing?.framedIp,
-      lat: editing?.lat,
-      lng: editing?.lng,
-      portalPassword: resolvedPass,
-      portalPasswordHint: hint,
-      enabled: fEnabled,
-      customerPaused: Boolean(editing?.customerPaused && (fEnabled ? editing?.status === 'disabled' : true)),
-      lastSyncedAt: new Date().toISOString(),
-    };
-
-    setSavingProfile(true);
-    try {
-      const res = await savePortalProfile(profile, editing?.accessKey);
-      let mkStatusNote = '';
-      if (fWriteBackToMikrotik) {
-        const mkRes = await pushSubscribersToMikrotikUserManager(
-          adminVault,
-          cfg,
-          [{ profile, previousUsername: editing?.umUsername }],
-          { isDemo: mode === 'demo' }
-        );
-        if (mkRes.syncedToMikrotik) {
-          mkStatusNote = ' وتم تثبيت الهاتف والاسم والملاحظة مباشرة في اليوزر مانجر بالميكروتيك!';
-        } else if (mkRes.skippedReason === 'vault_unconfigured') {
-          mkStatusNote = ' (أكمل بيانات الميكروتيك في «الإعداد والربط» لتفعيل الكتابة التلقائية في اليوزر مانجر).';
-        } else if (mkRes.skippedReason === 'unreachable') {
-          mkStatusNote = ` (تعذر الوصول للميكروتيك الآن — اضغط «رفع لليوزر مانجر» عند الاتصال بالشبكة).`;
-        }
-      }
-      setModalOpen(false);
-      showToast(
-        (res.cloudSynced
-          ? `تم حفظ بيانات "${profile.fullName}" ورفعها إلى Firebase سحابياً بنجاح.`
-          : res.cloudError
-            ? `تم حفظ "${profile.fullName}" محلياً فقط: ${res.cloudError}`
-            : `تم حفظ بيانات "${profile.fullName}" بنجاح.`) + mkStatusNote
-      );
-    } finally {
-      setSavingProfile(false);
-    }
-  };
-
-  const handlePushAllToUserManager = async () => {
-    if (portalProfiles.length === 0) {
-      showToast('لا يوجد عملاء محفوظون لرفعهم إلى اليوزر مانجر.');
-      return;
-    }
-    setPushingAll(true);
-    try {
-      const mkRes = await pushSubscribersToMikrotikUserManager(
-        adminVault,
-        cfg,
-        portalProfiles.map((profile) => ({ profile })),
-        { isDemo: mode === 'demo' }
-      );
-      showToast(mkRes.message);
-    } finally {
-      setPushingAll(false);
-    }
-  };
-
-  const handleToggleEnabled = async (p: PortalProfile) => {
-    const nextEnabled = !p.enabled;
-    const next: PortalProfile = {
-      ...p,
-      enabled: nextEnabled,
-      customerPaused: false,
-      status: nextEnabled ? 'active' : 'disabled',
-    };
-    await savePortalProfile(next, p.accessKey);
-    const mkRes = await pushSubscribersToMikrotikUserManager(
-      adminVault,
-      cfg,
-      [{ profile: next }],
-      { isDemo: mode === 'demo' }
-    );
-    showToast(
-      (nextEnabled ? `تم تفعيل حساب ${p.fullName}.` : `تم إيقاف دخول ${p.fullName} مؤقتاً.`) +
-        (mkRes.syncedToMikrotik ? ' (تم التحديث في اليوزر مانجر بالميكروتيك).' : '')
-    );
-  };
-
-  const handleCopyInvite = async (p: PortalProfile) => {
-    const passText = resolveVisiblePortalPassword(p, cfg).password;
-    const message = [
-      `مرحباً ${p.fullName} — ${cfg.wispName}`,
-      `لمتابعة استهلاكك وباقتك من التطبيق:`,
-      `رقم الهاتف / الدخول: ${p.phone || p.umUsername}`,
-      `كلمة مرور التطبيق: ${passText}`,
-      `صفحة الاستهلاك المباشرة: ${cfg.customerPortalUrl}`,
-    ].join('\n');
-    try {
-      await navigator.clipboard.writeText(message);
-      setCopiedKey(p.accessKey);
-      showToast(`تم نسخ بيانات دخول العميل "${p.fullName}" لإرسالها عبر واتساب.`);
-      window.setTimeout(() => setCopiedKey(null), 2500);
-    } catch {
-      showToast('تعذر النسخ التلقائي — يمكنك نسخ رقم الهاتف يدوياً.');
-    }
-  };
-
-  const filtered = useMemo(() => {
+  const filteredList = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return portalProfiles;
-    return portalProfiles.filter(
-      (p) =>
+    return enrichedProfiles.filter((item) => {
+      if (filter === 'online' && (!item.profile.online || item.isDisabled)) return false;
+      if (filter === 'expiring' && !item.isExpiringSoon) return false;
+      if (filter === 'expired' && !item.isExpired) return false;
+      if (filter === 'disabled' && !item.isDisabled) return false;
+      if (!q) return true;
+      const p = item.profile;
+      return (
         p.fullName.toLowerCase().includes(q) ||
         p.phone.toLowerCase().includes(q) ||
         p.umUsername.toLowerCase().includes(q) ||
-        p.profile.toLowerCase().includes(q)
-    );
-  }, [portalProfiles, search]);
+        (p.profile || '').toLowerCase().includes(q) ||
+        (p.location || '').toLowerCase().includes(q)
+      );
+    });
+  }, [enrichedProfiles, search, filter]);
 
-  const stats = useMemo(() => {
-    const total = portalProfiles.length;
-    const enabled = portalProfiles.filter((p) => p.enabled).length;
-    const online = portalProfiles.filter((p) => p.online).length;
-    const withPhone = portalProfiles.filter((p) => p.phone.trim().length > 0).length;
-    return { total, enabled, online, withPhone };
-  }, [portalProfiles]);
+  const selectedItem = useMemo(
+    () => (selectedKey ? enrichedProfiles.find((x) => x.profile.accessKey === selectedKey) || null : null),
+    [enrichedProfiles, selectedKey]
+  );
+
+  // Track live renewal order status for the open customer
+  const liveCustomerOrder = useMemo(() => {
+    if (!selectedItem) return null;
+    if (activeOrderId) {
+      const byId = renewalRequests.find((r) => r.id === activeOrderId);
+      if (byId) return byId;
+    }
+    return (
+      renewalRequests.find(
+        (r) =>
+          r.accessKey === selectedItem.profile.accessKey ||
+          (r.umUsername &&
+            r.umUsername.toLowerCase() === selectedItem.profile.umUsername.toLowerCase())
+      ) || null
+    );
+  }, [selectedItem, activeOrderId, renewalRequests]);
+
+  // Populate modal inputs whenever opening a different customer
+  const openCustomerModal = (profile: PortalProfile, initialTab: ModalTab = 'details') => {
+    setSelectedKey(profile.accessKey);
+    setModalTab(initialTab);
+    setEditName(profile.fullName);
+    setEditPhone(profile.phone || '');
+    setEditUmUser(profile.umUsername || '');
+    setEditLocation(profile.location || '');
+    setEditComment(profile.comment || '');
+    setConfirmDelete(false);
+    setShowPortalPass(false);
+    setCustomPassword('');
+    setOrderFeedback(null);
+    setActiveOrderId(null);
+    setOrderNote('');
+    setRecordInvoice(true);
+    setOrderPaymentMethod('cash');
+
+    const currentProf = (profile.profile || '').trim();
+    const matchedPkg = selectablePackages.find(
+      (pkg) => pkg.profileName.toLowerCase() === currentProf.toLowerCase()
+    );
+    if (matchedPkg) {
+      setTargetPackage(matchedPkg.profileName);
+      setCustomPackageName('');
+      setOrderAmount(matchedPkg.priceEgp > 0 ? String(matchedPkg.priceEgp) : '');
+    } else if (currentProf) {
+      setTargetPackage(currentProf);
+      setCustomPackageName('');
+      const numericPrice = Number(String(profile.price || '').replace(/[^0-9.]/g, '')) || 0;
+      setOrderAmount(numericPrice > 0 ? String(numericPrice) : '');
+    } else if (selectablePackages.length > 0) {
+      setTargetPackage(selectablePackages[0].profileName);
+      setCustomPackageName('');
+      setOrderAmount(
+        selectablePackages[0].priceEgp > 0 ? String(selectablePackages[0].priceEgp) : ''
+      );
+    } else {
+      setTargetPackage('__custom__');
+      setCustomPackageName('');
+      setOrderAmount('');
+    }
+  };
+
+  // Close modal with Escape key
+  useEffect(() => {
+    if (!selectedKey && !addOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSelectedKey(null);
+        setAddOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedKey, addOpen]);
+
+  const handleSyncViaOpenWrt = async () => {
+    setSyncingOpenWrt(true);
+    try {
+      const res = await runAutoSyncNow({ silent: false });
+      showToast(res.ok ? 'ok' : 'err', res.message);
+    } finally {
+      setSyncingOpenWrt(false);
+    }
+  };
+
+  const handleSaveBasicInfo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedItem) return;
+    const p = selectedItem.profile;
+    const cleanName = editName.trim() || p.umUsername;
+    const cleanPhone = editPhone.trim();
+    const cleanUser = editUmUser.trim() || p.umUsername;
+    const loginId = normalizePortalIdentifier(cleanPhone || cleanUser);
+    if (!loginId) {
+      showToast('err', 'يرجى إدخال رقم هاتف أو اسم مستخدم صالح.');
+      return;
+    }
+
+    // Keep customer's existing portal password when updating basic info
+    const currentPass =
+      p.portalPassword || resolveCustomerPortalPassword(cleanUser, portalConfig).password;
+    const nextKey = computePortalAccessKey(loginId, currentPass);
+
+    setSavingInfo(true);
+    try {
+      const updated: PortalProfile = {
+        ...p,
+        accessKey: nextKey,
+        fullName: cleanName,
+        phone: cleanPhone,
+        umUsername: cleanUser,
+        location: editLocation.trim() || undefined,
+        comment: editComment.trim() || undefined,
+        lastSyncedAt: new Date().toISOString(),
+      };
+      const res = await savePortalProfile(updated, p.accessKey);
+      setSelectedKey(nextKey);
+      if (mode !== 'demo' && !res.cloudSynced && res.cloudError) {
+        showToast('err', `تم الحفظ محلياً لكن تعذر الرفع السحابي: ${res.cloudError}`);
+      } else {
+        showToast('ok', `تم تحديث بيانات العميل "${cleanName}" بنجاح.`);
+      }
+    } finally {
+      setSavingInfo(false);
+    }
+  };
+
+  const handleRefreshSingleCustomer = async () => {
+    if (!selectedItem) return;
+    setRefreshingOne(true);
+    try {
+      const res = await requestSubscriberRefresh(selectedItem.profile);
+      showToast(res.ok ? 'ok' : 'err', res.message);
+    } finally {
+      setRefreshingOne(false);
+    }
+  };
+
+  const handleCopyLogin = async (profile: PortalProfile) => {
+    const pass =
+      profile.portalPassword ||
+      resolveCustomerPortalPassword(profile.umUsername, portalConfig).password;
+    const msg = [
+      `بيانات الدخول — ${portalConfig.wispName}`,
+      `الاسم: ${profile.fullName}`,
+      `رقم الهاتف / الدخول: ${profile.phone || profile.umUsername}`,
+      `كلمة المرور: ${pass}`,
+      `الباقة: ${profile.profile || '—'}`,
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(msg);
+      setCopiedLogin(true);
+      window.setTimeout(() => setCopiedLogin(false), 2000);
+    } catch {
+      // ignore clipboard error
+    }
+  };
+
+  const handleExecutePackageOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedItem) return;
+    const resolvedName =
+      targetPackage === '__custom__' ? customPackageName.trim() : targetPackage.trim();
+    if (!resolvedName) {
+      setOrderFeedback({ kind: 'err', text: 'يرجى اختيار الباقة أو كتابة اسمها كما في اليوزر مانجر.' });
+      return;
+    }
+
+    setExecutingOrder(true);
+    setOrderFeedback({
+      kind: 'info',
+      text: `جاري إرسال أوردر تفعيل (${resolvedName}) إلى سيرفر OpenWrt...`,
+    });
+    try {
+      const res = await executeAdminCustomerPackageOrder({
+        profile: selectedItem.profile,
+        targetProfileName: resolvedName,
+        amountEgp: Number(orderAmount) || 0,
+        paymentMethod: orderPaymentMethod,
+        note: orderNote.trim() || undefined,
+        recordInvoice,
+      });
+      if (res.requestId) setActiveOrderId(res.requestId);
+      setOrderFeedback({
+        kind: res.executionStatus === 'failed' ? 'err' : 'ok',
+        text: res.message,
+      });
+      showToast(res.executionStatus === 'failed' ? 'err' : 'ok', res.message);
+    } finally {
+      setExecutingOrder(false);
+    }
+  };
+
+  const handleResetPassword = async (useCustom: boolean) => {
+    if (!selectedItem) return;
+    if (useCustom && customPassword.trim().length < 3) {
+      showToast('err', 'كلمة المرور الجديدة يجب أن تكون 3 أحرف أو أرقام على الأقل.');
+      return;
+    }
+    setResettingPass(true);
+    try {
+      const res = await resetCustomerPortalPassword(
+        selectedItem.profile,
+        useCustom ? customPassword.trim() : undefined
+      );
+      if (res.ok) {
+        const loginId = normalizePortalIdentifier(
+          selectedItem.profile.phone || selectedItem.profile.umUsername
+        );
+        if (loginId) {
+          setSelectedKey(computePortalAccessKey(loginId, res.resetPassword));
+        }
+        setCustomPassword('');
+        showToast('ok', res.message);
+      } else {
+        showToast('err', res.message);
+      }
+    } finally {
+      setResettingPass(false);
+    }
+  };
+
+  const handleToggleAccount = async (disable: boolean) => {
+    if (!selectedItem) return;
+    const p = selectedItem.profile;
+    setControllingAccount(true);
+    try {
+      await dispatchCommand(
+        'primary-mikrotik',
+        disable ? 'disable_client' : 'enable_client',
+        { clientName: p.umUsername },
+        `${disable ? 'إيقاف' : 'تشغيل'} حساب المشترك ${p.fullName} (${p.umUsername}) عبر OpenWrt`
+      );
+      await savePortalProfile({
+        ...p,
+        enabled: !disable,
+        status: disable ? 'disabled' : 'active',
+        online: disable ? false : p.online,
+        customerPaused: false,
+        lastSyncedAt: new Date().toISOString(),
+      });
+      showToast(
+        'ok',
+        disable
+          ? `تم إرسال أمر إيقاف حساب "${p.fullName}" وفصل الجلسة إلى OpenWrt.`
+          : `تم إرسال أمر تفعيل حساب "${p.fullName}" إلى OpenWrt.`
+      );
+    } finally {
+      setControllingAccount(false);
+    }
+  };
+
+  const handleDisconnectSession = async () => {
+    if (!selectedItem) return;
+    const p = selectedItem.profile;
+    setControllingAccount(true);
+    try {
+      await dispatchCommand(
+        'primary-mikrotik',
+        'disconnect_client',
+        { clientName: p.umUsername },
+        `قطع الجلسة النشطة للمشترك ${p.fullName} (${p.umUsername}) عبر OpenWrt`
+      );
+      showToast('ok', `تم إرسال أمر قطع الجلسة النشطة للعميل "${p.fullName}" عبر OpenWrt.`);
+    } finally {
+      setControllingAccount(false);
+    }
+  };
+
+  const handleDeleteCustomer = async () => {
+    if (!selectedItem) return;
+    const name = selectedItem.profile.fullName;
+    const key = selectedItem.profile.accessKey;
+    await deletePortalProfile(key);
+    setSelectedKey(null);
+    setConfirmDelete(false);
+    showToast('ok', `تم حذف العميل "${name}" من بوابة العملاء.`);
+  };
+
+  const handleAddCustomer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = addName.trim();
+    const cleanPhone = addPhone.trim();
+    const cleanUser = addUmUser.trim() || cleanPhone;
+    const loginId = normalizePortalIdentifier(cleanPhone || cleanUser);
+    if (!cleanName || !loginId) {
+      showToast('err', 'يرجى إدخال اسم العميل ورقم الهاتف أو اسم المستخدم.');
+      return;
+    }
+
+    const portalPass =
+      addPortalPass.trim() || resolveCustomerPortalPassword(cleanUser, portalConfig).password;
+    const accessKey = computePortalAccessKey(loginId, portalPass);
+    const chosenProfile = addProfile.trim() || selectablePackages[0]?.profileName || '';
+    const pkgMeta = selectablePackages.find(
+      (x) => x.profileName.toLowerCase() === chosenProfile.toLowerCase()
+    );
+
+    const newProfile: PortalProfile = {
+      accessKey,
+      customerId: `cust_${Date.now().toString(36)}`,
+      fullName: cleanName,
+      phone: cleanPhone,
+      location: addLocation.trim() || undefined,
+      umUsername: cleanUser,
+      umPassword: addUmPass.trim() || cleanUser,
+      portalUrl: sanitizePortalUrl(portalConfig.customerPortalUrl),
+      wispName: portalConfig.wispName,
+      supportPhone: portalConfig.supportPhone,
+      profile: chosenProfile,
+      rateLimit: pkgMeta?.speedLabel || '',
+      price: pkgMeta?.priceEgp ? String(pkgMeta.priceEgp) : undefined,
+      validity: pkgMeta?.validityLabel || '30 يوم',
+      downloadUsed: 0,
+      uploadUsed: 0,
+      transferLimit: 0,
+      uptimeUsed: '00:00:00',
+      status: 'active',
+      online: false,
+      portalPassword: portalPass,
+      portalPasswordHint:
+        portalPass === portalConfig.defaultFixedPassword
+          ? `موحّدة (${portalPass})`
+          : portalPass === cleanUser
+            ? 'نفس اسم المستخدم'
+            : 'مخصّصة',
+      enabled: true,
+      lastSyncedAt: new Date().toISOString(),
+    };
+
+    setAddingCustomer(true);
+    try {
+      const res = await savePortalProfile(newProfile);
+      setAddOpen(false);
+      setAddName('');
+      setAddPhone('');
+      setAddUmUser('');
+      setAddUmPass('');
+      setAddProfile('');
+      setAddLocation('');
+      setAddPortalPass('');
+      showToast(
+        mode === 'demo' || res.cloudSynced ? 'ok' : 'err',
+        mode === 'demo' || res.cloudSynced
+          ? `تم إضافة العميل "${cleanName}" بنجاح (كلمة الدخول: ${portalPass}).`
+          : `تم الحفظ محلياً لكن تعذر الرفع: ${res.cloudError || ''}`
+      );
+    } finally {
+      setAddingCustomer(false);
+    }
+  };
+
+  const isSyncBusy = syncingOpenWrt || autoSyncStatus.status === 'syncing';
+  const currentSelectedPkgName =
+    targetPackage === '__custom__' ? customPackageName.trim() : targetPackage.trim();
+  const isPackageChange =
+    Boolean(selectedItem?.profile.profile) &&
+    Boolean(currentSelectedPkgName) &&
+    selectedItem!.profile.profile.trim().toLowerCase() !== currentSelectedPkgName.toLowerCase();
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900 dark:text-white flex items-center gap-2">
-            <UserCheck className="w-6 h-6 text-sky-500" />
-            إدارة بوابة العملاء (تسجيل دخول المشتركين)
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-            ضبط رابط الميكروتيك الثابت (<span dir="ltr" className="font-mono-num">10.10.10.1/user</span>) ومزامنة أرقام المشتركين للدخول المباشر لصفحة الاستهلاك
-          </p>
+    <div className="space-y-5 pb-8" data-testid="customer-portal-admin-page">
+      {/* Header: Title + OpenWrt Sync + Add Customer */}
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <span className="inline-flex items-center gap-1.5">
+              <Server
+                className={`w-3.5 h-3.5 ${
+                  openWrtOnline ? 'text-emerald-500' : 'text-amber-500'
+                }`}
+              />
+              {mode === 'demo'
+                ? 'وضع المحاكاة'
+                : openWrtOnline
+                  ? `متصل بسيرفر OpenWrt (${agentHeartbeat?.hostname || '24/7'})`
+                  : 'بانتظار اتصال سيرفر OpenWrt'}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono-num">{stats.total} عميل</span>
+          </div>
+          <h2 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
+            العملاء والمشتركين
+          </h2>
         </div>
+
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            data-testid="portal-push-firebase-btn"
-            disabled={pushingCloud}
-            onClick={handlePushAllToFirebase}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-violet-600 hover:bg-violet-700 disabled:opacity-50 text-white text-sm font-semibold cursor-pointer"
+            data-testid="portal-sync-openwrt-btn"
+            onClick={handleSyncViaOpenWrt}
+            disabled={isSyncBusy}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
           >
-            <CloudUpload className={`w-4 h-4 ${pushingCloud ? 'animate-pulse' : ''}`} />
-            {pushingCloud
-              ? 'جاري الرفع إلى Firebase...'
-              : mode === 'firebase'
-                ? `رفع الكل لـ Firebase (${cloudPortalSyncedCount})`
-                : 'رفع الكل إلى Firebase'}
+            {isSyncBusy ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-600" />
+            ) : (
+              <RefreshCw className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+            )}
+            {isSyncBusy ? 'جاري المزامنة عبر OpenWrt...' : 'مزامنة من OpenWrt'}
           </button>
-          <button
-            type="button"
-            disabled={pushingAll || portalProfiles.length === 0}
-            onClick={handlePushAllToUserManager}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-sm font-semibold cursor-pointer"
-          >
-            <Upload className={`w-4 h-4 ${pushingAll ? 'animate-pulse' : ''}`} />
-            {pushingAll ? 'جاري الرفع للميكروتيك...' : 'رفع كل البيانات لليوزر مانجر'}
-          </button>
-          <button
-            type="button"
-            onClick={openAddModal}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            إضافة عميل لبوابة المشتركين
-          </button>
+
+          {canControl && (
+            <button
+              type="button"
+              data-testid="portal-add-customer-btn"
+              onClick={() => setAddOpen(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold transition-colors cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              إضافة عميل
+            </button>
+          )}
         </div>
       </div>
 
-      {lastCloudSyncError && mode === 'firebase' && (
-        <div
-          role="alert"
-          className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs sm:text-sm text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-3"
-        >
-          <span>{lastCloudSyncError}</span>
-          <button
-            type="button"
-            onClick={handlePushAllToFirebase}
-            disabled={pushingCloud}
-            className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer"
-          >
-            إعادة الرفع إلى Firebase
-          </button>
-        </div>
-      )}
-
+      {/* Toast Feedback */}
       {toast && (
         <div
           role="status"
-          className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-800 dark:text-emerald-200 flex items-center gap-2"
+          data-testid="portal-admin-toast"
+          className={`rounded-xl border px-4 py-3 text-xs sm:text-sm flex items-center gap-2.5 ${
+            toast.kind === 'ok'
+              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+              : 'border-rose-500/30 bg-rose-500/10 text-rose-800 dark:text-rose-200'
+          }`}
         >
-          <Check className="w-4 h-4 shrink-0" />
-          <span>{toast}</span>
+          {toast.kind === 'ok' ? (
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 shrink-0" />
+          )}
+          <span>{toast.text}</span>
         </div>
       )}
 
-      {/* Compact Automatic Firebase Sync & Instant Refresh Controls */}
-      <AutoSyncControlCard variant="compact" />
-
-      {/* Smart Duplicate Cleanup Banner */}
-      {duplicatePortalCount > 0 && (
-        <div className="rounded-xl border border-amber-400/50 bg-amber-50 dark:bg-amber-950/30 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
-            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-            <div>
-              <div className="font-bold">
-                تم اكتشاف{' '}
-                <span className="font-mono-num">{duplicatePortalCount}</span>{' '}
-                سجل مكرر لنفس المشتركين في قاعدة البيانات
-              </div>
-              <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90 mt-0.5">
-                حدث التكرار سابقاً عند إعادة المزامنة أو تغيير كلمة مرور البوابة. اضغط للتنظيف الفوري مع الإبقاء على أحدث نسخة لكل مشترك فقط.
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            disabled={cleaningDups}
-            onClick={async () => {
-              setCleaningDups(true);
-              try {
-                const res = await cleanupDuplicatePortalProfiles();
-                showToast(
-                  res.removed > 0
-                    ? `تم تنظيف وحذف ${res.removed} سجل مكرر بنجاح${res.cloudSynced ? ' من السحابة' : ''}.`
-                    : 'لا توجد سجلات مكررة حالياً.'
-                );
-              } finally {
-                setCleaningDups(false);
-              }
-            }}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            {cleaningDups ? 'جاري التنظيف...' : `تنظيف المكرر الآن (${duplicatePortalCount})`}
-          </button>
-        </div>
-      )}
-
-      {/* Summary KPIs */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">إجمالي حسابات البوابة</div>
-          <div className="text-2xl font-bold font-mono-num text-slate-900 dark:text-white mt-1">
+      {/* Unboxed Clean KPI Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+        <div className="space-y-0.5">
+          <div className="text-xs text-slate-500 dark:text-slate-400">إجمالي العملاء</div>
+          <div className="text-2xl font-bold font-mono-num text-slate-900 dark:text-white">
             {stats.total}
           </div>
         </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">حسابات مفعّلة للدخول</div>
-          <div className="text-2xl font-bold font-mono-num text-emerald-600 dark:text-emerald-400 mt-1">
-            {stats.enabled}
-          </div>
-        </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">مربوط برقم هاتف</div>
-          <div className="text-2xl font-bold font-mono-num text-sky-600 dark:text-sky-400 mt-1">
-            {stats.withPhone}
-          </div>
-        </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">متصل الآن (آخر مزامنة)</div>
-          <div className="text-2xl font-bold font-mono-num text-violet-600 dark:text-violet-400 mt-1">
+        <div className="space-y-0.5">
+          <div className="text-xs text-slate-500 dark:text-slate-400">متصل الآن</div>
+          <div className="text-2xl font-bold font-mono-num text-emerald-600 dark:text-emerald-400">
             {stats.online}
           </div>
         </div>
+        <div className="space-y-0.5">
+          <div className="text-xs text-slate-500 dark:text-slate-400">قارب الانتهاء / منتهي</div>
+          <div className="text-2xl font-bold font-mono-num text-amber-600 dark:text-amber-400">
+            {stats.expiring + stats.expired}
+          </div>
+        </div>
+        <div className="space-y-0.5">
+          <div className="text-xs text-slate-500 dark:text-slate-400">حساب موقوف</div>
+          <div className="text-2xl font-bold font-mono-num text-rose-600 dark:text-rose-400">
+            {stats.disabled}
+          </div>
+        </div>
       </div>
 
-      {/* Portal & MikroTik Settings Card */}
-      <form
-        onSubmit={handleSaveConfig}
-        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-5"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
-          <div>
-            <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-              <Router className="w-4 h-4 text-sky-500" />
-              إعدادات الشبكة والراوتر وكلمة مرور دخول العملاء
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              تُحفظ الإعدادات الأساسية هنا مرة واحدة وتُستخدم تلقائياً عند مزامنة المشتركين من اليوزر مانجر
-            </p>
-          </div>
-          <button
-            type="submit"
-            disabled={savingCfg}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
-          >
-            <Save className="w-4 h-4" />
-            {savingCfg ? 'جاري الحفظ...' : 'حفظ الإعدادات'}
-          </button>
+      {/* Search & Interactive Filter Tabs */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div className="relative flex-1 max-w-md">
+          <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="search"
+            data-testid="portal-customer-search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="ابحث باسم العميل، رقم الهاتف، اليوزر، أو الباقة..."
+            className="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 pr-9 pl-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+          />
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          <div>
-            <label htmlFor="pc-wisp" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              اسم الشبكة (يظهر للعملاء)
-            </label>
-            <input
-              id="pc-wisp"
-              type="text"
-              value={cfg.wispName}
-              onChange={(e) => setCfg((c) => ({ ...c, wispName: e.target.value }))}
-              placeholder="شبكة مساعد نت"
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="pc-support" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              رقم الدعم الفني / واتساب
-            </label>
-            <input
-              id="pc-support"
-              type="text"
-              dir="ltr"
-              value={cfg.supportPhone}
-              onChange={(e) => setCfg((c) => ({ ...c, supportPhone: e.target.value }))}
-              placeholder="010xxxxxxxx"
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="pc-portal-url" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              رابط صفحة استهلاك المشترك (/user)
-            </label>
-            <input
-              id="pc-portal-url"
-              type="url"
-              dir="ltr"
-              value={cfg.customerPortalUrl}
-              onChange={(e) => setCfg((c) => ({ ...c, customerPortalUrl: e.target.value }))}
-              placeholder="http://10.10.10.1/user"
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="pc-router-host" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              عنوان راوتر الميكروتيك (IP)
-            </label>
-            <input
-              id="pc-router-host"
-              type="text"
-              dir="ltr"
-              value={cfg.routerHost}
-              onChange={(e) => setCfg((c) => ({ ...c, routerHost: e.target.value }))}
-              placeholder="10.10.10.1"
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="pc-userman-url" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              رابط اليوزر مانجر الافتراضي (/userman)
-            </label>
-            <input
-              id="pc-userman-url"
-              type="url"
-              dir="ltr"
-              value={cfg.usermanUrl}
-              onChange={(e) => setCfg((c) => ({ ...c, usermanUrl: e.target.value }))}
-              placeholder="http://10.10.10.1/userman"
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="pc-api-port" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              منفذ RouterOS API
-            </label>
-            <input
-              id="pc-api-port"
-              type="number"
-              dir="ltr"
-              value={cfg.routerApiPort}
-              onChange={(e) => setCfg((c) => ({ ...c, routerApiPort: Number(e.target.value) || 8728 }))}
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="pc-vfc" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              رقم فودافون كاش للتحويلات
-            </label>
-            <input
-              id="pc-vfc"
-              type="text"
-              dir="ltr"
-              value={cfg.vodafoneCashNumber || ''}
-              onChange={(e) => setCfg((c) => ({ ...c, vodafoneCashNumber: e.target.value }))}
-              placeholder="010xxxxxxxx"
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="pc-instapay" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              حساب إنستاباي (InstaPay)
-            </label>
-            <input
-              id="pc-instapay"
-              type="text"
-              dir="ltr"
-              value={cfg.instapayHandle || ''}
-              onChange={(e) => setCfg((c) => ({ ...c, instapayHandle: e.target.value }))}
-              placeholder="username@instapay"
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="pc-fawry" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              كود خدمة فوري (اختياري)
-            </label>
-            <input
-              id="pc-fawry"
-              type="text"
-              dir="ltr"
-              value={cfg.fawryCode || ''}
-              onChange={(e) => setCfg((c) => ({ ...c, fawryCode: e.target.value }))}
-              placeholder="788"
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="pc-wa-support" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              رقم واتساب الدعم والتحصيل
-            </label>
-            <input
-              id="pc-wa-support"
-              type="text"
-              dir="ltr"
-              value={cfg.whatsappSupportPhone || ''}
-              onChange={(e) => setCfg((c) => ({ ...c, whatsappSupportPhone: e.target.value }))}
-              placeholder="2010xxxxxxxx"
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
-            />
-          </div>
+        <div
+          role="tablist"
+          aria-label="تصفية العملاء"
+          className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1"
+        >
+          {(
+            [
+              { id: 'all', label: `الكل (${stats.total})` },
+              { id: 'online', label: `متصل (${stats.online})` },
+              { id: 'expiring', label: `قارب الانتهاء (${stats.expiring})` },
+              { id: 'expired', label: `منتهي (${stats.expired})` },
+              { id: 'disabled', label: `موقوف (${stats.disabled})` },
+            ] as Array<{ id: CustomerFilter; label: string }>
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={filter === tab.id}
+              onClick={() => setFilter(tab.id)}
+              className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                filter === tab.id
+                  ? 'bg-sky-600 text-white'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
         </div>
+      </div>
 
-        {/* Password mode */}
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-3">
-          <div className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-200">
-            <KeyRound className="w-4 h-4 text-sky-500" />
-            طريقة كلمة مرور دخول العملاء في التطبيق:
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-            {(
-              [
-                {
-                  id: 'fixed' as PortalPasswordMode,
-                  title: 'كلمة مرور ثابتة موحّدة (الأسهل)',
-                  desc: 'يدخل العميل برقم تليفونه + كود موحّد مثل 0000',
-                },
-                {
-                  id: 'username' as PortalPasswordMode,
-                  title: 'نفس اسم المستخدم بالميكروتيك',
-                  desc: 'يدخل العميل برقم تليفونه + اسم المستخدم الخاص به',
-                },
-                {
-                  id: 'custom' as PortalPasswordMode,
-                  title: 'كلمة مرور مخصّصة لكل عميل',
-                  desc: 'تحددها لكل مشترك يدوياً من زر التعديل',
-                },
-              ]
-            ).map((opt) => {
-              const active = cfg.defaultPasswordMode === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setCfg((c) => ({ ...c, defaultPasswordMode: opt.id }))}
-                  className={`text-right rounded-lg border p-3 transition-colors cursor-pointer ${
-                    active
-                      ? 'border-sky-500 bg-sky-500/10 text-slate-900 dark:text-white'
-                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  <div className="text-xs font-bold">{opt.title}</div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{opt.desc}</div>
-                </button>
-              );
-            })}
-          </div>
-
-          {cfg.defaultPasswordMode === 'fixed' && (
-            <div className="flex flex-wrap items-center gap-3 pt-1">
-              <label htmlFor="pc-fixed-pass" className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                كلمة المرور الموحّدة لجميع العملاء:
-              </label>
-              <input
-                id="pc-fixed-pass"
-                type="text"
-                dir="ltr"
-                value={cfg.defaultFixedPassword}
-                onChange={(e) => setCfg((c) => ({ ...c, defaultFixedPassword: e.target.value }))}
-                placeholder="0000"
-                className="w-36 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-sm font-mono-num font-bold text-center"
-              />
-            </div>
+      {/* Customers Directory (Single-Elevation Table on Desktop, Clean Tap Rows on Mobile) */}
+      {filteredList.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-10 text-center space-y-3">
+          <p className="text-sm font-bold text-slate-900 dark:text-white">
+            {portalProfiles.length === 0
+              ? 'لا يوجد عملاء بعد في بوابة العملاء'
+              : 'لا توجد نتائج مطابقة للبحث أو الفلتر المحدد'}
+          </p>
+          <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+            {portalProfiles.length === 0
+              ? 'اضغط «مزامنة من OpenWrt» لسحب كل المشتركين من الميكروتيك واليوزر مانجر تلقائياً.'
+              : 'جرّب مسح نص البحث أو اختيار تبويب «الكل».'}
+          </p>
+          {portalProfiles.length === 0 && (
+            <button
+              type="button"
+              onClick={handleSyncViaOpenWrt}
+              disabled={isSyncBusy}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              مزامنة العملاء الآن عبر OpenWrt
+            </button>
           )}
         </div>
-
-        <div className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-200">
-          <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
-          <span>
-            <strong>المزامنة السحابية والأمان:</strong> كل عميل تسحبه أو تعدّله يُرفع تلقائياً إلى Firebase بمفتاح مشفّر (SHA-256) ليتمكن العميل من تسجيل الدخول فوراً من أي هاتف، ولا يرى أي عميل إلا حسابه فقط.
-          </span>
-        </div>
-      </form>
-
-      {/* Package Catalog Manager (Visible in Customer Portal Renewal Tab) */}
-      <div
-        data-testid="admin-package-catalog"
-        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-3">
-          <div>
-            <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-              <Layers className="w-4 h-4 text-emerald-500" />
-              كتالوج الباقات المتاحة للعملاء ({catalogDraft.length})
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              تُستورد الباقات تلقائياً عند مزامنة اليوزر مانجر مع الحفاظ على أسعارك وتعديلاتك اليدوية، وتظهر فوراً في تبويب «الباقات والتجديد» للعميل.
-            </p>
-            <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]">
-              {portalCatalogCloudSynced ? (
-                <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
-                  ✓ منشور سحابياً في Firebase · يظهر الآن على هواتف العملاء
-                </span>
-              ) : (
-                <span className="text-amber-600 dark:text-amber-400 font-semibold">
-                  ! لم يُنشر في Firebase بعد — اضغط «نشر في Firebase» لإظهار الباقات للعملاء
-                </span>
-              )}
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {!portalCatalogCloudSynced && catalogDraft.length > 0 && (
-              <button
-                type="button"
-                data-testid="publish-catalog-cloud-btn"
-                disabled={savingCatalog || importingCatalog}
-                onClick={handlePublishCatalogNow}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 disabled:opacity-50 text-xs font-semibold cursor-pointer"
-              >
-                <CloudUpload className="w-3.5 h-3.5" />
-                {savingCatalog ? 'جاري النشر...' : 'نشر في Firebase'}
-              </button>
-            )}
-            <button
-              type="button"
-              data-testid="import-userman-packages-btn"
-              disabled={importingCatalog || savingCatalog}
-              onClick={handleImportPackagesFromUserMan}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50 disabled:opacity-50 text-xs font-semibold cursor-pointer"
-            >
-              <Download className={`w-3.5 h-3.5 ${importingCatalog ? 'animate-bounce' : ''}`} />
-              {importingCatalog ? 'جاري الاستيراد...' : 'استيراد الباقات من اليوزر مانجر'}
-            </button>
-            <button
-              type="button"
-              data-testid="add-catalog-package-btn"
-              onClick={openAddPkgModal}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              إضافة باقة
-            </button>
-          </div>
-        </div>
-
-        {catalogDraft.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-6 text-center space-y-3">
-            <div className="space-y-1">
-              <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                لم تتم إضافة باقات في كتالوج العملاء بعد
-              </p>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                اضغط «استيراد الباقات من اليوزر مانجر» لسحب باقاتك تلقائياً ثم اضبط أسعارها، أو أضف باقة يدوياً.
-              </p>
-            </div>
-            {portalProfiles.length > 0 && (
-              <button
-                type="button"
-                data-testid="extract-packages-from-profiles-btn"
-                disabled={savingCatalog}
-                onClick={handleExtractPackagesFromProfiles}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 disabled:opacity-50 text-xs font-semibold cursor-pointer"
-              >
-                <Layers className="w-3.5 h-3.5" />
-                استخراج الباقات تلقائياً من المشتركين الحاليين ({portalProfiles.length})
-              </button>
-            )}
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-            {catalogDraft.map((pkg) => (
-              <div
-                key={pkg.id}
-                className={`rounded-xl border p-3.5 flex flex-col justify-between gap-3 transition-colors ${
-                  pkg.enabled
-                    ? 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60'
-                    : 'border-slate-200/70 dark:border-slate-800/70 bg-slate-100/50 dark:bg-slate-950/30 opacity-70'
-                }`}
-              >
-                <div className="space-y-1.5">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="font-bold text-sm text-slate-900 dark:text-white truncate">
-                        {pkg.displayName}
-                      </div>
-                      <div className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 truncate" dir="ltr">
-                        Profile: {pkg.profileName}
-                      </div>
-                    </div>
-                    <div className="text-left shrink-0">
-                      <span className="text-base font-bold font-mono-num text-emerald-600 dark:text-emerald-400">
-                        {pkg.priceEgp}
-                      </span>
-                      <span className="text-[11px] text-slate-500 mr-0.5">ج.م</span>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-600 dark:text-slate-300">
-                    {pkg.speedLabel && <span className="font-mono-num" dir="ltr">⚡ {pkg.speedLabel}</span>}
-                    {pkg.quotaLabel && <span>📦 {pkg.quotaLabel}</span>}
-                    {pkg.validityLabel && <span>⏱ {pkg.validityLabel}</span>}
-                  </div>
-                  {pkg.description && (
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2">
-                      {pkg.description}
-                    </p>
-                  )}
-                </div>
-
-                <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-800">
-                  <button
-                    type="button"
-                    onClick={() => handleTogglePkgEnabled(pkg.id)}
-                    className={`px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer ${
-                      pkg.enabled
-                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                        : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
-                    }`}
-                  >
-                    {pkg.enabled ? 'ظاهرة للعملاء' : 'مخفية'}
-                  </button>
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => openEditPkgModal(pkg)}
-                      title="تعديل الباقة"
-                      className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-sky-600 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/40 cursor-pointer"
-                    >
-                      <Edit3 className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDeletePkg(pkg.id)}
-                      title="حذف الباقة"
-                      className="p-1.5 rounded-lg border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Customer Portal Directory */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-        <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Users className="w-4 h-4 text-sky-500" />
-            <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-              العملاء المسجلون في البوابة ({filtered.length})
-            </h2>
-          </div>
-          <div className="relative w-full sm:w-72">
-            <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="بحث بالاسم أو رقم الهاتف أو اليوزر..."
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-9 pl-3 py-1.5 text-xs"
-            />
-          </div>
-        </div>
-
-        {filtered.length === 0 ? (
-          <div className="p-10 text-center space-y-2">
-            <div className="w-12 h-12 rounded-2xl bg-sky-500/10 text-sky-500 flex items-center justify-center mx-auto">
-              <RefreshCw className="w-6 h-6" />
-            </div>
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-              لا يوجد عملاء متزامنون في بوابة المشتركين بعد
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-              اتصل باليوزر مانجر من تبويب <strong>اليوزر مانجر</strong> ثم اضغط زر <strong>"مزامنة لبوابة العملاء"</strong> لسحب جميع أرقام التليفونات والباقات تلقائياً، أو أضف عميلاً يدوياً من الزر بالأعلى.
-            </p>
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-right text-xs">
-              <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+      ) : (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+          {/* Desktop Table */}
+          <div className="hidden md:block overflow-x-auto">
+            <table className="w-full text-right text-sm">
+              <thead className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 text-xs text-slate-500 dark:text-slate-400">
                 <tr>
-                  <th className="py-3 px-4 font-semibold">اسم العميل</th>
-                  <th className="py-3 px-4 font-semibold">رقم الدخول (الهاتف)</th>
-                  <th className="py-3 px-4 font-semibold">حساب الميكروتيك (/user)</th>
-                  <th className="py-3 px-4 font-semibold">الباقة والسرعة</th>
+                  <th className="py-3 px-4 font-semibold">العميل</th>
+                  <th className="py-3 px-4 font-semibold">الباقة</th>
                   <th className="py-3 px-4 font-semibold">الاستهلاك</th>
+                  <th className="py-3 px-4 font-semibold">تاريخ الانتهاء</th>
                   <th className="py-3 px-4 font-semibold">الحالة</th>
-                  <th className="py-3 px-4 font-semibold text-left">إجراءات</th>
+                  <th className="py-3 px-4 font-semibold text-left">إدارة</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {filtered.map((p) => {
-                  const totalUsed = p.downloadUsed + p.uploadUsed;
-                  const visiblePass = resolveVisiblePortalPassword(p, cfg);
-                  const isPassShown = Boolean(revealedPassKeys[p.accessKey]);
-                  const catalogPkg = portalPackages.find(
-                    (pkg) =>
-                      pkg.profileName.trim().toLowerCase() ===
-                      (p.profile || '').trim().toLowerCase()
-                  );
-                  const effectiveValidity = pickEffectiveValidity(
-                    p.validity,
-                    catalogPkg?.validityLabel,
-                    p.uptimeLimit
-                  );
-                  const validityArabic = formatMikrotikValidityArabic(effectiveValidity);
-                  const exp = evaluatePackageExpiry({
-                    endTime: p.endTime,
-                    validity: effectiveValidity,
-                    nowMs,
-                  });
-                  return (
-                    <tr key={p.accessKey} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                      <td className="py-3 px-4">
-                        <div className="font-bold text-slate-900 dark:text-white">{p.fullName}</div>
-                        {p.location && (
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400">{p.location}</div>
-                        )}
-                        {p.comment && (
-                          <div className="text-[11px] text-amber-700 dark:text-amber-300 mt-0.5 truncate max-w-[230px]" title={p.comment}>
-                            ملاحظة: {p.comment}
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-3 px-4">
-                        <div className="font-mono-num font-bold text-sky-600 dark:text-sky-400 flex items-center gap-1" dir="ltr">
-                          <Phone className="w-3 h-3 shrink-0" />
-                          {p.phone || p.umUsername}
-                        </div>
-                        <div className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
-                          <span className="text-slate-500 dark:text-slate-400">كلمة المرور:</span>
-                          <span
-                            dir="ltr"
-                            className="font-mono-num font-bold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100"
-                          >
-                            {isPassShown ? visiblePass.password : '••••••'}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setRevealedPassKeys((prev) => ({
-                                ...prev,
-                                [p.accessKey]: !prev[p.accessKey],
-                              }))
-                            }
-                            title={isPassShown ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
-                            className="p-0.5 text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer"
-                          >
-                            {isPassShown ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                          </button>
-                          {visiblePass.isCustom && (
-                            <span className="text-[10px] font-semibold text-violet-600 dark:text-violet-400">
-                              (مخصصة)
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="py-3 px-4 font-mono-num" dir="ltr">
-                        <div className="font-semibold text-slate-800 dark:text-slate-200">{p.umUsername}</div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
-                          <Globe className="w-3 h-3" />
-                          {p.portalUrl.replace(/^https?:\/\//, '')}
-                        </div>
-                      </td>
-                      <td className="py-3 px-4">
-                        <div className="font-semibold text-slate-800 dark:text-slate-200">{p.profile || '—'}</div>
-                        {p.rateLimit && (
-                          <div className="text-[11px] font-mono-num text-slate-500" dir="ltr">
-                            {p.rateLimit}
-                          </div>
-                        )}
-                        {exp.status !== 'unknown' ? (
-                          <div
-                            className={`mt-1 inline-flex flex-wrap items-center gap-1 text-[11px] font-semibold ${
-                              exp.tone === 'emerald'
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : exp.tone === 'amber'
-                                  ? 'text-amber-700 dark:text-amber-400'
-                                  : exp.tone === 'rose'
-                                    ? 'text-rose-700 dark:text-rose-400'
-                                    : 'text-sky-700 dark:text-sky-400'
-                            }`}
-                          >
-                            <Calendar className="w-3 h-3 shrink-0" />
-                            <span>{exp.headline}</span>
-                            {exp.status !== 'unlimited' && (
-                              <>
-                                <span className="text-slate-400 font-normal">·</span>
-                                <span className="font-mono-num" dir="ltr">
-                                  {exp.formattedDate}
-                                </span>
-                              </>
-                            )}
-                          </div>
-                        ) : validityArabic ? (
-                          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                            مدة الباقة: {validityArabic}
-                          </div>
-                        ) : null}
-                      </td>
-                      <td className="py-3 px-4 font-mono-num" dir="ltr">
-                        <div className="font-semibold text-slate-800 dark:text-slate-200">
-                          {formatBytes(totalUsed)}
-                        </div>
-                        {p.transferLimit > 0 && (
-                          <div className="text-[11px] text-slate-500">
-                            من {formatBytes(p.transferLimit)}
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-3 px-4">
-                        <span
-                          className={`inline-flex items-center px-2 py-0.5 rounded font-semibold text-[11px] ${
-                            p.enabled
-                              ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
-                              : 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300'
-                          }`}
-                        >
-                          {p.enabled ? 'مفعّل' : 'موقوف'}
+                {filteredList.map(({ profile: p, expiry, totalUsed, usagePct, isDisabled, isExpired, isExpiringSoon }) => (
+                  <tr
+                    key={p.accessKey}
+                    data-testid={`customer-row-${p.umUsername}`}
+                    onClick={() => openCustomerModal(p, 'details')}
+                    className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors cursor-pointer"
+                  >
+                    <td className="py-3.5 px-4">
+                      <div className="font-bold text-slate-900 dark:text-white">{p.fullName}</div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex items-center gap-1.5">
+                        <span dir="ltr" className="font-mono-num">
+                          {p.phone || 'بدون هاتف'}
                         </span>
-                      </td>
-                      <td className="py-3 px-4">
-                        <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => handleCopyInvite(p)}
-                            title="نسخ بيانات الدخول للعميل"
-                            className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                          >
-                            {copiedKey === p.accessKey ? (
-                              <Check className="w-3.5 h-3.5 text-emerald-500" />
-                            ) : (
-                              <Copy className="w-3.5 h-3.5" />
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={resettingKey === p.accessKey}
-                            onClick={() => handleResetCustomerPassword(p)}
-                            data-testid={`reset-pass-${p.umUsername}`}
-                            title="إعادة تعيين كلمة مرور التطبيق للافتراضي"
-                            className="p-1.5 rounded-lg border border-amber-200 dark:border-amber-800 text-amber-600 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/40 disabled:opacity-50 cursor-pointer"
-                          >
-                            <RotateCcw
-                              className={`w-3.5 h-3.5 ${resettingKey === p.accessKey ? 'animate-spin' : ''}`}
-                            />
-                          </button>
-                          {p.phone && p.phone.trim() ? (
-                            <a
-                              href={buildWhatsAppUrl(
-                                p.phone.trim(),
-                                buildExpiryReminderMessage({
-                                  wispName: cfg.wispName,
-                                  customerName: p.fullName,
-                                  packageName: catalogPkg?.displayName || p.profile,
-                                  endTime:
-                                    exp.status !== 'unknown' && exp.status !== 'unlimited'
-                                      ? exp.formattedDate
-                                      : p.endTime,
-                                  amountEgp: parsePriceEgp(p.price) || catalogPkg?.priceEgp || 0,
-                                  vodafoneCash: cfg.vodafoneCashNumber,
-                                  instapay: cfg.instapayHandle,
-                                })
-                              )}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              title="إرسال تذكير واتساب بالتجديد"
-                              aria-label={`إرسال تذكير واتساب لـ ${p.fullName}`}
-                              className="p-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 cursor-pointer"
-                            >
-                              <MessageCircle className="w-3.5 h-3.5" />
-                            </a>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled
-                              title="لا يوجد رقم هاتف مسجل للعميل"
-                              aria-label="لا يوجد رقم هاتف مسجل للعميل"
-                              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-400 dark:text-slate-600 opacity-50 cursor-not-allowed"
-                            >
-                              <MessageCircle className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => handleToggleEnabled(p)}
-                            title={p.enabled ? 'إيقاف الدخول' : 'تفعيل الدخول'}
-                            className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                          >
-                            <Power className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(p)}
-                            aria-label={`تعديل ${p.fullName}`}
-                            title="تعديل"
-                            className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-sky-600 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/40 cursor-pointer"
-                          >
-                            <Edit3 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => deletePortalProfile(p.accessKey)}
-                            title="حذف"
-                            className="p-1.5 rounded-lg border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                        <span aria-hidden="true">·</span>
+                        <span dir="ltr" className="font-mono-num text-sky-600 dark:text-sky-400">
+                          {p.umUsername}
+                        </span>
+                      </div>
+                    </td>
+
+                    <td className="py-3.5 px-4">
+                      <div className="font-semibold text-slate-800 dark:text-slate-200">
+                        {p.profile || 'غير محددة'}
+                      </div>
+                      {(p.rateLimit || p.price) && (
+                        <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num mt-0.5">
+                          {[p.rateLimit, p.price ? `${p.price} ج.م` : ''].filter(Boolean).join(' · ')}
                         </div>
-                      </td>
-                    </tr>
-                  );
-                })}
+                      )}
+                    </td>
+
+                    <td className="py-3.5 px-4 min-w-[160px]">
+                      <div className="flex items-center justify-between text-xs font-mono-num mb-1">
+                        <span className="font-semibold text-slate-800 dark:text-slate-200" dir="ltr">
+                          {formatBytes(totalUsed)}
+                        </span>
+                        <span className="text-slate-500 dark:text-slate-400" dir="ltr">
+                          {p.transferLimit > 0 ? formatBytes(p.transferLimit) : 'مفتوح'}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${
+                            usagePct >= 90
+                              ? 'bg-rose-500'
+                              : usagePct >= 75
+                                ? 'bg-amber-500'
+                                : 'bg-sky-500'
+                          }`}
+                          style={{ width: `${p.transferLimit > 0 ? usagePct : Math.min(100, totalUsed > 0 ? 18 : 0)}%` }}
+                        />
+                      </div>
+                    </td>
+
+                    <td className="py-3.5 px-4">
+                      <div
+                        className={`text-xs font-semibold ${
+                          isExpired
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : isExpiringSoon
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-slate-800 dark:text-slate-200'
+                        }`}
+                      >
+                        {expiry.headline}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono-num mt-0.5">
+                        {expiry.formattedDate || '—'}
+                      </div>
+                    </td>
+
+                    <td className="py-3.5 px-4">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            isDisabled
+                              ? 'bg-rose-500'
+                              : p.online
+                                ? 'bg-emerald-500'
+                                : 'bg-slate-400'
+                          }`}
+                        />
+                        <span
+                          className={
+                            isDisabled
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : p.online
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-slate-500 dark:text-slate-400'
+                          }
+                        >
+                          {isDisabled
+                            ? p.customerPaused
+                              ? 'موقوف (من العميل)'
+                              : 'موقوف'
+                            : p.online
+                              ? 'متصل الآن'
+                              : 'غير متصل'}
+                        </span>
+                      </div>
+                    </td>
+
+                    <td className="py-3.5 px-4 text-left">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openCustomerModal(p, 'actions');
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-sky-50 dark:hover:bg-sky-950/50 hover:text-sky-700 dark:hover:text-sky-300 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+                      >
+                        تجديد / إدارة
+                      </button>
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>
-        )}
-      </div>
 
-      {/* Add / Edit Customer Portal Modal */}
-      {modalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" dir="rtl">
-          <div className="w-full max-w-lg max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
-            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
-              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <UserCheck className="w-5 h-5 text-sky-500" />
-                {editing ? `تعديل بوابة العميل: ${editing.fullName}` : 'إضافة عميل جديد لبوابة المشتركين'}
-              </h3>
+          {/* Mobile Responsive List */}
+          <div className="md:hidden divide-y divide-slate-200 dark:divide-slate-800">
+            {filteredList.map(({ profile: p, expiry, totalUsed, usagePct, isDisabled, isExpired, isExpiringSoon }) => (
               <button
+                key={p.accessKey}
                 type="button"
-                onClick={() => setModalOpen(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                onClick={() => openCustomerModal(p, 'details')}
+                className="w-full text-right p-4 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors space-y-2.5 cursor-pointer"
               >
-                <X className="w-5 h-5" />
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                      {p.fullName}
+                    </div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex items-center gap-1.5 flex-wrap">
+                      <span dir="ltr" className="font-mono-num">
+                        {p.phone || p.umUsername}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-semibold text-slate-700 dark:text-slate-300">
+                        {p.profile || 'بدون باقة'}
+                      </span>
+                    </div>
+                  </div>
+                  <span
+                    className={`text-xs font-semibold shrink-0 ${
+                      isDisabled
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : p.online
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {isDisabled ? 'موقوف' : p.online ? 'متصل' : 'أوفلاين'}
+                  </span>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span dir="ltr" className="font-mono-num text-slate-700 dark:text-slate-300">
+                      {formatBytes(totalUsed)}
+                      {p.transferLimit > 0 ? ` / ${formatBytes(p.transferLimit)}` : ''}
+                    </span>
+                    <span
+                      className={`font-semibold ${
+                        isExpired
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : isExpiringSoon
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      {expiry.headline}
+                    </span>
+                  </div>
+                  {p.transferLimit > 0 && (
+                    <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full ${
+                          usagePct >= 90
+                            ? 'bg-rose-500'
+                            : usagePct >= 75
+                              ? 'bg-amber-500'
+                              : 'bg-sky-500'
+                        }`}
+                        style={{ width: `${usagePct}%` }}
+                      />
+                    </div>
+                  )}
+                </div>
               </button>
-            </div>
-
-            <form onSubmit={handleSaveProfile} className="p-5 space-y-4 overflow-y-auto">
-              {formError && (
-                <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
-                  {formError}
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <div>
-                  <label htmlFor="cp-fullname" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    اسم العميل بالكامل
-                  </label>
-                  <input
-                    id="cp-fullname"
-                    type="text"
-                    required
-                    value={fFullName}
-                    onChange={(e) => setFFullName(e.target.value)}
-                    placeholder="مثال: أحمد ناصر محمود"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="cp-phone" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    رقم التليفون (للدخول ويُحفظ في اليوزر مانجر)
-                  </label>
-                  <input
-                    id="cp-phone"
-                    type="text"
-                    dir="ltr"
-                    required
-                    value={fPhone}
-                    onChange={(e) => setFPhone(e.target.value)}
-                    placeholder="01012345678"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="cp-portal-pass" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    كلمة مرور دخول التطبيق
-                  </label>
-                  <input
-                    id="cp-portal-pass"
-                    type="text"
-                    dir="ltr"
-                    value={fPortalPassword}
-                    onChange={(e) => setFPortalPassword(e.target.value)}
-                    placeholder={cfg.defaultFixedPassword || '0000'}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="cp-location" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    العنوان / البرج
-                  </label>
-                  <input
-                    id="cp-location"
-                    type="text"
-                    value={fLocation}
-                    onChange={(e) => setFLocation(e.target.value)}
-                    placeholder="شارع المحطة - عمارة 5"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <label htmlFor="cp-comment" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    ملاحظات العميل (تُكتب مباشرة في اليوزر مانجر بالميكروتيك)
-                  </label>
-                  <input
-                    id="cp-comment"
-                    type="text"
-                    value={fComment}
-                    onChange={(e) => setFComment(e.target.value)}
-                    placeholder="مثال: ميعاد الدفع يوم 5 · خط مميز"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
-                  />
-                </div>
-              </div>
-
-              <div className="rounded-xl border border-sky-500/30 bg-sky-500/5 p-3.5 space-y-3">
-                <div className="text-xs font-bold text-sky-700 dark:text-sky-300 flex items-center gap-1.5">
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  بيانات حساب الميكروتيك (تُدخل تلقائياً في {cfg.customerPortalUrl})
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      اسم المستخدم باليوزر مانجر
-                    </label>
-                    <input
-                      type="text"
-                      dir="ltr"
-                      required
-                      value={fUmUsername}
-                      onChange={(e) => setFUmUsername(e.target.value)}
-                      placeholder="ahmed_nasser"
-                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      باسورد الميكروتيك للمشترك
-                    </label>
-                    <input
-                      type="text"
-                      dir="ltr"
-                      required
-                      value={fUmPassword}
-                      onChange={(e) => setFUmPassword(e.target.value)}
-                      placeholder="كلمة مرور المشترك في /user"
-                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    الباقة
-                  </label>
-                  <input
-                    type="text"
-                    value={fProfileName}
-                    onChange={(e) => setFProfileName(e.target.value)}
-                    placeholder="باقة 20 ميجا"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    السرعة
-                  </label>
-                  <input
-                    type="text"
-                    dir="ltr"
-                    value={fRateLimit}
-                    onChange={(e) => setFRateLimit(e.target.value)}
-                    placeholder="5M/20M"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono-num text-left"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    تاريخ الانتهاء
-                  </label>
-                  <input
-                    type="text"
-                    dir="ltr"
-                    value={fEndTime}
-                    onChange={(e) => setFEndTime(e.target.value)}
-                    placeholder="2026-12-31"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono-num text-left"
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-2">
-                <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={fEnabled}
-                    onChange={(e) => setFEnabled(e.target.checked)}
-                  />
-                  السماح لهذا العميل بالدخول إلى بوابة المشتركين
-                </label>
-                <label className="flex items-center gap-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={fWriteBackToMikrotik}
-                    onChange={(e) => setFWriteBackToMikrotik(e.target.checked)}
-                  />
-                  حفظ وتثبيت الاسم والهاتف والعنوان والملاحظة مباشرة في اليوزر مانجر بالميكروتيك
-                </label>
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => setModalOpen(false)}
-                  className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold cursor-pointer"
-                >
-                  إلغاء
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingProfile}
-                  className="px-5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
-                >
-                  {savingProfile ? 'جاري الحفظ...' : editing ? 'حفظ التعديلات' : 'إضافة العميل'}
-                </button>
-              </div>
-            </form>
+            ))}
           </div>
         </div>
       )}
 
-      {/* Add / Edit Catalog Package Modal */}
-      {pkgModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" dir="rtl">
-          <div className="w-full max-w-md max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
-            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
-              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <Layers className="w-5 h-5 text-emerald-500" />
-                {editingPkgId ? 'تعديل باقة في الكتالوج' : 'إضافة باقة جديدة للعملاء'}
-              </h3>
+      {/* 2-TAB SUBSCRIBER DETAIL & ORDER EXECUTION MODAL */}
+      {selectedItem && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/70 backdrop-blur-xs"
+          onClick={() => setSelectedKey(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`ملف العميل ${selectedItem.profile.fullName}`}
+            data-testid="customer-detail-modal"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden"
+          >
+            {/* Modal Header */}
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white truncate">
+                    {selectedItem.profile.fullName}
+                  </h3>
+                  <span
+                    className={`inline-flex items-center gap-1 text-xs font-semibold ${
+                      selectedItem.isDisabled
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : selectedItem.profile.online
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {selectedItem.profile.online && !selectedItem.isDisabled ? (
+                      <Wifi className="w-3.5 h-3.5" />
+                    ) : (
+                      <WifiOff className="w-3.5 h-3.5" />
+                    )}
+                    {selectedItem.isDisabled
+                      ? 'حساب موقوف'
+                      : selectedItem.profile.online
+                        ? 'متصل الآن'
+                        : 'غير متصل'}
+                  </span>
+                </div>
+                <div className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2">
+                  <span dir="ltr" className="font-mono-num">
+                    {selectedItem.profile.phone || 'بدون هاتف'}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span dir="ltr" className="font-mono-num text-sky-600 dark:text-sky-400">
+                    {selectedItem.profile.umUsername}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">
+                    {selectedItem.profile.profile || 'بدون باقة'}
+                  </span>
+                </div>
+              </div>
               <button
                 type="button"
-                onClick={() => setPkgModalOpen(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                aria-label="إغلاق النافذة"
+                onClick={() => setSelectedKey(null)}
+                className="p-2 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={handleSavePkgModal} className="p-5 space-y-3.5 overflow-y-auto">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  الاسم المعروض للعميل *
+
+            {/* 2 Clean Tabs */}
+            <div
+              role="tablist"
+              aria-label="تبويبات ملف العميل"
+              className="grid grid-cols-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50"
+            >
+              <button
+                type="button"
+                role="tab"
+                data-testid="modal-tab-details"
+                aria-selected={modalTab === 'details'}
+                onClick={() => setModalTab('details')}
+                className={`py-3 text-xs sm:text-sm font-bold border-b-2 transition-colors cursor-pointer ${
+                  modalTab === 'details'
+                    ? 'border-sky-600 text-sky-700 dark:text-sky-400 bg-white dark:bg-slate-900'
+                    : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                1. بيانات العميل والاستهلاك
+              </button>
+              <button
+                type="button"
+                role="tab"
+                data-testid="modal-tab-actions"
+                aria-selected={modalTab === 'actions'}
+                onClick={() => setModalTab('actions')}
+                className={`py-3 text-xs sm:text-sm font-bold border-b-2 transition-colors cursor-pointer ${
+                  modalTab === 'actions'
+                    ? 'border-sky-600 text-sky-700 dark:text-sky-400 bg-white dark:bg-slate-900'
+                    : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                2. الباقة والأوامر والباسورد
+              </button>
+            </div>
+
+            {/* Modal Scrollable Body */}
+            <div className="flex-1 overflow-y-auto p-5 space-y-5">
+              {modalTab === 'details' ? (
+                <>
+                  {/* Usage & Expiry Live Summary */}
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs text-slate-500 dark:text-slate-400">
+                          الباقة الحالية
+                        </div>
+                        <div className="text-base font-bold text-slate-900 dark:text-white">
+                          {selectedItem.profile.profile || 'غير محددة'}
+                          {selectedItem.profile.rateLimit ? ` · ${selectedItem.profile.rateLimit}` : ''}
+                        </div>
+                      </div>
+                      <div className="text-left">
+                        <div className="text-xs text-slate-500 dark:text-slate-400">
+                          حالة الانتهاء
+                        </div>
+                        <div
+                          className={`text-sm font-bold ${
+                            selectedItem.isExpired
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : selectedItem.isExpiringSoon
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-emerald-600 dark:text-emerald-400'
+                          }`}
+                        >
+                          {selectedItem.expiry.headline}
+                        </div>
+                        {selectedItem.expiry.formattedDate && (
+                          <div className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
+                            {selectedItem.expiry.formattedDate}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Progress bar */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-xs font-mono-num">
+                        <span className="font-bold text-slate-800 dark:text-slate-200" dir="ltr">
+                          المستهلك: {formatBytes(selectedItem.totalUsed)}
+                        </span>
+                        <span className="text-slate-500 dark:text-slate-400" dir="ltr">
+                          {selectedItem.profile.transferLimit > 0
+                            ? `الحد: ${formatBytes(selectedItem.profile.transferLimit)} (${selectedItem.usagePct}%)`
+                            : 'استهلاك مفتوح'}
+                        </span>
+                      </div>
+                      <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${
+                            selectedItem.usagePct >= 90
+                              ? 'bg-rose-500'
+                              : selectedItem.usagePct >= 75
+                                ? 'bg-amber-500'
+                                : 'bg-sky-600'
+                          }`}
+                          style={{
+                            width: `${
+                              selectedItem.profile.transferLimit > 0
+                                ? selectedItem.usagePct
+                                : selectedItem.totalUsed > 0
+                                  ? 20
+                                  : 0
+                            }%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    {/* Unboxed Metrics Row */}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+                      <div>
+                        <div className="text-slate-500 dark:text-slate-400">تحميل</div>
+                        <div dir="ltr" className="font-mono-num font-bold text-slate-900 dark:text-white mt-0.5 text-right">
+                          {formatBytes(selectedItem.profile.downloadUsed)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500 dark:text-slate-400">رفع</div>
+                        <div dir="ltr" className="font-mono-num font-bold text-slate-900 dark:text-white mt-0.5 text-right">
+                          {formatBytes(selectedItem.profile.uploadUsed)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500 dark:text-slate-400">مدة الاتصال</div>
+                        <div dir="ltr" className="font-mono-num font-bold text-slate-900 dark:text-white mt-0.5 text-right">
+                          {selectedItem.profile.uptimeUsed || '0s'}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500 dark:text-slate-400">عنوان IP</div>
+                        <div dir="ltr" className="font-mono-num font-bold text-slate-900 dark:text-white mt-0.5 text-right">
+                          {selectedItem.profile.framedIp || '—'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Quick Actions Bar */}
+                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                      <button
+                        type="button"
+                        onClick={handleRefreshSingleCustomer}
+                        disabled={refreshingOne}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        {refreshingOne ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5 text-sky-600" />
+                        )}
+                        تحديث لحظي من OpenWrt
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleCopyLogin(selectedItem.profile)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        {copiedLogin ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-600" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        {copiedLogin ? 'تم نسخ بيانات الدخول' : 'نسخ بيانات الدخول'}
+                      </button>
+
+                      {formatWhatsAppPhone(selectedItem.profile.phone) && (
+                        <a
+                          href={`https://wa.me/${formatWhatsAppPhone(selectedItem.profile.phone)}?text=${encodeURIComponent(
+                            `مرحباً ${selectedItem.profile.fullName}، اشتراكك في ${portalConfig.wispName} (${selectedItem.profile.profile || 'الباقة'}) — ${selectedItem.expiry.headline}${selectedItem.expiry.formattedDate ? ` (${selectedItem.expiry.formattedDate})` : ''}.`
+                          )}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-xs font-semibold"
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" />
+                          تذكير واتساب
+                        </a>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Edit Basic Info Form */}
+                  <form onSubmit={handleSaveBasicInfo} className="space-y-4">
+                    <div className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                      تعديل بيانات العميل الأساسية
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <label htmlFor="ed-name" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                          الاسم الكامل
+                        </label>
+                        <input
+                          id="ed-name"
+                          type="text"
+                          required
+                          disabled={!canControl}
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor="ed-phone" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                          رقم الهاتف (رقم الدخول)
+                        </label>
+                        <input
+                          id="ed-phone"
+                          type="text"
+                          dir="ltr"
+                          disabled={!canControl}
+                          value={editPhone}
+                          onChange={(e) => setEditPhone(e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor="ed-user" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                          اسم المستخدم في الميكروتيك (UserMan)
+                        </label>
+                        <input
+                          id="ed-user"
+                          type="text"
+                          dir="ltr"
+                          required
+                          disabled={!canControl}
+                          value={editUmUser}
+                          onChange={(e) => setEditUmUser(e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor="ed-loc" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                          المنطقة / العنوان
+                        </label>
+                        <input
+                          id="ed-loc"
+                          type="text"
+                          disabled={!canControl}
+                          value={editLocation}
+                          onChange={(e) => setEditLocation(e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label htmlFor="ed-comment" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                        ملاحظات
+                      </label>
+                      <input
+                        id="ed-comment"
+                        type="text"
+                        disabled={!canControl}
+                        value={editComment}
+                        onChange={(e) => setEditComment(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                      />
+                    </div>
+
+                    {canControl && (
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+                        {!confirmDelete ? (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDelete(true)}
+                            className="inline-flex items-center gap-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            حذف العميل
+                          </button>
+                        ) : (
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-semibold text-rose-600">تأكيد الحذف؟</span>
+                            <button
+                              type="button"
+                              onClick={handleDeleteCustomer}
+                              className="px-2.5 py-1 rounded-md bg-rose-600 text-white text-xs font-semibold cursor-pointer"
+                            >
+                              نعم، احذف
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDelete(false)}
+                              className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-xs cursor-pointer"
+                            >
+                              إلغاء
+                            </button>
+                          </div>
+                        )}
+
+                        <button
+                          type="submit"
+                          disabled={savingInfo}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+                        >
+                          {savingInfo ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Save className="w-3.5 h-3.5" />
+                          )}
+                          حفظ التعديلات
+                        </button>
+                      </div>
+                    )}
+                  </form>
+                </>
+              ) : (
+                /* TAB 2: PACKAGE RENEW / UPGRADE / CHANGE ORDER + PASSWORD RESET + ACCOUNT CONTROL */
+                <div className="space-y-5">
+                  {/* 1. Full Package Renewal / Upgrade / Change Order via OpenWrt */}
+                  <form
+                    onSubmit={handleExecutePackageOrder}
+                    className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-4"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                          <Package className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+                          تجديد أو تغيير / ترقية الباقة (أوردر فوري عبر OpenWrt)
+                        </h4>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                          يحذف الباقات القديمة، يصفّر عدادات الاستهلاك، يفعّل الباقة الجديدة على الميكروتيك، ويفصل الجلسة الحالية لتطبيق السرعة فوراً.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <label htmlFor="ord-pkg" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                          الباقة المطلوبة
+                        </label>
+                        <select
+                          id="ord-pkg"
+                          data-testid="order-package-select"
+                          disabled={!canRenew || executingOrder}
+                          value={targetPackage}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setTargetPackage(val);
+                            const found = selectablePackages.find((pkg) => pkg.profileName === val);
+                            if (found && found.priceEgp > 0) {
+                              setOrderAmount(String(found.priceEgp));
+                            }
+                          }}
+                          className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm"
+                        >
+                          {selectablePackages.map((pkg) => {
+                            const isCurrent =
+                              selectedItem.profile.profile?.trim().toLowerCase() ===
+                              pkg.profileName.toLowerCase();
+                            return (
+                              <option key={pkg.profileName} value={pkg.profileName}>
+                                {pkg.displayName}
+                                {pkg.priceEgp > 0 ? ` — ${pkg.priceEgp} ج.م` : ''}
+                                {isCurrent ? ' (الباقة الحالية)' : ''}
+                              </option>
+                            );
+                          })}
+                          <option value="__custom__">كتابة اسم باقة مخصص من اليوزر مانجر...</option>
+                        </select>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label htmlFor="ord-amount" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                          المبلغ (ج.م)
+                        </label>
+                        <input
+                          id="ord-amount"
+                          type="number"
+                          min={0}
+                          dir="ltr"
+                          disabled={!canRenew || executingOrder}
+                          value={orderAmount}
+                          onChange={(e) => setOrderAmount(e.target.value)}
+                          placeholder="0"
+                          className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
+                        />
+                      </div>
+                    </div>
+
+                    {targetPackage === '__custom__' && (
+                      <div className="space-y-1">
+                        <label htmlFor="ord-custom-pkg" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                          اسم البروفايل بالضبط في User Manager
+                        </label>
+                        <input
+                          id="ord-custom-pkg"
+                          type="text"
+                          dir="ltr"
+                          required
+                          disabled={!canRenew || executingOrder}
+                          value={customPackageName}
+                          onChange={(e) => setCustomPackageName(e.target.value)}
+                          placeholder="مثال: 30M-300GB"
+                          className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
+                        />
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <label htmlFor="ord-method" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                          طريقة الدفع
+                        </label>
+                        <select
+                          id="ord-method"
+                          disabled={!canRenew || executingOrder}
+                          value={orderPaymentMethod}
+                          onChange={(e) => setOrderPaymentMethod(e.target.value as PaymentMethod)}
+                          className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm"
+                        >
+                          {(Object.keys(PAYMENT_METHOD_LABELS) as PaymentMethod[]).map((m) => (
+                            <option key={m} value={m}>
+                              {PAYMENT_METHOD_LABELS[m]}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label htmlFor="ord-note" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                          ملاحظة (اختياري)
+                        </label>
+                        <input
+                          id="ord-note"
+                          type="text"
+                          disabled={!canRenew || executingOrder}
+                          value={orderNote}
+                          onChange={(e) => setOrderNote(e.target.value)}
+                          placeholder="مثال: ترقية باقة — دفع كاش"
+                          className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                      <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={recordInvoice}
+                          onChange={(e) => setRecordInvoice(e.target.checked)}
+                          disabled={!canRenew || executingOrder}
+                        />
+                        تسجيل فاتورة مدفوعة في التحصيل
+                      </label>
+
+                      <button
+                        type="submit"
+                        data-testid="execute-package-order-btn"
+                        disabled={!canRenew || executingOrder}
+                        className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs sm:text-sm font-bold transition-colors cursor-pointer"
+                      >
+                        {executingOrder ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <CheckCircle2 className="w-4 h-4" />
+                        )}
+                        {executingOrder
+                          ? 'جاري التنفيذ عبر OpenWrt...'
+                          : isPackageChange
+                            ? `تغيير / ترقية إلى (${currentSelectedPkgName}) وتفعيلها`
+                            : `تجديد الباقة (${currentSelectedPkgName || 'الحالية'}) وتفعيلها`}
+                      </button>
+                    </div>
+
+                    {/* Live Order Status */}
+                    {(orderFeedback || (activeOrderId && liveCustomerOrder)) && (
+                      <div
+                        role="status"
+                        data-testid="package-order-status"
+                        className={`rounded-lg border px-3.5 py-2.5 text-xs ${
+                          (activeOrderId && liveCustomerOrder?.executionStatus === 'failed') ||
+                          orderFeedback?.kind === 'err'
+                            ? 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                            : activeOrderId && liveCustomerOrder?.executionStatus === 'completed'
+                              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                              : 'border-sky-500/30 bg-sky-500/10 text-sky-800 dark:text-sky-200'
+                        }`}
+                      >
+                        {activeOrderId && liveCustomerOrder?.executionNote
+                          ? liveCustomerOrder.executionNote
+                          : orderFeedback?.text}
+                      </div>
+                    )}
+                  </form>
+
+                  {/* 2. Portal Password Reset / Custom Set */}
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                          <KeyRound className="w-4 h-4 text-amber-500" />
+                          كلمة مرور دخول العميل للتطبيق (ريسيت الباسورد)
+                        </h4>
+                        <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex items-center gap-2 flex-wrap">
+                          <span>
+                            الدخول بـ:{' '}
+                            <strong dir="ltr" className="font-mono-num text-slate-800 dark:text-slate-200">
+                              {selectedItem.profile.phone || selectedItem.profile.umUsername}
+                            </strong>
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1">
+                            الحالية:{' '}
+                            <strong dir="ltr" className="font-mono-num text-slate-800 dark:text-slate-200">
+                              {showPortalPass
+                                ? selectedItem.profile.portalPassword ||
+                                  resolveCustomerPortalPassword(
+                                    selectedItem.profile.umUsername,
+                                    portalConfig
+                                  ).password
+                                : '••••••'}
+                            </strong>
+                            <button
+                              type="button"
+                              onClick={() => setShowPortalPass((v) => !v)}
+                              aria-label={showPortalPass ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                              className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                            >
+                              {showPortalPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                            </button>
+                          </span>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        data-testid="reset-default-password-btn"
+                        disabled={!canControl || resettingPass}
+                        onClick={() => handleResetPassword(false)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-amber-800 dark:text-amber-300 text-xs font-semibold cursor-pointer"
+                      >
+                        {resettingPass ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        )}
+                        إعادة تعيين للافتراضي ({portalConfig.defaultFixedPassword || '0000'})
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        dir="ltr"
+                        disabled={!canControl || resettingPass}
+                        value={customPassword}
+                        onChange={(e) => setCustomPassword(e.target.value)}
+                        placeholder="أو اكتب كلمة مرور جديدة مخصصة..."
+                        className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs sm:text-sm font-mono-num text-left"
+                      />
+                      <button
+                        type="button"
+                        disabled={!canControl || resettingPass || customPassword.trim().length < 3}
+                        onClick={() => handleResetPassword(true)}
+                        className="px-3.5 py-2 rounded-lg bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                      >
+                        تعيين كلمة المرور
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 3. Account Power & Session Control via OpenWrt */}
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+                    <div className="text-sm font-bold text-slate-900 dark:text-white">
+                      التحكم المباشر في الخط (عبر OpenWrt)
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {selectedItem.isDisabled ? (
+                        <button
+                          type="button"
+                          disabled={!canControl || controllingAccount}
+                          onClick={() => handleToggleAccount(false)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+                        >
+                          <PlayCircle className="w-4 h-4" />
+                          تشغيل وتفعيل الحساب
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={!canControl || controllingAccount}
+                          onClick={() => handleToggleAccount(true)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 dark:hover:bg-rose-900/50 text-rose-700 dark:text-rose-300 text-xs font-semibold cursor-pointer"
+                        >
+                          <PauseCircle className="w-4 h-4" />
+                          إيقاف الحساب وفصل النت
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={!canControl || controllingAccount}
+                        onClick={handleDisconnectSession}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer"
+                      >
+                        <PowerOff className="w-4 h-4 text-amber-500" />
+                        قطع الجلسة الحالية (Kick)
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ADD NEW SUBSCRIBER MODAL */}
+      {addOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/70 backdrop-blur-xs"
+          onClick={() => setAddOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="إضافة عميل جديد"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <UserPlus className="w-4 h-4 text-sky-600" />
+                إضافة عميل جديد لبوابة العملاء
+              </h3>
+              <button
+                type="button"
+                aria-label="إغلاق"
+                onClick={() => setAddOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleAddCustomer} className="p-5 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label htmlFor="add-name" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    اسم العميل
+                  </label>
+                  <input
+                    id="add-name"
+                    type="text"
+                    required
+                    value={addName}
+                    onChange={(e) => setAddName(e.target.value)}
+                    placeholder="أحمد محمد"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="add-phone" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    رقم الهاتف (للدخول للتطبيق)
+                  </label>
+                  <input
+                    id="add-phone"
+                    type="text"
+                    dir="ltr"
+                    value={addPhone}
+                    onChange={(e) => setAddPhone(e.target.value)}
+                    placeholder="010XXXXXXXX"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="add-um-user" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    اسم المستخدم (UserMan)
+                  </label>
+                  <input
+                    id="add-um-user"
+                    type="text"
+                    dir="ltr"
+                    value={addUmUser}
+                    onChange={(e) => setAddUmUser(e.target.value)}
+                    placeholder="ahmed_01"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="add-um-pass" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    باسورد الميكروتيك
+                  </label>
+                  <input
+                    id="add-um-pass"
+                    type="text"
+                    dir="ltr"
+                    value={addUmPass}
+                    onChange={(e) => setAddUmPass(e.target.value)}
+                    placeholder="اختياري"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="add-prof" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    الباقة
+                  </label>
+                  <input
+                    id="add-prof"
+                    type="text"
+                    list="portal-pkg-suggestions"
+                    value={addProfile}
+                    onChange={(e) => setAddProfile(e.target.value)}
+                    placeholder="20M-200GB"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  />
+                  <datalist id="portal-pkg-suggestions">
+                    {selectablePackages.map((pkg) => (
+                      <option key={pkg.profileName} value={pkg.profileName} />
+                    ))}
+                  </datalist>
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="add-ppass" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    باسورد التطبيق (اختياري)
+                  </label>
+                  <input
+                    id="add-ppass"
+                    type="text"
+                    dir="ltr"
+                    value={addPortalPass}
+                    onChange={(e) => setAddPortalPass(e.target.value)}
+                    placeholder={portalConfig.defaultFixedPassword || '0000'}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label htmlFor="add-loc" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  المنطقة / العنوان (اختياري)
                 </label>
                 <input
-                  required
-                  value={pkgDisplayName}
-                  onChange={(e) => setPkgDisplayName(e.target.value)}
-                  placeholder="مثال: باقة البيت 20 ميجا"
+                  id="add-loc"
+                  type="text"
+                  value={addLocation}
+                  onChange={(e) => setAddLocation(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 />
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    اسم الباقة باليوزر مانجر *
-                  </label>
-                  <input
-                    required
-                    dir="ltr"
-                    value={pkgProfileName}
-                    onChange={(e) => setPkgProfileName(e.target.value)}
-                    placeholder="20M-Monthly"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    السعر (ج.م) *
-                  </label>
-                  <input
-                    required
-                    type="number"
-                    min="0"
-                    dir="ltr"
-                    value={pkgPriceEgp}
-                    onChange={(e) => setPkgPriceEgp(e.target.value)}
-                    placeholder="220"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-num text-left"
-                  />
-                </div>
-              </div>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    السرعة
-                  </label>
-                  <input
-                    dir="ltr"
-                    value={pkgSpeedLabel}
-                    onChange={(e) => setPkgSpeedLabel(e.target.value)}
-                    placeholder="20M / 5M"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 text-xs font-mono-num text-left"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    الحصة (جيجا)
-                  </label>
-                  <input
-                    value={pkgQuotaLabel}
-                    onChange={(e) => setPkgQuotaLabel(e.target.value)}
-                    placeholder="150 جيجا"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    المدة
-                  </label>
-                  <input
-                    value={pkgValidityLabel}
-                    onChange={(e) => setPkgValidityLabel(e.target.value)}
-                    placeholder="30 يوم"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 text-xs"
-                  />
-                </div>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  وصف مختصر (اختياري)
-                </label>
-                <input
-                  value={pkgDescription}
-                  onChange={(e) => setPkgDescription(e.target.value)}
-                  placeholder="مناسبة للعائلات والبث عالي الدقة"
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
-                />
-              </div>
-              <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={pkgEnabled}
-                  onChange={(e) => setPkgEnabled(e.target.checked)}
-                />
-                إظهار هذه الباقة للعملاء في صفحة التجديد
-              </label>
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
-                  onClick={() => setPkgModalOpen(false)}
-                  className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold cursor-pointer"
+                  onClick={() => setAddOpen(false)}
+                  className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
                 >
                   إلغاء
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+                  disabled={addingCustomer}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
                 >
-                  حفظ ونشر الباقة
+                  {addingCustomer ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
+                  حفظ العميل
                 </button>
               </div>
             </form>

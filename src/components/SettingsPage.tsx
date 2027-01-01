@@ -14,6 +14,7 @@ import {
   type NotificationCategory,
 } from '../lib/notificationEngine';
 import type { ActiveTab, NetworkSettings } from '../types/netwatch';
+import { PortalSettingsSection } from './PortalSettingsSection';
 
 const ADMIN_NOTIF_CATEGORIES: NotificationCategory[] = [
   'network',
@@ -51,6 +52,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onNavigateTab }) => 
     notify,
   } = useNotifications();
 
+  const [activeSection, setActiveSection] = useState<'portal' | 'alerts'>('portal');
   const [form, setForm] = useState<NetworkSettings>(settings);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -83,25 +85,66 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onNavigateTab }) => 
 
   return (
     <div className="space-y-6">
-      <div>
-        <h2 className="text-lg font-bold text-slate-900 dark:text-white">
-          إعدادات المراقبة والتنبيهات
-        </h2>
-        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-          إعدادات حدود التنبيهات وفترات الفحص للشبكة. تبقى بيانات الدخول وكلمات مرور الأجهزة محفوظة محلياً بأمان.
-        </p>
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h2 className="text-lg font-bold text-slate-900 dark:text-white">
+            الإعدادات
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            إعدادات بوابة العملاء وكتالوج الباقات، وحدود التنبيهات والإشعارات.
+          </p>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label="أقسام الإعدادات"
+          className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            data-testid="settings-tab-portal"
+            aria-selected={activeSection === 'portal'}
+            onClick={() => setActiveSection('portal')}
+            className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+              activeSection === 'portal'
+                ? 'bg-sky-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            بوابة العملاء والباقات
+          </button>
+          <button
+            type="button"
+            role="tab"
+            data-testid="settings-tab-alerts"
+            aria-selected={activeSection === 'alerts'}
+            onClick={() => setActiveSection('alerts')}
+            className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+              activeSection === 'alerts'
+                ? 'bg-sky-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            التنبيهات والإشعارات
+          </button>
+        </div>
       </div>
 
-      {notice && (
-        <div
-          role="status"
-          className="rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-2.5 text-xs font-medium text-emerald-800 dark:text-emerald-200"
-        >
-          {notice}
-        </div>
-      )}
+      {activeSection === 'portal' ? (
+        <PortalSettingsSection />
+      ) : (
+        <>
+          {notice && (
+            <div
+              role="status"
+              className="rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-2.5 text-xs font-medium text-emerald-800 dark:text-emerald-200"
+            >
+              {notice}
+            </div>
+          )}
 
-      <form onSubmit={handleSubmit} className="space-y-6">
+          <form onSubmit={handleSubmit} className="space-y-6">
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {/* Thresholds */}
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
@@ -563,6 +606,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onNavigateTab }) => 
           ))}
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 };

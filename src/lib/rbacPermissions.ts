@@ -12,95 +12,60 @@ export interface AdminTabMeta {
 
 export const ALL_ADMIN_TABS: AdminTabMeta[] = [
   {
-    id: 'overview',
-    label: 'نظرة عامة',
-    group: 'operations',
-    groupLabel: 'المراقبة والعمليات',
-    description: 'حالة الأبراج والأجهزة والاتصال المباشر والملخص اليومي',
-  },
-  {
-    id: 'alerts',
-    label: 'التنبيهات',
-    group: 'operations',
-    groupLabel: 'المراقبة والعمليات',
-    description: 'تنبيهات انقطاع الأجهزة وتجاوز الحدود وسجل الأعطال',
-  },
-  {
-    id: 'reports',
-    label: 'التقارير الذكية',
-    group: 'operations',
-    groupLabel: 'المراقبة والعمليات',
-    description: 'تحليلات الإيرادات والأداء والمؤشرات التشغيلية',
-  },
-  {
-    id: 'billing',
-    label: 'الفواتير والتحصيل',
-    group: 'subscribers',
-    groupLabel: 'المشتركين والتحصيل',
-    description: 'إصدار الفواتير وتحصيل الاشتراكات وعهد المحصّلين',
-  },
-  {
-    id: 'tickets',
-    label: 'الطلبات والدعم',
-    group: 'subscribers',
-    groupLabel: 'المشتركين والتحصيل',
-    description: 'طلبات تجديد الباقات وبلاغات الدعم الفني والإعلانات',
-  },
-  {
     id: 'portal',
     label: 'بوابة العملاء',
     group: 'subscribers',
-    groupLabel: 'المشتركين والتحصيل',
-    description: 'إدارة حسابات بوابة المشتركين والباقات المتاحة للتجديد',
+    groupLabel: 'المشتركين والباقات',
+    description: 'إدارة المشتركين، استهلاك الباقات، التجديد وتغيير الباقة وإعادة تعيين كلمة المرور',
   },
   {
-    id: 'clients',
-    label: 'العملاء',
-    group: 'subscribers',
-    groupLabel: 'المشتركين والتحصيل',
-    description: 'قائمة العملاء المتصلين وجلسات PPPoE و Hotspot',
+    id: 'setup',
+    label: 'الإعداد والربط',
+    group: 'network',
+    groupLabel: 'الربط والميكروتيك',
+    description: 'إعداد اتصال الميكروتيك واليوزر مانجر وحالة سيرفر OpenWrt 24/7',
   },
   {
     id: 'mikrotik',
     label: 'اتصال الميكروتيك',
     group: 'network',
-    groupLabel: 'الشبكة والراوترات',
+    groupLabel: 'الربط والميكروتيك',
     description: 'فحص الراوتر والواجهات والليزات والأوامر المباشرة',
   },
   {
     id: 'userman',
     label: 'اليوزر مانجر',
     group: 'network',
-    groupLabel: 'الشبكة والراوترات',
+    groupLabel: 'الربط والميكروتيك',
     description: 'إدارة حسابات وباقات وكروت MikroTik User Manager',
   },
   {
-    id: 'topology',
-    label: 'خريطة الشبكة',
-    group: 'network',
-    groupLabel: 'الشبكة والراوترات',
-    description: 'المخطط التفاعلي لتوصيلات الأبراج ونقاط البث',
+    id: 'tickets',
+    label: 'الطلبات والدعم',
+    group: 'subscribers',
+    groupLabel: 'المشتركين والباقات',
+    description: 'طلبات تجديد الباقات وبلاغات الدعم الفني والإعلانات',
   },
   {
-    id: 'geomap',
-    label: 'الخريطة الجغرافية',
-    group: 'network',
-    groupLabel: 'الشبكة والراوترات',
-    description: 'مواقع الأبراج والمشتركين عبر GPS',
+    id: 'billing',
+    label: 'الفواتير والتحصيل',
+    group: 'subscribers',
+    groupLabel: 'المشتركين والباقات',
+    description: 'إصدار الفواتير وتحصيل الاشتراكات وعهد المحصّلين',
   },
   {
-    id: 'setup',
-    label: 'الإعداد والربط',
-    group: 'administration',
-    groupLabel: 'الإدارة والنظام',
-    description: 'إعداد اتصال الميكروتيك وربط السحابة ووكيل OpenWrt',
+    id: 'reports',
+    label: 'التقارير الذكية',
+    group: 'operations',
+    groupLabel: 'التقارير والتنبيهات',
+    description: 'تحليلات الإيرادات والأداء والمؤشرات التشغيلية',
   },
   {
-    id: 'backups',
-    label: 'النسخ الاحتياطي',
-    group: 'administration',
-    groupLabel: 'الإدارة والنظام',
-    description: 'سجل النسخ الاحتياطية لراوترات MikroTik وأمر النسخ الفوري',
+    id: 'alerts',
+    label: 'التنبيهات',
+    group: 'operations',
+    groupLabel: 'التقارير والتنبيهات',
+    description: 'تنبيهات الشبكة والانقطاعات وسجل الأعطال',
   },
   {
     id: 'updates',
@@ -121,7 +86,7 @@ export const ALL_ADMIN_TABS: AdminTabMeta[] = [
     label: 'الإعدادات',
     group: 'administration',
     groupLabel: 'الإدارة والنظام',
-    description: 'حدود التنبيهات والإشعارات ووضع الصيانة للأجهزة',
+    description: 'إعدادات بوابة العملاء والباقات والتنبيهات وفترات الفحص',
   },
 ];
 
@@ -211,9 +176,9 @@ export const ROLE_DESCRIPTIONS: Record<UserRole, string> = {
 
 export const ROLE_DEFAULT_TABS: Record<UserRole, ActiveTab[]> = {
   admin: [...VALID_ADMIN_TAB_IDS],
-  technician: ['overview', 'alerts', 'tickets', 'mikrotik', 'userman', 'clients', 'topology', 'geomap'],
-  collector: ['billing', 'tickets', 'portal'],
-  viewer: ['overview', 'alerts', 'reports'],
+  technician: ['portal', 'alerts', 'tickets', 'mikrotik', 'userman', 'reports'],
+  collector: ['portal', 'billing', 'tickets'],
+  viewer: ['portal', 'alerts', 'reports'],
   pending: [],
 };
 
@@ -391,8 +356,9 @@ export function canUserPerform(
 
 export function getFirstAllowedTab(user?: UserProfile | null): ActiveTab {
   const allowed = resolveUserAllowedTabs(user);
-  if (allowed.includes('overview')) return 'overview';
-  return allowed[0] || 'overview';
+  if (allowed.includes('portal')) return 'portal';
+  if (allowed.includes('setup')) return 'setup';
+  return allowed[0] || 'portal';
 }
 
 export function canModifyTargetUser(

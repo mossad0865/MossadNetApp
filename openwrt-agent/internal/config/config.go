@@ -35,6 +35,7 @@ type Config struct {
 	MikrotikUsername    string `json:"mikrotikUsername"`
 	MikrotikPassword    string `json:"mikrotikPassword"`
 	UserManVersion      string `json:"usermanVersion"` // "auto" | "v7" | "v6"
+	UserManURL          string `json:"usermanUrl,omitempty"`
 
 	// Firebase Cloud Sync authentication
 	AuthMode            string `json:"authMode"` // "admin_login" | "service_account"
@@ -115,6 +116,7 @@ func (c *Config) Normalize() {
 	default:
 		c.UserManVersion = "auto"
 	}
+	c.UserManURL = strings.TrimSpace(c.UserManURL)
 	if c.AuthMode != "service_account" {
 		c.AuthMode = "admin_login"
 	}

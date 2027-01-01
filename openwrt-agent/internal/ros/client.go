@@ -1549,29 +1549,14 @@ func (s *Session) ExecuteRemoteCommand(cmdType string, params map[string]any) (s
 		if clientName == "" || newProfile == "" {
 			return "", errors.New("اسم العميل واسم الباقة مطلوبان")
 		}
-		updated := 0
-		if rows, err := s.Command([]string{"/ppp/secret/print"}, 8*time.Second); err == nil {
-			for _, r := range rows {
-				if strings.EqualFold(strings.TrimSpace(r["name"]), clientName) && r[".id"] != "" {
-					if _, err := s.Command([]string{"/ppp/secret/set", "=.id=" + r[".id"], "=profile=" + newProfile}, 6*time.Second); err == nil {
-						updated++
-					}
-				}
-			}
+		kicked, err := s.RenewSubscriberPackage("auto", clientName, newProfile)
+		if err != nil {
+			return "", err
 		}
-		if ver, err := s.DetectUserManVersion("auto"); err == nil {
-			if ver == "v7" {
-				if _, err := s.Command([]string{"/user-manager/user-profile/add", "=user=" + clientName, "=profile=" + newProfile}, 8*time.Second); err == nil {
-					updated++
-				}
-			} else {
-				cust := s.detectV6Customer()
-				if _, err := s.Command([]string{"/tool/user-manager/user/create-and-activate-profile", "=numbers=" + clientName, "=customer=" + cust, "=profile=" + newProfile}, 8*time.Second); err == nil {
-					updated++
-				}
-			}
+		if kicked > 0 {
+			return fmt.Sprintf("تم تغيير باقة %s إلى %s وتفعيلها وفصل %d جلسة نشطة بنجاح.", clientName, newProfile, kicked), nil
 		}
-		return fmt.Sprintf("تم تغيير باقة %s إلى %s.", clientName, newProfile), nil
+		return fmt.Sprintf("تم تغيير باقة %s إلى %s وتفعيلها بنجاح.", clientName, newProfile), nil
 
 	case "renew_package":
 		clientName := strParam("clientName")

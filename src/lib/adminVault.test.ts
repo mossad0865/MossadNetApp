@@ -95,7 +95,7 @@ test('reduceBackNavigation closes overlays, pops tab history, and requires doubl
       selectedDeviceId: 'dev-1',
       activeTab: 'userman',
       rootTab: 'setup',
-      tabHistory: ['setup', 'overview'],
+      tabHistory: ['setup', 'portal'],
       lastExitPromptAt: 0,
     },
     1000
@@ -107,7 +107,7 @@ test('reduceBackNavigation closes overlays, pops tab history, and requires doubl
     {
       mobileMenuOpen: false,
       selectedDeviceId: 'dev-1',
-      activeTab: 'overview',
+      activeTab: 'portal',
       rootTab: 'setup',
       tabHistory: ['setup'],
       lastExitPromptAt: 0,

@@ -32,19 +32,11 @@ import {
   type LocalAdminVault,
 } from '../lib/adminVault';
 import {
-  buildPortalProfileFromUserMan,
   computePortalAccessKey,
   normalizePortalIdentifier,
   resolveCustomerPortalPassword,
   sanitizePortalUrl,
 } from '../lib/customerPortal';
-import { createDemoUserManSnapshot } from '../data/mikrotikDemo';
-import {
-  isNativeAndroidNetworkAvailable,
-  nativeConnectUserManager,
-  parseUserManUrlClient,
-  type NativeUserManConfig,
-} from '../lib/nativeBridge';
 import { pushSubscribersToMikrotikUserManager } from '../lib/usermanSync';
 import type { ActiveTab, PortalProfile } from '../types/netwatch';
 import { formatBytes } from '../utils/metrics';
@@ -67,7 +59,7 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
     lastCloudSyncError,
     savePortalProfile,
     syncPortalProfilesBatch,
-    syncCatalogFromMikrotikProfiles,
+    runAutoSyncNow,
     pushAllLocalToFirebase,
   } = useNetWatch();
 
@@ -121,7 +113,6 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
   };
 
   const configured = isAdminVaultConfigured(adminVault);
-  const nativeReady = isNativeAndroidNetworkAvailable();
 
   const handleSaveSetup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -197,111 +188,14 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
   const handlePullSubscribers = async () => {
     setPulling(true);
     try {
-      const effectiveUrl =
-        vaultForm.usermanUrl.trim() || `http://${vaultForm.mikrotikHost.trim() || '10.10.10.1'}/userman`;
-      const effectiveUser = vaultForm.usermanUseSameCreds
-        ? vaultForm.mikrotikUsername.trim()
-        : vaultForm.usermanUsername.trim();
-      const effectivePass = vaultForm.usermanUseSameCreds
-        ? vaultForm.mikrotikPassword
-        : vaultForm.usermanPassword;
-
-      if (mode === 'demo' && !nativeReady) {
-        const snap = createDemoUserManSnapshot(effectiveUrl);
-        const mapped = snap.users.map((u) => buildPortalProfileFromUserMan(u, snap, portalConfig));
-        const res = await syncPortalProfilesBatch(mapped);
-        showToast(
-          'ok',
-          `تم سحب ${res.synced} عميل بنجاح إلى قاعدة البيانات! اضغط على أي عميل بالأسفل لتعديل البروفايل أو توليد بياناته.`
-        );
-        return;
-      }
-
-      if (nativeReady) {
-        const parsed = parseUserManUrlClient(effectiveUrl);
-        const cfg: NativeUserManConfig = {
-          url: parsed.normalizedUrl,
-          host: parsed.host,
-          webPort: parsed.webPort,
-          apiPort: Number(vaultForm.mikrotikPort) || 8728,
-          basePath: parsed.basePath,
-          useHttps: parsed.useHttps,
-          useApiTls: vaultForm.mikrotikProtocol === 'api-ssl',
-          username: effectiveUser || 'admin',
-          password: effectivePass,
-          preferredVersion: vaultForm.usermanVersion,
-          transport: 'api',
-        };
-        const conn = await nativeConnectUserManager(cfg);
-        const mapped = conn.snapshot.users.map((u) =>
-          buildPortalProfileFromUserMan(u, conn.snapshot, portalConfig)
-        );
-        const res = await syncPortalProfilesBatch(mapped);
-        if (conn.snapshot.profiles.length > 0) {
-          await syncCatalogFromMikrotikProfiles(conn.snapshot.profiles).catch(() => undefined);
-        }
-        if (res.cloudSynced) {
-          showToast(
-            'ok',
-            `تم سحب ${res.synced} عميل ومزامنة الباقات مباشرة من الميكروتيك ورفعهم إلى Firebase سحابياً! يمكن للعملاء الدخول الآن من أي هاتف.`
-          );
-        } else {
-          showToast(
-            'err',
-            `تم سحب ${res.synced} عميل محلياً لكن تعذر الرفع إلى Firebase: ${res.cloudError || 'تحقق من الإنترنت'}`
-          );
-        }
-        return;
-      }
-
-      // Web backend attempt
-      const resHttp = await fetch('/api/userman/connect', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'NetWatch',
-        },
-        body: JSON.stringify({
-          url: effectiveUrl,
-          version: vaultForm.usermanVersion,
-          transport: 'api',
-          apiPort: Number(vaultForm.mikrotikPort) || 8728,
-          username: effectiveUser || 'admin',
-          password: effectivePass,
-          insecureTls: true,
-        }),
-      });
-      const data = await resHttp.json();
-      if (!resHttp.ok) {
-        throw new Error(
-          data.error ||
-            'تعذر الوصول المباشر للراوتر من المتصفح السحابي. افتح التطبيق من الأندرويد APK أو استورد قائمة العملاء من ملف CSV/JSON.'
-        );
-      }
-      const mapped = (data.snapshot?.users || []).map((u: Parameters<typeof buildPortalProfileFromUserMan>[0]) =>
-        buildPortalProfileFromUserMan(u, data.snapshot, portalConfig)
-      );
-      const synced = await syncPortalProfilesBatch(mapped);
-      if (Array.isArray(data.snapshot?.profiles) && data.snapshot.profiles.length > 0) {
-        await syncCatalogFromMikrotikProfiles(data.snapshot.profiles).catch(() => undefined);
-      }
-      if (synced.cloudSynced) {
-        showToast(
-          'ok',
-          `تم سحب ${synced.synced} عميل ومزامنة الباقات من الميكروتيك ورفعهم إلى Firebase بنجاح! جاهزون للدخول من أي موبايل.`
-        );
-      } else {
-        showToast(
-          'err',
-          `تم سحب ${synced.synced} عميل محلياً لكن تعذر الرفع إلى Firebase: ${synced.cloudError || 'تحقق من الاتصال'}`
-        );
-      }
+      const res = await runAutoSyncNow({ silent: false });
+      showToast(res.ok ? 'ok' : 'err', res.message);
     } catch (err) {
       showToast(
         'err',
         err instanceof Error
           ? err.message
-          : 'تعذر سحب العملاء — تأكد من اتصالك بالشبكة أو استخدم استيراد ملف CSV/JSON.'
+          : 'تعذر طلب المزامنة من OpenWrt — تأكد من اتصال جهاز OpenWrt بالإنترنت.'
       );
     } finally {
       setPulling(false);
@@ -877,7 +771,7 @@ export const AdminSetupHubPage: React.FC<Props> = ({ onNavigateTab }) => {
               ) : (
                 <CloudDownload className="w-4 h-4" />
               )}
-              {pulling ? 'جاري السحب...' : 'سحب العملاء من الميكروتيك إلى Firebase'}
+              {pulling ? 'جاري المزامنة عبر OpenWrt...' : 'مزامنة وسحب العملاء عبر OpenWrt'}
             </button>
 
             <button

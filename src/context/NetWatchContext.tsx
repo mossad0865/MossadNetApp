@@ -52,6 +52,7 @@ import {
   buildDemoPortalProfiles,
   buildPortalProfileFromUserMan,
   computePortalAccessKey,
+  normalizeArabicDigits,
   normalizePortalIdentifier,
   sanitizePortalUrl,
 } from '../lib/customerPortal';
@@ -59,6 +60,7 @@ import {
   DEFAULT_DEMO_PACKAGES,
   buildAdminPasswordResetProfile,
   buildCustomerPasswordMigratedProfile,
+  buildFirestorePasswordMigrationPayload,
   buildPublicPortalCatalogPayload,
   mergeMikrotikProfilesIntoCatalog,
   sanitizePortalPackages,
@@ -445,12 +447,19 @@ export interface NetWatchContextValue {
     profile: PortalProfile,
     previousAccessKey?: string
   ) => Promise<{ cloudSynced: boolean; cloudError?: string }>;
-  resetCustomerPortalPassword: (profile: PortalProfile) => Promise<{
+  resetCustomerPortalPassword: (
+    profile: PortalProfile,
+    customPassword?: string
+  ) => Promise<{
     ok: boolean;
     resetPassword: string;
     cloudSynced: boolean;
     message: string;
     cloudError?: string;
+  }>;
+  requestSubscriberRefresh: (profile: PortalProfile) => Promise<{
+    ok: boolean;
+    message: string;
   }>;
   syncPortalProfilesBatch: (
     profiles: PortalProfile[],
@@ -498,11 +507,18 @@ const NetWatchContext = createContext<NetWatchContextValue | null>(null);
 const BOOTSTRAPPED_ADMIN_EMAIL = 'mohs76766@gmail.com';
 
 export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const isLocalDemoRequested = (() => {
+    if (typeof window === 'undefined') return false;
+    const host = window.location.hostname;
+    if (host !== 'localhost' && host !== '127.0.0.1') return false;
+    return new URLSearchParams(window.location.search).get('demo') === '1';
+  })();
+
   const [mode, setMode] = useState<'unauthenticated' | 'demo' | 'firebase' | 'customer'>(
-    'unauthenticated'
+    isLocalDemoRequested ? 'demo' : 'unauthenticated'
   );
 
-  const [authReady, setAuthReady] = useState(false);
+  const [authReady, setAuthReady] = useState(isLocalDemoRequested);
   const [fbUser, setFbUser] = useState<FirebaseUser | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(() =>
     mode === 'demo'
@@ -1259,31 +1275,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       )
     );
 
-    // 6. Backups (latest 100)
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, 'backups'), orderBy('ts', 'desc'), limit(100)),
-        (snap) => {
-          setBackups(
-            snap.docs.map((d) => {
-              const data = d.data();
-              return {
-                id: d.id,
-                deviceId: String(data.deviceId ?? ''),
-                deviceName: data.deviceName ? String(data.deviceName) : undefined,
-                ts: toIso(data.ts),
-                filename: String(data.filename ?? ''),
-                kind: data.kind === 'binary' ? 'binary' : 'export',
-                sizeBytes: Number(data.sizeBytes ?? 0),
-              };
-            })
-          );
-        },
-        (error) => console.warn('backups subscription warning:', error)
-      )
-    );
-
-    // 7. Audit logs (latest 50)
+    // 6. Audit logs (latest 50)
     unsubs.push(
       onSnapshot(
         query(collection(db, 'audit'), orderBy('ts', 'desc'), limit(50)),
@@ -1306,7 +1298,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       )
     );
 
-    // 8. Settings/main
+    // 7. Settings/main
     unsubs.push(
       onSnapshot(
         doc(db, 'settings', 'main'),
@@ -1321,24 +1313,6 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           }
         },
         (error) => console.warn('settings/main subscription warning:', error)
-      )
-    );
-
-    // 9. Topology/main
-    unsubs.push(
-      onSnapshot(
-        doc(db, 'topology', 'main'),
-        (snap) => {
-          if (snap.exists()) {
-            const d = snap.data();
-            setTopology({
-              positions: (d.positions as Record<string, { x: number; y: number }>) ?? {},
-              updatedBy: d.updatedBy,
-              updatedAt: d.updatedAt ? toIso(d.updatedAt) : undefined,
-            });
-          }
-        },
-        (error) => console.warn('topology/main subscription warning:', error)
       )
     );
 
@@ -1663,348 +1637,9 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           (error) => console.warn('adminInvites subscription warning:', error)
         )
       );
-      // Auto-fulfill pending customer refresh orders from BOTH Windows PC EXE AND Admin Android Phone
-      unsubs.push(
-        onSnapshot(
-          query(
-            collection(db, 'portalRefreshRequests'),
-            where('status', 'in', ['pending', 'processing']),
-            limit(20)
-          ),
-          (snap) => {
-            if (snap.empty) return;
-            if (!autoSyncPrefsRef.current.instantRefreshEnabled) return;
-            if (!autoSyncSupported) return;
-            const currentVault = isAdminVaultConfigured(adminVaultRef.current)
-              ? adminVaultRef.current
-              : loadLocalAdminVault();
-            if (!isAdminVaultConfigured(currentVault)) return;
-
-            const nowMs = Date.now();
-            if (isWithinUnreachableBackoff(refreshCooldownUntilRef.current, nowMs)) return;
-
-            const claimableDocs = snap.docs.filter((d) => {
-              if (fulfillingOrdersRef.current.has(d.id)) return false;
-              const data = d.data();
-              const status = String(data.status || '');
-              const reqTs = data.requestedAt;
-              let reqMs: number | null = null;
-              if (reqTs instanceof Timestamp) reqMs = reqTs.toMillis();
-              else if (typeof reqTs === 'string') {
-                const parsed = Date.parse(reqTs);
-                if (Number.isFinite(parsed)) reqMs = parsed;
-              }
-              return shouldClaimRefreshRequest(status, reqMs, nowMs);
-            });
-            if (claimableDocs.length === 0) return;
-
-            for (const d of claimableDocs) fulfillingOrdersRef.current.add(d.id);
-
-            void (async () => {
-              const claimedIds: string[] = [];
-              try {
-                // Claim orders immediately as 'processing' to prevent duplicate MikroTik pulls across PC + Phone
-                for (const reqDoc of claimableDocs) {
-                  try {
-                    await updateDoc(doc(db, 'portalRefreshRequests', reqDoc.id), {
-                      status: 'processing',
-                      completedAt: deleteField(),
-                      note: 'جاري سحب القراءة الحية من الميكروتيك...',
-                    });
-                    claimedIds.push(reqDoc.id);
-                  } catch (claimErr) {
-                    console.warn('portalRefreshRequests claim failed:', reqDoc.id, claimErr);
-                  }
-                }
-                if (claimedIds.length === 0) return;
-
-                const pullRes = await pullUserManagerSnapshot(
-                  currentVault,
-                  portalConfigRef.current,
-                  { timeoutMs: 12_000 }
-                );
-                if (!pullRes.ok || !pullRes.snapshot) {
-                  // Router temporarily unreachable from this device (e.g., admin phone left office Wi-Fi):
-                  // back off exponentially BEFORE releasing back to 'pending' so onSnapshot does not loop writes.
-                  refreshFailCountRef.current += 1;
-                  refreshCooldownUntilRef.current =
-                    Date.now() + computeUnreachableBackoffMs(refreshFailCountRef.current);
-                  for (const id of claimedIds) {
-                    await updateDoc(doc(db, 'portalRefreshRequests', id), {
-                      status: 'pending',
-                      completedAt: deleteField(),
-                      note: 'بانتظار جهاز إدارة متصل بشبكة الميكروتيك...',
-                    }).catch(() => undefined);
-                  }
-                  return;
-                }
-
-                refreshFailCountRef.current = 0;
-                refreshCooldownUntilRef.current = 0;
-
-                const nowIso = new Date().toISOString();
-                let fulfilledCount = 0;
-
-                for (const reqDoc of claimableDocs) {
-                  if (!claimedIds.includes(reqDoc.id)) continue;
-                  const reqData = reqDoc.data();
-                  const targetKey = reqDoc.id;
-                  const targetUmUser = String(reqData.umUsername || '');
-                  const matchedUser = pullRes.snapshot.users.find(
-                    (u) => u.name.toLowerCase() === targetUmUser.toLowerCase()
-                  );
-                  if (matchedUser) {
-                    const existingSnap = await getDoc(doc(db, 'portalProfiles', targetKey));
-                    const existingProfile = existingSnap.exists()
-                      ? mapPortalProfileDoc(existingSnap.id, existingSnap.data() as Record<string, unknown>)
-                      : null;
-                    const rebuilt = buildPortalProfileFromUserMan(
-                      matchedUser,
-                      pullRes.snapshot,
-                      portalConfigRef.current
-                    );
-                    const mergedProfile: PortalProfile = {
-                      ...(existingProfile || rebuilt),
-                      accessKey: targetKey,
-                      profile: rebuilt.profile || existingProfile?.profile || '',
-                      rateLimit: rebuilt.rateLimit || existingProfile?.rateLimit || '',
-                      downloadUsed: rebuilt.downloadUsed,
-                      uploadUsed: rebuilt.uploadUsed,
-                      transferLimit: rebuilt.transferLimit,
-                      uptimeUsed: rebuilt.uptimeUsed,
-                      status: rebuilt.status,
-                      online: rebuilt.online,
-                      customerPaused:
-                        rebuilt.status === 'disabled' && Boolean(existingProfile?.customerPaused),
-                      endTime:
-                        rebuilt.endTime ||
-                        (existingProfile &&
-                        (!rebuilt.profile ||
-                          !existingProfile.profile ||
-                          rebuilt.profile.trim().toLowerCase() ===
-                            existingProfile.profile.trim().toLowerCase())
-                          ? existingProfile.endTime
-                          : ''),
-                      lastSyncedAt: nowIso,
-                    };
-                    const cleanPayload = sanitizePortalProfileForCloud(
-                      mergedProfile,
-                      portalConfigRef.current,
-                      serverTimestamp()
-                    );
-                    if (cleanPayload) {
-                      await setDoc(doc(db, 'portalProfiles', targetKey), cleanPayload.firestoreData);
-                    }
-                    await updateDoc(doc(db, 'portalRefreshRequests', targetKey), {
-                      status: 'done',
-                      completedAt: serverTimestamp(),
-                      note: 'تم التحديث اللحظي مباشرة من الميكروتيك',
-                    });
-                    fulfilledCount += 1;
-                  } else {
-                    await updateDoc(doc(db, 'portalRefreshRequests', targetKey), {
-                      status: 'failed',
-                      completedAt: serverTimestamp(),
-                      note: 'لم يُعثر على حساب المشترك داخل اليوزر مانجر',
-                    });
-                  }
-                }
-
-                if (fulfilledCount > 0) {
-                  setAutoSyncStatus((prev) => ({
-                    ...prev,
-                    instantRepliesCount: prev.instantRepliesCount + fulfilledCount,
-                  }));
-                }
-              } catch (fulfillErr) {
-                console.warn('portalRefreshRequests fulfill error:', fulfillErr);
-                refreshFailCountRef.current += 1;
-                refreshCooldownUntilRef.current =
-                  Date.now() + computeUnreachableBackoffMs(refreshFailCountRef.current);
-                // Non-fatal: release claims quietly so another device can pick them up
-                for (const id of claimedIds) {
-                  await updateDoc(doc(db, 'portalRefreshRequests', id), {
-                    status: 'pending',
-                    completedAt: deleteField(),
-                  }).catch(() => undefined);
-                }
-              } finally {
-                for (const d of claimableDocs) fulfillingOrdersRef.current.delete(d.id);
-              }
-            })();
-          },
-          (error) => console.warn('portalRefreshRequests listener warning:', error)
-        )
-      );
-
-      // 11e. Customer Self-Service Package Pause / Resume Orders (/portalControlRequests)
-      unsubs.push(
-        onSnapshot(
-          query(
-            collection(db, 'portalControlRequests'),
-            where('status', 'in', ['pending', 'processing']),
-            limit(20)
-          ),
-          (snap) => {
-            if (snap.empty) return;
-            if (!autoSyncSupported) return;
-            const currentVault = isAdminVaultConfigured(adminVaultRef.current)
-              ? adminVaultRef.current
-              : loadLocalAdminVault();
-            if (!isAdminVaultConfigured(currentVault)) return;
-
-            const nowMs = Date.now();
-            if (isWithinUnreachableBackoff(controlCooldownUntilRef.current, nowMs)) return;
-
-            const hb = agentHeartbeatRef.current;
-            const hasLiveOpenWrtServer =
-              Boolean(hb?.lastHeartbeat) && nowMs - Date.parse(hb!.lastHeartbeat) < 90_000;
-
-            const claimableDocs = snap.docs.filter((d) => {
-              if (fulfillingControlsRef.current.has(d.id)) return false;
-              const data = d.data();
-              const status = String(data.status || '');
-              const reqTs = data.requestedAt;
-              let reqMs: number | null = null;
-              if (reqTs instanceof Timestamp) reqMs = reqTs.toMillis();
-              else if (typeof reqTs === 'string') {
-                const parsed = Date.parse(reqTs);
-                if (Number.isFinite(parsed)) reqMs = parsed;
-              }
-              // Give the 24/7 OpenWrt LAN agent 10s priority so an admin phone on 4G doesn't contend with it
-              if (hasLiveOpenWrtServer && status === 'pending' && reqMs !== null && nowMs - reqMs < 10_000) {
-                return false;
-              }
-              return shouldClaimRefreshRequest(status, reqMs, nowMs);
-            });
-            if (claimableDocs.length === 0) return;
-
-            for (const d of claimableDocs) fulfillingControlsRef.current.add(d.id);
-
-            void (async () => {
-              const claimedIds: string[] = [];
-              try {
-                for (const reqDoc of claimableDocs) {
-                  try {
-                    await updateDoc(doc(db, 'portalControlRequests', reqDoc.id), {
-                      status: 'processing',
-                      completedAt: deleteField(),
-                      note: 'جاري تنفيذ طلبك مباشرة على الميكروتيك...',
-                    });
-                    claimedIds.push(reqDoc.id);
-                  } catch {
-                    // Already claimed by OpenWrt 24/7 server or another admin device
-                  }
-                }
-                if (claimedIds.length === 0) return;
-
-                const nowIso = new Date().toISOString();
-                for (const reqDoc of claimableDocs) {
-                  if (!claimedIds.includes(reqDoc.id)) continue;
-                  const targetKey = reqDoc.id;
-                  const reqData = reqDoc.data();
-                  const actionRaw = String(reqData.action || '');
-                  const action: PortalControlAction | null =
-                    actionRaw === 'pause' || actionRaw === 'resume' ? actionRaw : null;
-                  if (!action) {
-                    await updateDoc(doc(db, 'portalControlRequests', targetKey), {
-                      status: 'failed',
-                      completedAt: serverTimestamp(),
-                      note: 'طلب تحكم غير صالح.',
-                    }).catch(() => undefined);
-                    continue;
-                  }
-
-                  const existingSnap = await getDoc(doc(db, 'portalProfiles', targetKey));
-                  if (!existingSnap.exists()) {
-                    await updateDoc(doc(db, 'portalControlRequests', targetKey), {
-                      status: 'failed',
-                      completedAt: serverTimestamp(),
-                      note: 'لم يُعثر على ملف المشترك.',
-                    });
-                    continue;
-                  }
-                  const existingProfile = mapPortalProfileDoc(
-                    existingSnap.id,
-                    existingSnap.data() as Record<string, unknown>
-                  );
-                  if (action === 'resume' && !existingProfile.customerPaused) {
-                    await updateDoc(doc(db, 'portalControlRequests', targetKey), {
-                      status: 'failed',
-                      completedAt: serverTimestamp(),
-                      note: 'هذا الحساب موقوف من قِبل إدارة الشبكة ولا يمكن تشغيله ذاتياً — يرجى التواصل مع الإدارة.',
-                    });
-                    continue;
-                  }
-
-                  const pauseBool = action === 'pause';
-                  const candidateProfile: PortalProfile = {
-                    ...existingProfile,
-                    enabled: true,
-                    status: pauseBool ? 'disabled' : 'active',
-                    online: pauseBool ? false : existingProfile.online,
-                    framedIp: pauseBool ? undefined : existingProfile.framedIp,
-                    customerPaused: pauseBool,
-                    lastSyncedAt: nowIso,
-                  };
-
-                  const mkRes = await pushSubscribersToMikrotikUserManager(
-                    currentVault,
-                    portalConfigRef.current,
-                    [{ profile: candidateProfile }]
-                  );
-
-                  if (!mkRes.syncedToMikrotik) {
-                    // Back off exponentially BEFORE releasing back to 'pending' to prevent infinite write loops on 4G
-                    controlFailCountRef.current += 1;
-                    controlCooldownUntilRef.current =
-                      Date.now() + computeUnreachableBackoffMs(controlFailCountRef.current);
-                    await updateDoc(doc(db, 'portalControlRequests', targetKey), {
-                      status: 'pending',
-                      completedAt: deleteField(),
-                      note: 'بانتظار سيرفر الشبكة لتنفيذ الأمر على الميكروتيك...',
-                    }).catch(() => undefined);
-                    continue;
-                  }
-
-                  controlFailCountRef.current = 0;
-                  controlCooldownUntilRef.current = 0;
-
-                  const cleanPayload = sanitizePortalProfileForCloud(
-                    candidateProfile,
-                    portalConfigRef.current,
-                    serverTimestamp()
-                  );
-                  if (cleanPayload) {
-                    await setDoc(doc(db, 'portalProfiles', targetKey), cleanPayload.firestoreData);
-                  }
-                  await updateDoc(doc(db, 'portalControlRequests', targetKey), {
-                    status: 'done',
-                    completedAt: serverTimestamp(),
-                    note: pauseBool
-                      ? 'تم إيقاف الباقة مؤقتاً وفصل الجلسة النشطة فوراً — يمكنك تشغيلها في أي وقت.'
-                      : 'تم تشغيل الباقة بنجاح — الإنترنت مفعّل وجاهز للاتصال الآن.',
-                  });
-                }
-              } catch (ctrlErr) {
-                console.warn('portalControlRequests fulfill error:', ctrlErr);
-                controlFailCountRef.current += 1;
-                controlCooldownUntilRef.current =
-                  Date.now() + computeUnreachableBackoffMs(controlFailCountRef.current);
-                for (const id of claimedIds) {
-                  await updateDoc(doc(db, 'portalControlRequests', id), {
-                    status: 'pending',
-                    completedAt: deleteField(),
-                  }).catch(() => undefined);
-                }
-              } finally {
-                for (const d of claimableDocs) fulfillingControlsRef.current.delete(d.id);
-              }
-            })();
-          },
-          (error) => console.warn('portalControlRequests listener warning:', error)
-        )
-      );
+      // Note: Customer refresh (/portalRefreshRequests) and pause/resume (/portalControlRequests)
+      // are fulfilled 24/7 directly by the LAN OpenWrt agent so admin phones and browsers stay light
+      // and never compete over local MikroTik polling or drain battery.
     }
 
     return () => {
@@ -2154,7 +1789,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     ): Promise<PortalProfile> => {
       setAuthError(null);
       const cleanId = normalizePortalIdentifier(identifier);
-      const cleanPass = password.trim();
+      const cleanPass = normalizeArabicDigits(password).trim();
       if (!cleanId) {
         const msg = 'يرجى إدخال رقم الهاتف أو اسم المستخدم.';
         setAuthError(msg);
@@ -3175,52 +2810,47 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         try {
           const oldRef = doc(db, 'portalProfiles', current.accessKey);
           const oldSnap = await getDoc(oldRef);
-          if (oldSnap.exists()) {
-            const rawPrev = { ...(oldSnap.data() as Record<string, unknown>) };
-            if (rawPrev.enabled === false || rawPrev.migratedToKey) {
-              return {
-                ok: false,
-                message: 'تم تحديث كلمة المرور بالفعل من جلسة أخرى — يرجى تسجيل الدخول بكلمة المرور الجديدة.',
-              };
-            }
-            const newRef = doc(db, 'portalProfiles', nextAccessKey);
-            const existingTarget = await getDoc(newRef).catch(() => null);
-            if (existingTarget && existingTarget.exists()) {
-              return {
-                ok: false,
-                message: 'يرجى اختيار كلمة مرور مختلفة لم تُستخدم مؤخراً.',
-              };
-            }
-
-            delete rawPrev.migratedToKey;
-            const newDocData: Record<string, unknown> = {
-              ...rawPrev,
-              accessKey: nextAccessKey,
-              previousAccessKey: current.accessKey,
-              portalPassword: nextPassword,
-              portalPasswordHint: 'مخصص',
-              updatedAt: serverTimestamp(),
-            };
-
-            const batch = writeBatch(db);
-            batch.set(newRef, newDocData);
-            batch.update(oldRef, {
-              enabled: false,
-              migratedToKey: nextAccessKey,
-              updatedAt: serverTimestamp(),
-            });
-            await batch.commit();
-            cloudSynced = true;
-          }
-        } catch (err) {
-          console.error('changeCustomerPortalPassword Firestore migration failed:', err);
-          if (!isDemoCust) {
+          if (!oldSnap.exists()) {
             return {
               ok: false,
               message:
-                'تعذر حفظ كلمة المرور الجديدة في السحابة حالياً — تأكد من اتصالك بالإنترنت أو تواصل مع مدير الشبكة.',
+                'لم يتم العثور على حسابك على السحابة — يرجى تسجيل الخروج والدخول مرة أخرى أو التواصل مع مدير الشبكة.',
             };
           }
+          const rawPrev = { ...(oldSnap.data() as Record<string, unknown>) };
+          if (rawPrev.enabled === false || rawPrev.migratedToKey) {
+            return {
+              ok: false,
+              message:
+                'تم تحديث كلمة المرور بالفعل من جلسة أخرى — يرجى تسجيل الدخول بكلمة المرور الجديدة.',
+            };
+          }
+
+          const newRef = doc(db, 'portalProfiles', nextAccessKey);
+          const newDocData = buildFirestorePasswordMigrationPayload(
+            rawPrev,
+            current.accessKey,
+            nextAccessKey,
+            nextPassword,
+            serverTimestamp()
+          );
+
+          const batch = writeBatch(db);
+          batch.set(newRef, newDocData);
+          batch.update(oldRef, {
+            enabled: false,
+            migratedToKey: nextAccessKey,
+            updatedAt: serverTimestamp(),
+          });
+          await batch.commit();
+          cloudSynced = true;
+        } catch (err) {
+          console.error('changeCustomerPortalPassword Firestore migration failed:', err);
+          return {
+            ok: false,
+            message:
+              'تعذر حفظ كلمة المرور الجديدة في السحابة حالياً — تأكد من اتصالك بالإنترنت ثم أعد المحاولة.',
+          };
         }
       }
 
@@ -3511,7 +3141,8 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const resetCustomerPortalPassword = useCallback(
     async (
-      profile: PortalProfile
+      profile: PortalProfile,
+      customPassword?: string
     ): Promise<{
       ok: boolean;
       resetPassword: string;
@@ -3519,18 +3150,46 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       message: string;
       cloudError?: string;
     }> => {
-      const { profile: resetProf, resetPassword } = buildAdminPasswordResetProfile(
-        profile,
-        portalConfigRef.current
-      );
-      const res = await savePortalProfile(
-        { ...resetProf, previousAccessKey: profile.previousAccessKey },
-        profile.accessKey
-      );
+      const cleanCustom = (customPassword || '').trim();
+      let nextProf: PortalProfile;
+      let finalPass: string;
+
+      if (cleanCustom) {
+        const loginId = normalizePortalIdentifier(profile.phone || profile.umUsername);
+        if (!loginId) {
+          return {
+            ok: false,
+            resetPassword: '',
+            cloudSynced: false,
+            message: 'لا يوجد رقم هاتف أو اسم مستخدم صالح لهذا العميل.',
+          };
+        }
+        const nextKey = computePortalAccessKey(loginId, cleanCustom);
+        finalPass = cleanCustom;
+        nextProf = {
+          ...profile,
+          accessKey: nextKey,
+          portalPassword: cleanCustom,
+          portalPasswordHint:
+            cleanCustom === portalConfigRef.current.defaultFixedPassword
+              ? `موحّدة (${cleanCustom})`
+              : cleanCustom === profile.umUsername
+                ? 'نفس اسم المستخدم'
+                : 'مخصّصة (إدارة)',
+          previousAccessKey: profile.previousAccessKey,
+          lastSyncedAt: new Date().toISOString(),
+        };
+      } else {
+        const built = buildAdminPasswordResetProfile(profile, portalConfigRef.current);
+        nextProf = { ...built.profile, previousAccessKey: profile.previousAccessKey };
+        finalPass = built.resetPassword;
+      }
+
+      const res = await savePortalProfile(nextProf, profile.accessKey);
       if (mode !== 'demo' && !res.cloudSynced && res.cloudError) {
         return {
           ok: false,
-          resetPassword,
+          resetPassword: finalPass,
           cloudSynced: false,
           cloudError: res.cloudError,
           message: `تم التحديث محلياً لكن تعذر الرفع للسحابة: ${res.cloudError}`,
@@ -3538,16 +3197,49 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
       await appendAudit(
         'reset_portal_password',
-        `إعادة تعيين كلمة مرور التطبيق للمشترك ${profile.fullName} إلى الافتراضي (${resetPassword})`
+        `تعيين كلمة مرور التطبيق للمشترك ${profile.fullName} إلى (${finalPass})`
       );
       return {
         ok: true,
-        resetPassword,
+        resetPassword: finalPass,
         cloudSynced: res.cloudSynced,
-        message: `تم إعادة تعيين كلمة مرور دخول ${profile.fullName} إلى (${resetPassword}) بنجاح.`,
+        message: cleanCustom
+          ? `تم تعيين كلمة مرور دخول ${profile.fullName} إلى (${finalPass}) بنجاح.`
+          : `تم إعادة تعيين كلمة مرور دخول ${profile.fullName} إلى الافتراضي (${finalPass}) بنجاح.`,
       };
     },
     [mode, savePortalProfile, appendAudit]
+  );
+
+  const requestSubscriberRefresh = useCallback(
+    async (profile: PortalProfile): Promise<{ ok: boolean; message: string }> => {
+      if (mode === 'demo') {
+        return {
+          ok: true,
+          message: `تم تحديث بيانات ${profile.fullName} لحظياً (وضع تجريبي).`,
+        };
+      }
+      if (!profile.accessKey || !/^[a-f0-9]{48}$/.test(profile.accessKey)) {
+        return { ok: false, message: 'مفتاح وصول المشترك غير صالح للمزامنة اللحظية.' };
+      }
+      try {
+        await setDoc(doc(db, 'portalRefreshRequests', profile.accessKey), {
+          accessKey: profile.accessKey,
+          umUsername: (profile.umUsername || profile.phone || 'subscriber').slice(0, 80),
+          status: 'pending',
+          requestedAt: serverTimestamp(),
+          note: 'طلب تحديث لحظي من الإدارة عبر OpenWrt...',
+        });
+        return {
+          ok: true,
+          message: `تم إرسال طلب تحديث لحظي لحساب ${profile.fullName} إلى OpenWrt — سيظهر التحديث خلال ثوانٍ.`,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'تعذر إرسال طلب التحديث اللحظي.';
+        return { ok: false, message: msg };
+      }
+    },
+    [mode]
   );
 
   const syncPortalProfilesBatch = useCallback(
@@ -3788,273 +3480,145 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
       }
 
-      const currentVault = isAdminVaultConfigured(adminVaultRef.current)
-        ? adminVaultRef.current
-        : loadLocalAdminVault();
+      // Firebase mode: Dispatch 'sync_portal_now' command to the 24/7 OpenWrt server so
+      // synchronization always runs on OpenWrt (fast, reliable from anywhere, zero phone battery drain).
+      autoSyncInFlightRef.current = true;
+      setAutoSyncStatus((prev) => ({
+        ...prev,
+        status: 'syncing',
+        message: 'جاري إرسال طلب المزامنة إلى سيرفر OpenWrt...',
+      }));
 
-      if (!isAdminVaultConfigured(currentVault)) {
-        const msg = 'أكمل وحفظ بيانات الميكروتيك واليوزر مانجر أولاً لتفعيل المزامنة التلقائية.';
+      try {
+        const cmdId = slugId('cmd');
+        const cmdRef = doc(db, 'commands', cmdId);
+        await setDoc(cmdRef, {
+          type: 'sync_portal_now',
+          deviceId: 'primary-mikrotik',
+          params: {},
+          status: 'pending',
+          requestedBy: userProfile?.uid ?? auth.currentUser?.uid ?? '',
+          createdAt: serverTimestamp(),
+        });
+
+        const result = await new Promise<{ ok: boolean; message: string }>((resolve) => {
+          let settled = false;
+          let unsub: (() => void) | null = null;
+          const finish = (outcome: { ok: boolean; message: string }) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
+            if (unsub) unsub();
+            resolve(outcome);
+          };
+
+          const timer = window.setTimeout(() => {
+            finish({
+              ok: false,
+              message:
+                'تم إرسال طلب المزامنة لسيرفر OpenWrt ولم يرد بعد — تأكد أن جهاز OpenWrt متصل بالإنترنت والميكروتيك.',
+            });
+          }, 45_000);
+
+          unsub = onSnapshot(
+            cmdRef,
+            (snap) => {
+              if (!snap.exists()) return;
+              const d = snap.data() as Record<string, unknown>;
+              const st = String(d.status || '');
+              const resText = String(d.result || '');
+              if (st === 'running') {
+                setAutoSyncStatus((prev) => ({
+                  ...prev,
+                  status: 'syncing',
+                  message: 'سيرفر OpenWrt يسحب أحدث بيانات العملاء من الميكروتيك الآن...',
+                }));
+              } else if (st === 'done') {
+                finish({
+                  ok: true,
+                  message: resText || 'تمت مزامنة بيانات العملاء بنجاح عبر سيرفر OpenWrt.',
+                });
+              } else if (st === 'failed') {
+                finish({
+                  ok: false,
+                  message: resText || 'تعذر سحب البيانات عبر OpenWrt — راجع اتصال الميكروتيك.',
+                });
+              }
+            },
+            () => {
+              finish({
+                ok: false,
+                message: 'انقطع الاتصال بانتظار رد سيرفر OpenWrt.',
+              });
+            }
+          );
+        });
+
+        const syncedAtIso = new Date().toISOString();
+        if (result.ok) {
+          autoSyncFailuresRef.current = 0;
+          lastAutoSyncAtRef.current = syncedAtIso;
+          setAutoSyncStatus((prev) => ({
+            ...prev,
+            status: 'idle',
+            lastSyncAt: syncedAtIso,
+            lastTotalCount: portalProfilesRef.current.length,
+            consecutiveFailures: 0,
+            message: result.message,
+          }));
+          return {
+            ok: true,
+            changed: portalProfilesRef.current.length,
+            total: portalProfilesRef.current.length,
+            unchanged: 0,
+            message: result.message,
+          };
+        }
+
+        autoSyncFailuresRef.current += 1;
         setAutoSyncStatus((prev) => ({
           ...prev,
-          status: 'unconfigured',
-          nextSyncAt: null,
-          message: msg,
+          status: 'lan_unreachable',
+          consecutiveFailures: autoSyncFailuresRef.current,
+          message: result.message,
         }));
-        return { ok: false, changed: 0, total: 0, unchanged: 0, message: msg };
-      }
-
-      if (!autoSyncSupported && opts?.silent) {
         return {
           ok: false,
           changed: 0,
           total: portalProfilesRef.current.length,
           unchanged: portalProfilesRef.current.length,
-          message: 'المزامنة التلقائية تعمل من نسخة الكمبيوتر EXE أو موبايل الإدارة المتصل بشبكة الميكروتيك.',
+          message: result.message,
         };
-      }
-
-      autoSyncInFlightRef.current = true;
-      setAutoSyncStatus((prev) => ({
-        ...prev,
-        status: 'syncing',
-        message: 'جاري سحب التحديثات من اليوزر مانجر ومقارنة الفروقات...',
-      }));
-
-      try {
-        const pullRes = await pullUserManagerSnapshot(currentVault, portalConfigRef.current, {
-          timeoutMs: 15_000,
-        });
-
-        if (!pullRes.ok || !pullRes.snapshot) {
-          const errKind = classifyAutoSyncError(pullRes.error || '');
-          const failures = autoSyncFailuresRef.current + 1;
-          autoSyncFailuresRef.current = failures;
-          const nextIso = prefs.enabled
-            ? new Date(
-                Date.now() + computeNextAutoSyncDelayMs(prefs.intervalMinutes, failures)
-              ).toISOString()
-            : null;
-          const msg =
-            errKind === 'error'
-              ? pullRes.error || 'تحقق من اسم المستخدم وكلمة مرور الميكروتيك في الإعدادات.'
-              : 'الراوتر غير متاح على الشبكة المحلية حالياً — ستُستأنف المزامنة تلقائياً عند العودة للواي فاي.';
-          setAutoSyncStatus((prev) => ({
-            ...prev,
-            status: errKind,
-            nextSyncAt: nextIso,
-            consecutiveFailures: failures,
-            message: msg,
-          }));
-          void window.mossadDesktop?.setSyncStatus?.({
-            active: prefs.enabled,
-            label: errKind === 'error' ? 'خطأ في بيانات الراوتر' : 'بانتظار شبكة الميكروتيك المحلية',
-            lastSyncAt: lastAutoSyncAtRef.current,
-          });
-          return {
-            ok: false,
-            changed: 0,
-            total: portalProfilesRef.current.length,
-            unchanged: portalProfilesRef.current.length,
-            message: msg,
-          };
-        }
-
-        const mapped = pullRes.snapshot.users.map((u) =>
-          buildPortalProfileFromUserMan(u, pullRes.snapshot!, portalConfigRef.current)
-        );
-        const batchRes = await syncPortalProfilesBatch(mapped, {
-          deltaOnly: true,
-          silentAudit: true,
-        });
-
-        // Automatically merge newly discovered User Manager profiles into public package catalog
-        // while preserving all manual admin pricing, display names, and visibility flags.
-        if (pullRes.snapshot.profiles.length > 0) {
-          await syncCatalogFromMikrotikProfiles(pullRes.snapshot.profiles).catch(() => undefined);
-        }
-
-        const changed = batchRes.added + batchRes.updated;
-        const unchanged = batchRes.unchanged ?? Math.max(0, mapped.length - changed);
-
-        if (!batchRes.cloudSynced && batchRes.cloudError) {
-          const failures = autoSyncFailuresRef.current + 1;
-          autoSyncFailuresRef.current = failures;
-          const nextIso = prefs.enabled
-            ? new Date(
-                Date.now() + computeNextAutoSyncDelayMs(prefs.intervalMinutes, failures)
-              ).toISOString()
-            : null;
-          setAutoSyncStatus((prev) => ({
-            ...prev,
-            status: 'error',
-            nextSyncAt: nextIso,
-            consecutiveFailures: failures,
-            message: batchRes.cloudError || 'تعذر رفع التحديثات إلى Firebase حالياً.',
-          }));
-          return {
-            ok: false,
-            changed: 0,
-            total: mapped.length,
-            unchanged,
-            message: batchRes.cloudError || 'تعذر رفع التحديثات إلى Firebase حالياً.',
-          };
-        }
-
-        autoSyncFailuresRef.current = 0;
-        const syncedAtIso = new Date().toISOString();
-        lastAutoSyncAtRef.current = syncedAtIso;
-        const nextIso = prefs.enabled
-          ? new Date(Date.now() + computeNextAutoSyncDelayMs(prefs.intervalMinutes, 0)).toISOString()
-          : null;
+      } catch (err) {
         const msg =
-          changed > 0
-            ? `تم رفع ${changed} مشترك متغيّر فقط إلى Firebase (من أصل ${mapped.length} مشترك).`
-            : `كل البيانات محدّثة بالفعل (${mapped.length} مشترك) — 0 كتابة إضافية على Firebase.`;
-
+          err instanceof Error
+            ? `تعذر إرسال طلب المزامنة إلى OpenWrt: ${err.message}`
+            : 'تعذر إرسال طلب المزامنة إلى OpenWrt.';
         setAutoSyncStatus((prev) => ({
           ...prev,
-          status: 'idle',
-          lastSyncAt: syncedAtIso,
-          lastChangedCount: changed,
-          lastTotalCount: mapped.length,
-          lastUnchangedCount: unchanged,
-          nextSyncAt: nextIso,
-          consecutiveFailures: 0,
+          status: 'error',
           message: msg,
         }));
-        void window.mossadDesktop?.setSyncStatus?.({
-          active: prefs.enabled,
-          label: `مفعّلة كل ${prefs.intervalMinutes} دقيقة — آخر تحديث: ${changed} متغيّر`,
-          lastSyncAt: syncedAtIso,
-        });
-        if (isNativeAndroidNetworkAvailable() && androidBackgroundEnabled) {
-          void nativeStartBackgroundService(
-            'Mossad Net — المزامنة التلقائية نشطة',
-            `آخر مزامنة ناجحة (${changed} متغيّر) · رد فوري على العملاء مفعّل`
-          );
-        }
-        return { ok: true, changed, total: mapped.length, unchanged, message: msg };
+        return {
+          ok: false,
+          changed: 0,
+          total: portalProfilesRef.current.length,
+          unchanged: portalProfilesRef.current.length,
+          message: msg,
+        };
       } finally {
         autoSyncInFlightRef.current = false;
       }
     },
-    [
-      mode,
-      autoSyncSupported,
-      syncPortalProfilesBatch,
-      syncCatalogFromMikrotikProfiles,
-      androidBackgroundEnabled,
-    ]
+    [mode, userProfile, syncPortalProfilesBatch]
   );
 
-  // Periodic background Auto-Sync scheduler (every 15m or 30m, quota-safe delta-only)
+  // Stop any legacy Android foreground polling service cleanly — OpenWrt handles all 24/7 sync now.
   useEffect(() => {
-    const canSchedule =
-      autoSyncPrefs.enabled &&
-      ((mode === 'firebase' && isAdmin && isAdminVaultConfigured(adminVault) && autoSyncSupported) ||
-        mode === 'demo');
-
-    if (!canSchedule) {
-      setAutoSyncStatus((prev) => ({
-        ...prev,
-        nextSyncAt: null,
-        status:
-          mode === 'firebase' && isAdmin && !isAdminVaultConfigured(adminVault)
-            ? 'unconfigured'
-            : prev.status === 'syncing'
-              ? 'syncing'
-              : 'idle',
-      }));
-      void window.mossadDesktop?.setSyncStatus?.({
-        active: false,
-        label: 'المزامنة التلقائية متوقفة مؤقتاً',
-        lastSyncAt: null,
-      });
-      return;
-    }
-
-    let cancelled = false;
-    let timerId: number | null = null;
-
-    const scheduleNext = (delayMs: number) => {
-      if (cancelled) return;
-      const nextIso = new Date(Date.now() + delayMs).toISOString();
-      setAutoSyncStatus((prev) => ({ ...prev, nextSyncAt: nextIso }));
-      timerId = window.setTimeout(async () => {
-        if (cancelled) return;
-        await runAutoSyncNow({ silent: true });
-        if (!cancelled) {
-          const nextDelay = computeNextAutoSyncDelayMs(
-            autoSyncPrefsRef.current.intervalMinutes,
-            autoSyncFailuresRef.current
-          );
-          scheduleNext(nextDelay);
-        }
-      }, delayMs);
-    };
-
-    // On real Firebase admin startup, do a quiet warm-up sync after 6s so Firebase is immediately fresh
-    if (mode === 'firebase' && !initialAutoSyncRanRef.current) {
-      initialAutoSyncRanRef.current = true;
-      scheduleNext(6_000);
-    } else {
-      scheduleNext(computeNextAutoSyncDelayMs(autoSyncPrefs.intervalMinutes, autoSyncFailuresRef.current));
-    }
-
-    const handleOnline = () => {
-      if (cancelled || autoSyncFailuresRef.current === 0) return;
-      autoSyncFailuresRef.current = 0;
-      void runAutoSyncNow({ silent: true });
-    };
-    window.addEventListener('online', handleOnline);
-
-    return () => {
-      cancelled = true;
-      if (timerId !== null) window.clearTimeout(timerId);
-      window.removeEventListener('online', handleOnline);
-    };
-  }, [
-    mode,
-    isAdmin,
-    autoSyncPrefs.enabled,
-    autoSyncPrefs.intervalMinutes,
-    adminVault.setupCompleted,
-    adminVault.mikrotikHost,
-    adminVault.mikrotikUsername,
-    autoSyncSupported,
-    runAutoSyncNow,
-  ]);
-
-  // Android true Foreground Service lifecycle: keep syncing & replying in background even when app is closed
-  useEffect(() => {
-    if (!isNativeAndroidNetworkAvailable()) return;
-    const shouldRunBg =
-      mode === 'firebase' &&
-      isAdmin &&
-      androidBackgroundEnabled &&
-      (autoSyncPrefs.enabled || autoSyncPrefs.instantRefreshEnabled);
-
-    if (shouldRunBg) {
-      const intervalLabel = autoSyncPrefs.enabled
-        ? `مزامنة كل ${autoSyncPrefs.intervalMinutes} دقيقة`
-        : 'مراقبة الطلبات';
-      const instantLabel = autoSyncPrefs.instantRefreshEnabled ? ' + رد فوري للعملاء' : '';
-      void nativeStartBackgroundService(
-        'Mossad Net — يعمل في الخلفية',
-        `${intervalLabel}${instantLabel}`
-      );
-    } else if (authReady && (!androidBackgroundEnabled || mode === 'unauthenticated')) {
+    if (isNativeAndroidNetworkAvailable()) {
       void nativeStopBackgroundService();
     }
-  }, [
-    mode,
-    isAdmin,
-    authReady,
-    androidBackgroundEnabled,
-    autoSyncPrefs.enabled,
-    autoSyncPrefs.intervalMinutes,
-    autoSyncPrefs.instantRefreshEnabled,
-  ]);
+  }, []);
 
   const cleanupDuplicatePortalProfiles = useCallback(async (): Promise<{
     removed: number;
@@ -4524,6 +4088,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       syncCatalogFromMikrotikProfiles,
       savePortalProfile,
       resetCustomerPortalPassword,
+      requestSubscriberRefresh,
       syncPortalProfilesBatch,
       cleanupDuplicatePortalProfiles,
       deletePortalProfile,
@@ -4610,6 +4175,7 @@ export const NetWatchProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       syncCatalogFromMikrotikProfiles,
       savePortalProfile,
       resetCustomerPortalPassword,
+      requestSubscriberRefresh,
       syncPortalProfilesBatch,
       cleanupDuplicatePortalProfiles,
       deletePortalProfile,

@@ -34,12 +34,12 @@ export type NotificationCategory =
 export type NotificationAudience = 'admin' | 'customer';
 
 export type AdminNotificationTab =
-  | 'overview'
+  | 'portal'
+  | 'setup'
   | 'devices'
   | 'alerts'
   | 'tickets'
   | 'billing'
-  | 'portal'
   | 'userman'
   | 'settings';
 
@@ -384,7 +384,7 @@ export function buildAdminSnapshotNotifications(
         body: `لم تصل نبضة من وحدة المراقبة منذ ${staleMin} دقيقة — تحقق من اتصال OpenWrt أو البرنامج المحلي.`,
         createdAt: nowIso,
         read: false,
-        targetTab: 'overview',
+        targetTab: 'setup',
       });
     }
   }

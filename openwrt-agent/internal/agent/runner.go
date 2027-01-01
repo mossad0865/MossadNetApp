@@ -197,6 +197,51 @@ func (r *Runner) enrichV6TillTimes(ctx context.Context, snap *ros.UMSnapshot, cf
 		return
 	}
 
+	// Phase 1: Single-session MikroTik `/userman` admin web fetch using MikroTik's own admin credentials.
+	// Extracts exact till-time for all v6 subscribers at once before falling back to per-user `/user` logins.
+	adminSourceURL := cfg.UserManURL
+	if strings.TrimSpace(adminSourceURL) == "" {
+		adminSourceURL = pCfg.CustomerPortalURL
+	}
+	adminCandidates := ros.CandidateAdminUsermanURLs(adminSourceURL, cfg.MikrotikHost)
+	if len(adminCandidates) > 0 && strings.TrimSpace(cfg.MikrotikUsername) != "" {
+		adminCtx, adminCancel := context.WithTimeout(ctx, 10*time.Second)
+		adminMap, adminOK := ros.FetchV6AdminUsermanTillTimes(adminCtx, adminCandidates, cfg.MikrotikUsername, cfg.MikrotikPassword)
+		adminCancel()
+		if adminOK && len(adminMap) > 0 {
+			adminCache := make(map[string]v6TillCacheEntry, len(adminMap))
+			remaining := make([]int, 0, len(needHTTP))
+			fetchedAt := time.Now()
+			for _, idx := range needHTTP {
+				u := &snap.Users[idx]
+				lowerName := strings.ToLower(strings.TrimSpace(u.Name))
+				if et, ok := adminMap[lowerName]; ok && strings.TrimSpace(et) != "" {
+					u.EndTime = et
+					u.EndTimeAuthoritative = true
+					adminCache[lowerName] = v6TillCacheEntry{
+						endTime:       et,
+						authoritative: true,
+						fetchedAt:     fetchedAt,
+					}
+				} else {
+					remaining = append(remaining, idx)
+				}
+			}
+			if len(adminCache) > 0 {
+				r.mu.Lock()
+				for k, v := range adminCache {
+					r.v6TillCache[k] = v
+				}
+				r.mu.Unlock()
+			}
+			needHTTP = remaining
+			if len(needHTTP) == 0 {
+				return
+			}
+		}
+	}
+
+	// Phase 2: Fallback per-subscriber `/user` portal sweep for any remaining subscribers
 	candidates := ros.CandidateUserPortalURLs(pCfg.CustomerPortalURL, cfg.MikrotikHost)
 	if len(candidates) == 0 {
 		return
@@ -520,6 +565,7 @@ func (r *Runner) PullMikrotikFromCloudVault(ctx context.Context) (config.Config,
 	user := str("mikrotikUsername")
 	pass := str("mikrotikPassword")
 	umVer := str("usermanVersion")
+	umURL := str("usermanUrl")
 
 	updated, err := r.store.Update(func(c *config.Config) {
 		c.MikrotikHost = host
@@ -533,6 +579,9 @@ func (r *Runner) PullMikrotikFromCloudVault(ctx context.Context) (config.Config,
 		}
 		if umVer == "v7" || umVer == "v6" || umVer == "auto" {
 			c.UserManVersion = umVer
+		}
+		if umURL != "" {
+			c.UserManURL = umURL
 		}
 	})
 	if err == nil {
@@ -685,9 +734,9 @@ func (r *Runner) runFastCycle(ctx context.Context) {
 	if !r.isMikrotikInBackoff() {
 		r.fulfillRefreshRequests(cctx, fb, cfg)
 	}
-	if !r.isMikrotikInBackoff() && time.Since(r.lastCommandsRun) >= 10*time.Second {
+	if !r.isMikrotikInBackoff() {
 		r.lastCommandsRun = time.Now()
-		cmdCtx, cmdCancel := context.WithTimeout(ctx, 45*time.Second)
+		cmdCtx, cmdCancel := context.WithTimeout(ctx, 60*time.Second)
 		r.executePendingCommands(cmdCtx, fb, cfg)
 		cmdCancel()
 	}
@@ -1155,6 +1204,32 @@ func (r *Runner) executePendingCommands(ctx context.Context, fb *firebase.Client
 			IsPatch:    true,
 			Fields:     map[string]any{"status": "running"},
 		}})
+
+		if cmdType == "sync_portal_now" {
+			updated, syncErr := r.SyncPortalProfilesNow(ctx, false)
+			finalStatus := "done"
+			finalResult := fmt.Sprintf("تمت مزامنة جميع العملاء عبر OpenWrt بنجاح (تم تحديث %d عميل).", updated)
+			if syncErr != nil {
+				finalStatus = "failed"
+				finalResult = "فشل مزامنة العملاء عبر OpenWrt: " + syncErr.Error()
+				r.Logf("err", "فشل أمر المزامنة الفورية (%s): %v", cmdDoc.ID, syncErr)
+			} else {
+				r.Logf("ok", "تم تنفيذ أمر المزامنة الفورية عبر OpenWrt (تحديث %d عميل)", updated)
+			}
+			_ = fb.CommitWrites(ctx, []firebase.CommitOp{{
+				Collection: "commands",
+				DocID:      cmdDoc.ID,
+				IsPatch:    true,
+				Fields: map[string]any{
+					"status": finalStatus,
+					"result": truncateStr(finalResult, 450),
+				},
+			}})
+			r.mu.Lock()
+			r.status.CommandsExecuted++
+			r.mu.Unlock()
+			continue
+		}
 
 		sess, connErr := ros.Connect(r.rosConfig())
 		if connErr != nil {

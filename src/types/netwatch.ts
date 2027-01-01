@@ -10,6 +10,7 @@ export type CommandType =
   | 'enable_client'
   | 'change_profile'
   | 'renew_package'
+  | 'sync_portal_now'
   | 'backup_now'
   | 'reboot_device';
 export type CommandStatus = 'pending' | 'running' | 'done' | 'failed';
@@ -404,19 +405,14 @@ export interface AppUpdatePolicy {
 }
 
 export type ActiveTab =
+  | 'portal'
   | 'setup'
-  | 'overview'
   | 'mikrotik'
   | 'userman'
-  | 'portal'
-  | 'billing'
   | 'tickets'
-  | 'geomap'
+  | 'billing'
   | 'reports'
   | 'alerts'
-  | 'clients'
-  | 'topology'
-  | 'backups'
   | 'updates'
   | 'users'
   | 'settings';
@@ -471,6 +467,7 @@ export const COMMAND_TYPE_LABELS: Record<CommandType, string> = {
   enable_client: 'تفعيل حساب PPPoE',
   change_profile: 'تغيير باقة السرعة',
   renew_package: 'تجديد باقة وتصفير العدادات',
+  sync_portal_now: 'مزامنة العملاء عبر OpenWrt',
   backup_now: 'نسخ احتياطي فوري',
   reboot_device: 'إعادة تشغيل الجهاز',
 };

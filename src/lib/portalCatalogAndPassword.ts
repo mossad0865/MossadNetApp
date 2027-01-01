@@ -429,6 +429,62 @@ export function buildCustomerPasswordMigratedProfile(
   };
 }
 
+const FIRESTORE_MIGRATION_PRESERVED_KEYS = [
+  'customerId',
+  'phone',
+  'fullName',
+  'location',
+  'comment',
+  'umUsername',
+  'portalUrl',
+  'wispName',
+  'supportPhone',
+  'profile',
+  'rateLimit',
+  'price',
+  'validity',
+  'endTime',
+  'downloadUsed',
+  'uploadUsed',
+  'transferLimit',
+  'uptimeUsed',
+  'uptimeLimit',
+  'status',
+  'online',
+  'framedIp',
+  'customerPaused',
+  'lat',
+  'lng',
+  'lastSyncedAt',
+] as const;
+
+/**
+ * Builds the exact Firestore document payload for a customer self-service password migration,
+ * copying ONLY the schema-allowlisted subscriber fields verbatim from `rawPrev` (stripping
+ * legacy/forbidden fields such as `umPassword` or `migratedToKey`) so Firestore rules accept it.
+ */
+export function buildFirestorePasswordMigrationPayload(
+  rawPrev: Record<string, unknown>,
+  oldAccessKey: string,
+  nextAccessKey: string,
+  nextPassword: string,
+  updatedAtValue: unknown
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {};
+  for (const key of FIRESTORE_MIGRATION_PRESERVED_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(rawPrev, key) && rawPrev[key] !== undefined) {
+      payload[key] = rawPrev[key];
+    }
+  }
+  payload.accessKey = nextAccessKey;
+  payload.previousAccessKey = oldAccessKey;
+  payload.portalPassword = nextPassword.slice(0, 32);
+  payload.portalPasswordHint = 'مخصص';
+  payload.enabled = true;
+  payload.updatedAt = updatedAtValue;
+  return payload;
+}
+
 /**
  * Resolves the customer's visible app login password for the Admin UI.
  */
